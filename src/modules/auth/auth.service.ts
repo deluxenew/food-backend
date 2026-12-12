@@ -15,17 +15,6 @@ function normalizePhone(phone: string): string {
   return phone.replace(/[\s()-]/g, '');
 }
 
-function toUserResponse(user: UserRow): UserResponse {
-  return {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    phone: user.phone,
-    role: user.role,
-    tenantId: user.tenantId,
-  };
-}
-
 @Injectable()
 export class AuthService {
   constructor(
@@ -46,7 +35,7 @@ export class AuthService {
     }
     await this.users.touchLogin(user.id);
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);
-    return { ...pair, user: toUserResponse(user) };
+    return { ...pair, user: await this.toUserResponse(user) };
   }
 
   /** Саморегистрация владельца новой точки: tenant + owner + провижининг схемы. */
@@ -57,7 +46,7 @@ export class AuthService {
       throw new AppError(ErrorCode.INTERNAL, 'Владелец не создан');
     }
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);
-    return { ...pair, user: toUserResponse(user), tenantId: tenant.id };
+    return { ...pair, user: await this.toUserResponse(user), tenantId: tenant.id };
   }
 
   async refresh(refreshToken: string, meta: TokenMeta): Promise<{ accessToken: string; refreshToken: string }> {
@@ -74,7 +63,7 @@ export class AuthService {
       throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь не найден');
     }
     const plan = user.tenantId ? await this.users.getTenantPlan(user.tenantId) : null;
-    return { user: toUserResponse(user), plan };
+    return { user: await this.toUserResponse(user), plan };
   }
 
   /**
@@ -128,7 +117,21 @@ export class AuthService {
 
     await this.users.touchLogin(user.id);
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);
-    return { ...pair, user: toUserResponse(user) };
+    return { ...pair, user: await this.toUserResponse(user) };
+  }
+
+  /** UserResponse с slug точки: фронтенд использует его для X-Tenant-Slug. */
+  private async toUserResponse(user: UserRow): Promise<UserResponse> {
+    const tenantSlug = user.tenantId ? await this.users.getTenantSlug(user.tenantId) : null;
+    return {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      tenantId: user.tenantId,
+      tenantSlug,
+    };
   }
 }
 

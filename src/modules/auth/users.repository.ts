@@ -54,4 +54,10 @@ export class UsersRepository {
     const rows = await db.select({ plan: tenants.plan }).from(tenants).where(eq(tenants.id, tenantId)).limit(1);
     return rows[0]?.plan ?? null;
   }
+
+  /** Слаг тенанта пользователя (для auth-ответов). */
+  async getTenantSlug(tenantId: string): Promise<string | null> {
+    const rows = await db.select({ slug: tenants.slug }).from(tenants).where(eq(tenants.id, tenantId)).limit(1);
+    return rows[0]?.slug ?? null;
+  }
 }

@@ -46,6 +46,8 @@ export interface UserResponse {
   phone: string | null;
   role: string;
   tenantId: string | null;
+  /** Слаг точки пользователя — фронтенд резолвит X-Tenant-Slug по нему. */
+  tenantSlug: string | null;
 }
 
 export interface TokenPairResponse {
