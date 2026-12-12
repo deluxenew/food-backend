@@ -19,6 +19,11 @@ export const envSchema = z.object({
   TENANT_DOMAIN_SUFFIX: z.string().default('localhost'),
   CORS_EXTRA_ORIGINS: z.string().default(''),
 
+  /** Базовый URL фронтенда — из него собирается ссылка сброса пароля в письме. */
+  FRONTEND_BASE_URL: z.string().default('http://localhost:3000'),
+  /** Время жизни одноразового токена восстановления пароля (минуты). */
+  PASSWORD_RESET_TTL_MINUTES: z.coerce.number().int().positive().default(60),
+
   MOCK_PAYMENTS: z
     .string()
     .default('true')

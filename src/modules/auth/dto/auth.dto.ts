@@ -34,10 +34,35 @@ export const customerSchema = z.object({
   email: z.string().email().max(200).optional(),
 });
 
+/**
+ * Регистрация клиента витрины паролем: email + телефон образуют связку
+ * (вход по любому из них), пароль — для входа и восстановления через почту.
+ */
+export const customerRegisterSchema = z.object({
+  name: z.string().min(1).max(200),
+  email: z.string().email().max(200),
+  phone: z.string().regex(/^\+?[0-9]{10,15}$/),
+  password: z.string().min(8, 'Пароль минимум 8 символов').max(200),
+});
+
+/** Запрос сброса пароля: email или телефон (определяется по «@»). */
+export const passwordRequestSchema = z.object({
+  identifier: z.string().min(1, 'Укажите email или телефон').max(200),
+});
+
+/** Сброс пароля по токену из письма. */
+export const passwordResetSchema = z.object({
+  token: z.string().min(32, 'Некорректный токен').max(200),
+  password: z.string().min(8, 'Пароль минимум 8 символов').max(200),
+});
+
 export type LoginDto = z.infer<typeof loginSchema>;
 export type RegisterDto = z.infer<typeof registerSchema>;
 export type RefreshDto = z.infer<typeof refreshSchema>;
 export type CustomerDto = z.infer<typeof customerSchema>;
+export type CustomerRegisterDto = z.infer<typeof customerRegisterSchema>;
+export type PasswordRequestDto = z.infer<typeof passwordRequestSchema>;
+export type PasswordResetDto = z.infer<typeof passwordResetSchema>;
 
 export interface UserResponse {
   id: string;

@@ -49,6 +49,14 @@ export class UsersRepository {
     await db.update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, id));
   }
 
+  /** Установка/смена хеша пароля (регистрация с паролем, сброс пароля). */
+  async setPassword(id: string, passwordHash: string): Promise<void> {
+    await db
+      .update(users)
+      .set({ passwordHash, updatedAt: new Date() })
+      .where(eq(users.id, id));
+  }
+
   /** План тенанта пользователя (для /auth/me). */
   async getTenantPlan(tenantId: string): Promise<string | null> {
     const rows = await db.select({ plan: tenants.plan }).from(tenants).where(eq(tenants.id, tenantId)).limit(1);

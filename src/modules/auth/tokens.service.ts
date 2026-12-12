@@ -111,6 +111,14 @@ export class TokensService {
       .where(and(eq(refreshTokens.familyId, row.familyId), isNull(refreshTokens.revokedAt)));
   }
 
+  /** Смена пароля: гасим все активные refresh-токены пользователя (требование повторного входа). */
+  async revokeAllForUser(userId: string): Promise<void> {
+    await db
+      .update(refreshTokens)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(refreshTokens.userId, userId), isNull(refreshTokens.revokedAt)));
+  }
+
   private async loadAuthUser(userId: string): Promise<AuthUser> {
     const rows = await db.select().from(users).where(eq(users.id, userId)).limit(1);
     const user = rows[0];

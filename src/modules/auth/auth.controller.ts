@@ -4,16 +4,44 @@ import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { Public } from '../../common/decorators/public.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { zodPipe } from '../../common/pipes/zod-validation.pipe';
-import { customerSchema, loginSchema, refreshSchema, registerSchema, type CustomerDto, type LoginDto, type RefreshDto, type RegisterDto } from './dto/auth.dto';
+import {
+  customerRegisterSchema,
+  customerSchema,
+  loginSchema,
+  passwordRequestSchema,
+  passwordResetSchema,
+  refreshSchema,
+  registerSchema,
+  type CustomerDto,
+  type CustomerRegisterDto,
+  type LoginDto,
+  type PasswordRequestDto,
+  type PasswordResetDto,
+  type RefreshDto,
+  type RegisterDto,
+} from './dto/auth.dto';
 import { AuthService } from './auth.service';
+import { PasswordResetService } from './password-reset.service';
 
 function tokenMeta(req: Request): { userAgent?: string; ip?: string } {
   return { userAgent: req.headers['user-agent'], ip: req.ip };
 }
 
+/** Tenant-слаг витрины из query (?tenant=slug); /auth не проходит tenant-middleware. */
+function requireTenantSlug(req: Request): string {
+  const slug = (req.query as Record<string, unknown>).tenant;
+  if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/.test(slug)) {
+    throw new AppError(ErrorCode.VALIDATION_ERROR, 'Нужен query-параметр tenant (slug точки)');
+  }
+  return slug;
+}
+
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly auth: AuthService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly passwordResetService: PasswordResetService,
+  ) {}
 
   @Public()
   @Post('login')
@@ -54,10 +82,30 @@ export class AuthController {
     @Body(zodPipe({ body: customerSchema })) dto: CustomerDto,
     @Req() req: Request,
   ) {
-    const slug = (req.query as Record<string, unknown>).tenant;
-    if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/.test(slug)) {
-      throw new AppError(ErrorCode.VALIDATION_ERROR, 'Нужен query-параметр tenant (slug точки)');
-    }
-    return this.auth.customerEntry(slug, dto, tokenMeta(req));
+    return this.auth.customerEntry(requireTenantSlug(req), dto, tokenMeta(req));
+  }
+
+  /** Регистрация клиента витрины паролем (email + телефон + пароль). */
+  @Public()
+  @Post('customer-register')
+  async customerRegister(
+    @Body(zodPipe({ body: customerRegisterSchema })) dto: CustomerRegisterDto,
+    @Req() req: Request,
+  ) {
+    return this.auth.customerRegister(requireTenantSlug(req), dto, tokenMeta(req));
+  }
+
+  /** Запрос ссылки сброса пароля (email или телефон) — письмо на почту аккаунта. */
+  @Public()
+  @Post('password-request')
+  async passwordRequest(@Body(zodPipe({ body: passwordRequestSchema })) dto: PasswordRequestDto) {
+    return this.passwordResetService.requestReset(dto.identifier);
+  }
+
+  /** Сброс пароля по токену из письма. */
+  @Public()
+  @Post('password-reset')
+  async passwordReset(@Body(zodPipe({ body: passwordResetSchema })) dto: PasswordResetDto) {
+    return this.passwordResetService.resetPassword(dto.token, dto.password);
   }
 }

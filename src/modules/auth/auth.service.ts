@@ -9,7 +9,7 @@ import { PasswordService } from './password.service';
 import { TokensService, type AuthUser, type TokenMeta } from './tokens.service';
 import { UsersRepository, type UserRow } from './users.repository';
 import { TenantsService } from '../tenants/tenants.service';
-import type { CustomerDto, LoginDto, RegisterDto, TokenPairResponse, UserResponse } from './dto/auth.dto';
+import type { CustomerDto, CustomerRegisterDto, LoginDto, RegisterDto, TokenPairResponse, UserResponse } from './dto/auth.dto';
 
 function normalizePhone(phone: string): string {
   return phone.replace(/[\s()-]/g, '');
@@ -112,6 +112,60 @@ export class AuthService {
         .onConflictDoUpdate({
           target: [customers.tenantId, customers.phone],
           set: { name: dto.name, email: dto.email ?? null, updatedAt: new Date() },
+        });
+    });
+
+    await this.users.touchLogin(user.id);
+    const pair = await this.tokens.issuePair(toAuthUser(user), meta);
+    return { ...pair, user: await this.toUserResponse(user) };
+  }
+
+  /**
+   * Регистрация клиента витрины паролем: email + телефон образуют связку
+   * (дальнейший вход по любому из них + пароль), пароль хешируется.
+   * Tenant резолвится по slug из query (?tenant=slug).
+   */
+  async customerRegister(tenantSlug: string, dto: CustomerRegisterDto, meta: TokenMeta): Promise<TokenPairResponse> {
+    const phone = normalizePhone(dto.phone);
+    const email = dto.email.trim();
+
+    const [tenant] = await db
+      .select({ id: tenants.id, status: tenants.status })
+      .from(tenants)
+      .where(eq(tenants.slug, tenantSlug))
+      .limit(1);
+    if (!tenant) {
+      throw new AppError(ErrorCode.TENANT_NOT_FOUND, `Тенант "${tenantSlug}" не найден`);
+    }
+    if (tenant.status === 'SUSPENDED') {
+      throw new AppError(ErrorCode.FORBIDDEN, 'Тенант приостановлен');
+    }
+
+    // Email и телефон уникальны платформы — занятость проверяем заранее.
+    if (await this.users.findByEmail(email)) {
+      throw new AppError(ErrorCode.CONFLICT, 'Email уже зарегистрирован');
+    }
+    if (await this.users.findByPhone(phone)) {
+      throw new AppError(ErrorCode.CONFLICT, 'Телефон уже зарегистрирован');
+    }
+
+    const user = await this.users.create({
+      email,
+      phone,
+      passwordHash: await this.password.hash(dto.password),
+      name: dto.name,
+      role: 'CUSTOMER',
+      tenantId: tenant.id,
+    });
+
+    // Карточка клиента в тенантовой схеме (upsert по tenant+phone).
+    await withTenantTx(tenant.id, async (tx) => {
+      await tx
+        .insert(customers)
+        .values({ tenantId: tenant.id, name: dto.name, phone, email })
+        .onConflictDoUpdate({
+          target: [customers.tenantId, customers.phone],
+          set: { name: dto.name, email, updatedAt: new Date() },
         });
     });
 

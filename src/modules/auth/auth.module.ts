@@ -2,9 +2,11 @@ import { Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import type { SignOptions } from 'jsonwebtoken';
 import { configuration } from '../../config/configuration';
+import { MailService } from '../../common/mail/mail.service';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { PasswordService } from './password.service';
+import { PasswordResetService } from './password-reset.service';
 import { TokensService } from './tokens.service';
 import { UsersRepository } from './users.repository';
 import { TenantsModule } from '../tenants/tenants.module';
@@ -23,7 +25,7 @@ import { TenantsModule } from '../tenants/tenants.module';
     TenantsModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, PasswordService, TokensService, UsersRepository],
+  providers: [AuthService, PasswordService, PasswordResetService, TokensService, UsersRepository, MailService],
   exports: [TokensService],
 })
 export class AuthModule {}

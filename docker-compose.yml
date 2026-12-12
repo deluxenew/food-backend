@@ -27,6 +27,14 @@ services:
       timeout: 3s
       retries: 10
 
+  # Локальный SMTP-catcher для dev: письма не уходят наружу, ловятся здесь.
+  # SMTP для backend — localhost:1025, веб-интерфейс писем — http://localhost:8025.
+  mailhog:
+    image: mailhog/mailhog:latest
+    ports:
+      - '1025:1025'
+      - '8025:8025'
+
   api:
     build: .
     env_file: .env
