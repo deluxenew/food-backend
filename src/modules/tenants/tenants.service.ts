@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { subscriptions } from '../../database/schema/public/subscriptions';
+import { auditLogs } from '../../database/schema/public/audit-logs';
 import { tenants, users } from '../../database/schema/public/index';
+import { kopecksToRubbles } from '../../common/money/money';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import { hashPassword } from '../../common/security/password';
@@ -173,6 +175,32 @@ export class TenantsService {
     return updated!;
   }
 
+  /**
+   * Публичная инфа о точке для витрины (без авторизации): имя/статус/план
+   * из public.tenants + публичный срез tenant_settings. PII (email) не отдаём.
+   */
+  async publicInfo(tenantId: string): Promise<{
+    id: string;
+    slug: string;
+    name: string;
+    status: string;
+    plan: string;
+    phone: string | null;
+    settings: SettingsResponse;
+  }> {
+    const tenant = await this.getById(tenantId);
+    const settings = await this.getSettings(tenantId);
+    return {
+      id: tenant.id,
+      slug: tenant.slug,
+      name: tenant.name,
+      status: tenant.status,
+      plan: tenant.plan,
+      phone: tenant.phone,
+      settings,
+    };
+  }
+
   async getSettings(tenantId: string): Promise<SettingsResponse> {
     return withTenantTx(tenantId, async (tx) => {
       const rows = await tx.select().from(tenantSettings).where(eq(tenantSettings.tenantId, tenantId)).limit(1);
@@ -212,6 +240,46 @@ export class TenantsService {
       });
       return toSettingsResponse(settings);
     });
+  }
+
+  /** Платформенный журнал аудита (SUPER_ADMIN). */
+  async listAuditLogs(query: { tenantId?: string; limit: number }) {
+    const rows = await db
+      .select()
+      .from(auditLogs)
+      .where(query.tenantId ? eq(auditLogs.tenantId, query.tenantId) : undefined)
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(query.limit);
+    return rows.map((r) => ({
+      id: r.id,
+      tenantId: r.tenantId,
+      userId: r.userId,
+      action: r.action,
+      entityType: r.entityType,
+      entityId: r.entityId,
+      changes: r.changes,
+      requestId: r.requestId,
+      ip: r.ip,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  }
+
+  /** Платформенные подписки с joined-данными точки (SUPER_ADMIN). */
+  async listSubscriptions() {
+    const rows = await db
+      .select({ subscription: subscriptions, tenantSlug: tenants.slug, tenantName: tenants.name })
+      .from(subscriptions)
+      .innerJoin(tenants, eq(subscriptions.tenantId, tenants.id));
+    return rows.map((r) => ({
+      tenantId: r.subscription.tenantId,
+      tenantSlug: r.tenantSlug,
+      tenantName: r.tenantName,
+      plan: r.subscription.plan,
+      amount: kopecksToRubbles(r.subscription.amountKopecks),
+      status: r.subscription.status,
+      currentPeriodEnd: r.subscription.currentPeriodEnd.toISOString(),
+      nextBillingAt: r.subscription.nextBillingAt.toISOString(),
+    }));
   }
 
   async ensureSubscription(tenantId: string, plan: string): Promise<void> {

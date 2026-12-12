@@ -13,9 +13,13 @@ export const orderItemSchema = z.object({
   comment: z.string().max(300).optional(),
 });
 
+/**
+ * Адрес доставки. lat/lon опциональны: витрина может отдавать только текст —
+ * тогда проверка зоны и дистанция пропускаются, тариф = базовый.
+ */
 export const deliveryAddressSchema = z.object({
-  lat: z.number().min(-90).max(90),
-  lon: z.number().min(-180).max(180),
+  lat: z.number().min(-90).max(90).optional(),
+  lon: z.number().min(-180).max(180).optional(),
   text: z.string().max(300).optional(),
 });
 

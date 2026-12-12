@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Public } from '../../common/decorators/public.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { zodPipe } from '../../common/pipes/zod-validation.pipe';
@@ -6,10 +7,13 @@ import { paginationQuerySchema, pageMeta } from '../../common/dto/pagination.dto
 import { requireTenantId } from '../../common/tenant-required';
 import { TenantsService } from './tenants.service';
 import {
+  auditQuerySchema,
   createTenantSchema,
   settingsPatchSchema,
   tenantPlanSchema,
   tenantStatusSchema,
+  uuidParamSchema,
+  type AuditQueryDto,
   type CreateTenantDto,
   type SettingsPatchDto,
   type TenantPlanDto,
@@ -38,6 +42,20 @@ export class PlatformTenantsController {
     };
   }
 
+  @Get(':id')
+  async get(@Param('id', zodPipe({ param: uuidParamSchema })) id: string) {
+    const t = await this.tenants.getById(id);
+    return {
+      id: t.id,
+      slug: t.slug,
+      name: t.name,
+      plan: t.plan,
+      status: t.status,
+      phone: t.phone,
+      createdAt: t.createdAt.toISOString(),
+    };
+  }
+
   @Post()
   async create(@Body(zodPipe({ body: createTenantSchema })) dto: CreateTenantDto) {
     const result = await this.tenants.createTenant(dto);
@@ -59,6 +77,42 @@ export class PlatformTenantsController {
   @Patch(':id/plan')
   async changePlan(@Param('id') id: string, @Body(zodPipe({ body: tenantPlanSchema })) dto: TenantPlanDto) {
     return this.tenants.changePlan(id, dto.plan);
+  }
+}
+
+/** Платформенный журнал аудита (SUPER_ADMIN). */
+@Controller('platform/audit')
+@Roles('SUPER_ADMIN')
+export class PlatformAuditController {
+  constructor(private readonly tenants: TenantsService) {}
+
+  @Get()
+  async list(@Query(zodPipe({ query: auditQuerySchema })) query: AuditQueryDto) {
+    return this.tenants.listAuditLogs(query);
+  }
+}
+
+/** Платформенные подписки (SUPER_ADMIN). */
+@Controller('platform/subscriptions')
+@Roles('SUPER_ADMIN')
+export class PlatformSubscriptionsController {
+  constructor(private readonly tenants: TenantsService) {}
+
+  @Get()
+  async list() {
+    return this.tenants.listSubscriptions();
+  }
+}
+
+/** Публичная инфа о точке для витрины (без авторизации). */
+@Controller('tenant')
+export class TenantPublicController {
+  constructor(private readonly tenants: TenantsService) {}
+
+  @Public()
+  @Get('info')
+  async info(@CurrentTenant() tenant: { id: string } | undefined) {
+    return this.tenants.publicInfo(requireTenant(tenant).id);
   }
 }
 

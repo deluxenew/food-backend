@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { db } from '../../database/connection';
 import { tenants } from '../../database/schema/public/tenants';
@@ -177,6 +177,19 @@ export class PaymentsService {
       if (found[0]) return this.handleWebhook(tenant.id, providerPaymentId, status);
     }
     throw new AppError(ErrorCode.NOT_FOUND, 'Платёж не найден');
+  }
+
+  /** История платежей точки (персонал, админ-панель). */
+  async listPayments(tenantId: string, limit = 100): Promise<PaymentResponse[]> {
+    return withTenantTx(tenantId, async (tx) => {
+      const rows = await tx
+        .select()
+        .from(payments)
+        .where(eq(payments.tenantId, tenantId))
+        .orderBy(desc(payments.createdAt))
+        .limit(limit);
+      return rows.map((r) => toResponse(r, null));
+    });
   }
 
   async getPayment(tenantId: string, paymentId: string): Promise<PaymentResponse> {

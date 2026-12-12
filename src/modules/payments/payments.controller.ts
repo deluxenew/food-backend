@@ -2,6 +2,7 @@ import { Body, Controller, Get, Headers, Param, Post, Req } from '@nestjs/common
 import type { Request } from 'express';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { Public } from '../../common/decorators/public.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { requireTenantId } from '../../common/tenant-required';
 import { zodPipe } from '../../common/pipes/zod-validation.pipe';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
@@ -26,6 +27,13 @@ export class PaymentsController {
       provider: dto.provider,
       idempotencyKey,
     });
+  }
+
+  /** История платежей точки (персонал). */
+  @Get()
+  @Roles('TENANT_OWNER', 'MANAGER', 'STAFF')
+  async list(@CurrentTenant() tenant: { id: string } | undefined) {
+    return this.payments.listPayments(requireTenantId(tenant));
   }
 
   @Get(':id')

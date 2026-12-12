@@ -35,7 +35,16 @@ export const settingsPatchSchema = z.object({
   acceptsOrders: z.boolean().optional(),
 });
 
+export const auditQuerySchema = z.object({
+  tenantId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+
+/** UUID-параметр :id — иначе невалидный uuid уходит в PG и даёт 500. */
+export const uuidParamSchema = z.string().uuid();
+
 export type CreateTenantDto = z.infer<typeof createTenantSchema>;
 export type TenantStatusDto = z.infer<typeof tenantStatusSchema>;
 export type TenantPlanDto = z.infer<typeof tenantPlanSchema>;
 export type SettingsPatchDto = z.infer<typeof settingsPatchSchema>;
+export type AuditQueryDto = z.infer<typeof auditQuerySchema>;

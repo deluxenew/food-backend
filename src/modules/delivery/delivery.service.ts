@@ -75,6 +75,24 @@ export class DeliveryService {
     });
   }
 
+  /** Справочник курьеров точки (для админ-панели). */
+  async listCouriers(tenantId: string): Promise<Array<{ id: string; name: string; phone: string; status: string; currentOrderId: string | null }>> {
+    return withTenantTx(tenantId, async (tx) => {
+      const rows = await tx
+        .select()
+        .from(couriers)
+        .where(and(eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+        .orderBy(desc(couriers.createdAt));
+      return rows.map((c) => ({
+        id: c.id,
+        name: c.name,
+        phone: c.phone,
+        status: c.status,
+        currentOrderId: c.currentOrderId,
+      }));
+    });
+  }
+
   /**
    * Атомарный accept: UPDATE ... WHERE courier_id IS NULL AND status='WAITING'.
    * Гонка двух курьеров разрешима только одному (остальной — 409).

@@ -38,6 +38,7 @@ import { orderNumberSeq } from './schema/tenant/order-number-seq';
 import { queueItems } from './schema/tenant/queue-items';
 import { deliveryOrders } from './schema/tenant/delivery-orders';
 import { payments } from './schema/tenant/payments';
+import { AnalyticsService } from '../modules/analytics/analytics.service';
 
 const logger = new Logger('seed');
 
@@ -801,7 +802,25 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
   // 4. Демо-данные тенанта.
   await seedTenantDemoData(tenantId);
 
+  // 5. Демо-агрегаты статистики (иначе nightly-джоба ещё не отработала → дашборды пустые).
+  await seedStatsForTenant(tenantId);
+
   logger.log(`Тенант ${spec.slug} создан (${spec.plan}), schema=${schemaName}`);
+}
+
+/**
+ * Наполняет order_stats_daily за последние N дней идемпотентной агрегацией
+ * (upsert по PK). Нужно, чтобы дашборды аналитики не были пустыми до первого
+ * ночного прогона. Ad-агрегация тоже вызывается, но при пустых impression-ах
+ * просто не создаёт строк.
+ */
+export async function seedStatsForTenant(tenantId: string, days = 14): Promise<void> {
+  const analytics = new AnalyticsService();
+  const today = new Date();
+  for (let i = days - 1; i >= 0; i--) {
+    const day = new Date(today.getTime() - i * 24 * 3_600_000);
+    await analytics.aggregateDay(tenantId, day);
+  }
 }
 
 /** Точка входа для CLI (npm run db:seed) и для e2e globalSetup. */

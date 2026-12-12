@@ -52,6 +52,18 @@ export class DeliveryController {
   }
 }
 
+/** Справочник курьеров точки (персонал). */
+@Controller('tenant/couriers')
+@Roles('TENANT_OWNER', 'MANAGER', 'STAFF')
+export class CourierDirectoryController {
+  constructor(private readonly delivery: DeliveryService) {}
+
+  @Get()
+  async list(@CurrentTenant() tenant: { id: string } | undefined) {
+    return this.delivery.listCouriers(requireTenantId(tenant));
+  }
+}
+
 /** Приложение курьера. */
 @Controller('courier')
 @Roles('COURIER')

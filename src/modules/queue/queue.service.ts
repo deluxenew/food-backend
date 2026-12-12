@@ -5,6 +5,7 @@ import { queueItems } from '../../database/schema/tenant/queue-items';
 import { stations } from '../../database/schema/tenant/stations';
 import { orders } from '../../database/schema/tenant/orders';
 import { orderItems } from '../../database/schema/tenant/order-items';
+import { customers } from '../../database/schema/tenant/customers';
 import { products } from '../../database/schema/tenant/products';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { writeOutboxEvent } from '../outbox/outbox.service';
@@ -25,10 +26,18 @@ export interface QueueEntry {
   position: number;
   stationId: string | null;
   stationName: string | null;
+  /** Тип станции (GRILL/ASSEMBLY/PACKING/CUSTOM) — для группировки на планшете. */
+  stationType: string | null;
   priority: number;
   estimatedMinutes: number;
   startedAt: string | null;
   createdAt: string;
+  /** Имя клиента (join customers) — null для заказов без телефона. */
+  customerName: string | null;
+  /** Краткий состав заказа: «2× Шаурма, 1× Кола». */
+  itemsSummary: string;
+  /** Комментарий к заказу. */
+  note: string | null;
 }
 
 @Injectable()
@@ -174,11 +183,39 @@ async function buildQueue(tx: TenantTx, tenantId: string): Promise<QueueEntry[]>
 
   if (items.length === 0) return [];
 
+  const orderIds = items.map((i) => i.orderId);
+
   const orderRows = await tx
-    .select({ id: orders.id, orderNumber: orders.orderNumber, status: orders.status, createdAt: orders.createdAt })
+    .select({
+      id: orders.id,
+      orderNumber: orders.orderNumber,
+      status: orders.status,
+      createdAt: orders.createdAt,
+      customerId: orders.customerId,
+      comment: orders.comment,
+    })
     .from(orders)
-    .where(inArray(orders.id, items.map((i) => i.orderId)));
+    .where(inArray(orders.id, orderIds));
   const orderMap = new Map(orderRows.map((o) => [o.id, o]));
+
+  // Имена клиентов пачкой (для отображения на кухонном планшете).
+  const customerIds = [...new Set(orderRows.map((o) => o.customerId).filter((id): id is string => id !== null))];
+  const customerRows = customerIds.length
+    ? await tx.select({ id: customers.id, name: customers.name }).from(customers).where(inArray(customers.id, customerIds))
+    : [];
+  const customerMap = new Map(customerRows.map((c) => [c.id, c.name]));
+
+  // Состав позиций пачкой — строка «2× Шаурма, 1× Кола» для карточки очереди.
+  const itemRows = await tx
+    .select({ orderId: orderItems.orderId, name: orderItems.productNameSnapshot, quantity: orderItems.quantity })
+    .from(orderItems)
+    .where(inArray(orderItems.orderId, orderIds));
+  const itemsByOrder = new Map<string, string[]>();
+  for (const row of itemRows) {
+    const list = itemsByOrder.get(row.orderId) ?? [];
+    list.push(`${row.quantity}× ${row.name}`);
+    itemsByOrder.set(row.orderId, list);
+  }
 
   const stationRows = await tx.select().from(stations).where(eq(stations.tenantId, tenantId));
   const stationMap = new Map(stationRows.map((s) => [s.id, s]));
@@ -194,10 +231,14 @@ async function buildQueue(tx: TenantTx, tenantId: string): Promise<QueueEntry[]>
       position: item.position,
       stationId: item.stationId,
       stationName: station?.name ?? null,
+      stationType: station?.type ?? null,
       priority: item.priority,
       estimatedMinutes: item.estimatedMinutes,
       startedAt: item.startedAt?.toISOString() ?? null,
       createdAt: item.createdAt.toISOString(),
+      customerName: order?.customerId ? (customerMap.get(order.customerId) ?? null) : null,
+      itemsSummary: (itemsByOrder.get(item.orderId) ?? []).join(', '),
+      note: order?.comment ?? null,
     };
   });
 }

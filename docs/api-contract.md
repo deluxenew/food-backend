@@ -140,6 +140,7 @@
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
 | POST | `/payments` | public | интент: `{orderId, method, provider?}` → `providerPaymentId`, `confirmationUrl` |
+| GET | `/payments` | TENANT_OWNER, MANAGER, STAFF | история платежей точки |
 | GET | `/payments/:id` | auth (участник тенанта) | статус платежа |
 | POST | `/payments/webhooks/:provider` | public | колбэк провайдера, HMAC-подпись по rawBody |
 
@@ -160,10 +161,12 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 |---|---|---|---|
 | POST | `/tenant/delivery/calculate-fee` | public | тариф+зона по точке (turf point-in-polygon + haversine) |
 | GET | `/tenant/delivery` | TENANT_OWNER, MANAGER | список доставок |
+| GET | `/tenant/couriers` | TENANT_OWNER, MANAGER, STAFF | справочник курьеров точки |
 | POST | `/tenant/delivery/:id/assign` | TENANT_OWNER, MANAGER | назначить курьера |
 | PATCH | `/tenant/delivery/:id/status` | TENANT_OWNER, MANAGER, COURIER | статус доставки |
 
-Вне зоны → `422 DELIVERY_OUT_OF_ZONE`.
+Вне зоны → `422 DELIVERY_OUT_OF_ZONE`. `deliveryAddress.lat/lon` **опциональны**: если координат нет
+(витрина отдаёт только текст), проверка зоны и дистанция пропускаются, тариф = базовый.
 
 ### Курьер — `/courier` (роль COURIER, фича `delivery`)
 
@@ -185,6 +188,7 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
+| GET | `/tenant/info` | **public** | публичная инфа о точке для витрины: имя/статус/план/телефон + настройки (logo, colors, hours, зона, тарифы) |
 | GET | `/tenant/settings` | auth (участник) | настройки точки |
 | PATCH | `/tenant/settings` | TENANT_OWNER, MANAGER | патч настроек (логотип, часы, зона, тарифы) |
 
@@ -216,6 +220,8 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 | POST | `/platform/tenants` | создать тенант (проект схемы `tenant_{slug}`) |
 | PATCH | `/platform/tenants/:id/status` | ACTIVE / SUSPENDED |
 | PATCH | `/platform/tenants/:id/plan` | FREE / BASIC / BUSINESS / PREMIUM |
+| GET | `/platform/audit` | журнал аудита (`?tenantId=`, `?limit=`) |
+| GET | `/platform/subscriptions` | подписки + joined-данные точки |
 
 ---
 

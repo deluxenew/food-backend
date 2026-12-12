@@ -38,6 +38,9 @@ export interface OrderResponse {
   deliveryAddress: unknown;
   version: number;
   customerAccessToken?: string;
+  /** Гостевые данные (join customers); null — если телефон не передавался. */
+  customerName: string | null;
+  customerPhone: string | null;
   createdAt: string;
   items: {
     id: string;
@@ -93,17 +96,22 @@ export class OrdersService {
       const optionMap = new Map(optionRows.map((o) => [o.id, o]));
 
       // Доставка: зона + расстояние (от centroid зоны — approximation).
+      // Без lat/lon (только текст адреса) зона и дистанция пропускаются → базовый тариф.
       let deliveryDistance: number | null = null;
-      if (dto.orderType === 'DELIVERY' && dto.deliveryAddress) {
+      const hasCoords =
+        typeof dto.deliveryAddress?.lat === 'number' && typeof dto.deliveryAddress?.lon === 'number';
+      if (dto.orderType === 'DELIVERY' && dto.deliveryAddress && hasCoords) {
         const zone = settings.deliveryZone;
-        if (zone && !isInsideDeliveryZone(dto.deliveryAddress, zone)) {
+        if (zone && !isInsideDeliveryZone({ lat: dto.deliveryAddress.lat!, lon: dto.deliveryAddress.lon! }, zone)) {
           throw new AppError(ErrorCode.DELIVERY_OUT_OF_ZONE, 'Адрес доставки вне зоны обслуживания', {
             address: dto.deliveryAddress,
           });
         }
         if (zone) {
           const centroid = polygonCentroid(zone);
-          if (centroid) deliveryDistance = roundMeters(distanceMeters(dto.deliveryAddress, centroid));
+          if (centroid) {
+            deliveryDistance = roundMeters(distanceMeters({ lat: dto.deliveryAddress.lat!, lon: dto.deliveryAddress.lon! }, centroid));
+          }
         }
       }
 
@@ -125,16 +133,18 @@ export class OrdersService {
         return { quantity: item.quantity, unitPriceKopecks: product.priceKopecks, modifiersDeltaKopecks: delta };
       });
 
+      // Адрес без координат (только текст): дистанция неизвестна → км = 0,
+      // но базовый тариф всё равно применяется (контракт api-contract.md).
       const pricing = calculatePricing(
         pricingItems,
         dto.orderType,
-        deliveryDistance === null
-          ? null
-          : {
+        dto.orderType === 'DELIVERY' && dto.deliveryAddress
+          ? {
               baseFeeKopecks: settings.deliveryBaseFeeKopecks,
               perKmKopecks: settings.deliveryPerKmKopecks,
-              distanceMeters: deliveryDistance,
-            },
+              distanceMeters: deliveryDistance ?? 0,
+            }
+          : null,
       );
 
       if (settings.minOrderKopecks > 0 && pricing.subtotalKopecks < settings.minOrderKopecks) {
@@ -233,7 +243,10 @@ export class OrdersService {
         },
       });
 
-      return toOrderResponse(created, insertedItems, { includeAccessToken: true });
+      return toOrderResponse(created, insertedItems, {
+        includeAccessToken: true,
+        customer: dto.customerPhone ? { name: dto.customerName ?? 'Гость', phone: dto.customerPhone } : null,
+      });
     });
   }
 
@@ -259,8 +272,19 @@ export class OrdersService {
         ? await tx.select().from(orderItems).where(inArray(orderItems.orderId, ids)).orderBy(asc(orderItems.createdAt))
         : [];
 
+      // Клиенты пачкой (имя/телефон гостя).
+      const customerIds = [...new Set(rows.map((r) => r.customerId).filter((id): id is string => id !== null))];
+      const customerRows = customerIds.length
+        ? await tx.select().from(customers).where(inArray(customers.id, customerIds))
+        : [];
+      const customerMap = new Map(customerRows.map((c) => [c.id, { name: c.name, phone: c.phone }]));
+
       return {
-        items: rows.map((row) => toOrderResponse(row, items.filter((i) => i.orderId === row.id), {})),
+        items: rows.map((row) =>
+          toOrderResponse(row, items.filter((i) => i.orderId === row.id), {
+            customer: row.customerId ? (customerMap.get(row.customerId) ?? null) : null,
+          }),
+        ),
         total: countRows[0]?.count ?? 0,
       };
     });
@@ -285,7 +309,8 @@ export class OrdersService {
       }
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
-      return toOrderResponse(order, items, { includeAccessToken: isStaff });
+      const customer = await fetchCustomer(tx, order.customerId);
+      return toOrderResponse(order, items, { includeAccessToken: isStaff, customer });
     });
   }
 
@@ -374,7 +399,8 @@ export class OrdersService {
       });
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
-      return toOrderResponse(updated!, items, {});
+      const customer = await fetchCustomer(tx, updated!.customerId);
+      return toOrderResponse(updated!, items, { customer });
     });
   }
 
@@ -427,9 +453,21 @@ export class OrdersService {
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const [updated] = await tx.select().from(orders).where(eq(orders.id, order.id)).limit(1);
-      return toOrderResponse(updated!, items, {});
+      const customer = await fetchCustomer(tx, updated!.customerId);
+      return toOrderResponse(updated!, items, { customer });
     });
   }
+}
+
+/** Данные клиента для OrderResponse (join tenant.customers). */
+async function fetchCustomer(tx: TenantTx, customerId: string | null): Promise<{ name: string; phone: string } | null> {
+  if (!customerId) return null;
+  const rows = await tx
+    .select({ name: customers.name, phone: customers.phone })
+    .from(customers)
+    .where(eq(customers.id, customerId))
+    .limit(1);
+  return rows[0] ? { name: rows[0].name, phone: rows[0].phone } : null;
 }
 
 /** Атомарная выдача номера: UPDATE ... RETURNING (никакого MAX+1). */
@@ -486,7 +524,11 @@ function polygonCentroid(zone: unknown): GeoPoint | null {
   return { lat: lat / ring.length, lon: lon / ring.length };
 }
 
-function toOrderResponse(order: OrderRow, items: OrderItemRow[], opts: { includeAccessToken?: boolean }): OrderResponse {
+function toOrderResponse(
+  order: OrderRow,
+  items: OrderItemRow[],
+  opts: { includeAccessToken?: boolean; customer?: { name: string; phone: string } | null },
+): OrderResponse {
   return {
     id: order.id,
     orderNumber: order.orderNumber,
@@ -500,6 +542,8 @@ function toOrderResponse(order: OrderRow, items: OrderItemRow[], opts: { include
     deliveryAddress: order.deliveryAddress,
     version: order.version,
     ...(opts.includeAccessToken ? { customerAccessToken: order.customerAccessToken } : {}),
+    customerName: opts.customer?.name ?? null,
+    customerPhone: opts.customer?.phone ?? null,
     createdAt: order.createdAt.toISOString(),
     items: items.map((item) => ({
       id: item.id,
