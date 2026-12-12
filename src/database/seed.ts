@@ -1,0 +1,824 @@
+/**
+ * Seed демо-данных. Идемпотентен: повторный запуск ничего не дублирует.
+ *
+ * Создаёт:
+ *  - public-сущности: SUPER_ADMIN, шаблоны уведомлений, глобальная рекламная
+ *    кампания "My Home 3D" (tenant_id NULL);
+ *  - тенантов demo-shaurma (BUSINESS) и costroma-grill (PREMIUM) со своими
+ *    схемами, подписками, пользователями, меню, заказнами, очередью,
+ *    доставками, платежами и outbox-событиями.
+ *
+ * Деньги везде в копейках (bigint). Пароль всех демо-пользователей ChangeMe123!.
+ */
+import { randomBytes, randomUUID } from 'node:crypto';
+import { eq } from 'drizzle-orm';
+import { Logger } from '@nestjs/common';
+import { pool, db, closeDatabase } from './connection';
+import { provisionTenantSchema } from './tenant-schema.service';
+import { withTenantTx } from './with-tenant-tx';
+import { hashPassword } from '../common/security/password';
+import { tenants } from './schema/public/tenants';
+import { users } from './schema/public/users';
+import { subscriptions } from './schema/public/subscriptions';
+import { notificationTemplates } from './schema/public/notification-templates';
+import { adCampaigns } from './schema/public/ad-campaigns';
+import { adCreatives } from './schema/public/ad-creatives';
+import { outboxEvents } from './schema/public/outbox-events';
+import { tenantSettings } from './schema/tenant/tenant-settings';
+import { stations } from './schema/tenant/stations';
+import { categories } from './schema/tenant/categories';
+import { products } from './schema/tenant/products';
+import { productModifiers } from './schema/tenant/product-modifiers';
+import { modifierOptions } from './schema/tenant/modifier-options';
+import { couriers } from './schema/tenant/couriers';
+import { customers } from './schema/tenant/customers';
+import { orders } from './schema/tenant/orders';
+import { orderItems } from './schema/tenant/order-items';
+import { orderNumberSeq } from './schema/tenant/order-number-seq';
+import { queueItems } from './schema/tenant/queue-items';
+import { deliveryOrders } from './schema/tenant/delivery-orders';
+import { payments } from './schema/tenant/payments';
+
+const logger = new Logger('seed');
+
+const SEED_PASSWORD = 'ChangeMe123!';
+
+const DEFAULT_COLORS = { primary: '#c2703d', secondary: '#f5e6d3', accent: '#e8b23a' };
+const DEFAULT_WORKING_HOURS = {
+  mon: [{ open: '10:00', close: '23:00' }],
+  tue: [{ open: '10:00', close: '23:00' }],
+  wed: [{ open: '10:00', close: '23:00' }],
+  thu: [{ open: '10:00', close: '23:00' }],
+  fri: [{ open: '10:00', close: '23:00' }],
+  sat: [{ open: '10:00', close: '23:00' }],
+  sun: [{ open: '11:00', close: '22:00' }],
+};
+
+/** Зона доставки — квадрат вокруг центра Москвы (GeoJSON Polygon). */
+const DEMO_DELIVERY_ZONE = {
+  type: 'Polygon',
+  coordinates: [
+    [
+      [37.5, 55.7],
+      [37.62, 55.7],
+      [37.62, 55.78],
+      [37.5, 55.78],
+      [37.5, 55.7],
+    ],
+  ],
+};
+
+function schemaNameForSlug(slug: string): string {
+  const schemaName = `tenant_${slug.replace(/-/g, '_')}`;
+  if (!/^tenant_[a-z0-9_]{1,48}$/.test(schemaName)) {
+    throw new Error(`Невалидный slug тенанта: ${slug}`);
+  }
+  return schemaName;
+}
+
+interface TenantSpec {
+  slug: string;
+  name: string;
+  legalName: string;
+  phone: string;
+  email: string;
+  plan: 'BUSINESS' | 'PREMIUM';
+  subscriptionKopecks: number;
+  ownerEmail: string;
+  /** Дополнительные пользователи тенанта (staff/courier). */
+  extraUsers: Array<{ email: string; name: string; role: 'MANAGER' | 'STAFF' | 'COURIER' }>;
+}
+
+const TENANT_SPECS: TenantSpec[] = [
+  {
+    slug: 'demo-shaurma',
+    name: 'Demo Shaurma',
+    legalName: 'ООО «Демо Шаурма»',
+    phone: '+74950000001',
+    email: 'info@demo.local',
+    plan: 'BUSINESS',
+    subscriptionKopecks: 499000, // 4 990.00 ₽/мес
+    ownerEmail: 'owner@demo.local',
+    extraUsers: [
+      { email: 'staff@demo.local', name: 'Staff Demo', role: 'STAFF' },
+      { email: 'courier@demo.local', name: 'Courier Demo', role: 'COURIER' },
+    ],
+  },
+  {
+    slug: 'costroma-grill',
+    name: 'Costroma Grill',
+    legalName: 'ООО «Кострома Гриль»',
+    phone: '+74950000002',
+    email: 'info@costroma.local',
+    plan: 'PREMIUM',
+    subscriptionKopecks: 999000, // 9 990.00 ₽/мес
+    ownerEmail: 'owner@costroma.local',
+    extraUsers: [],
+  },
+];
+
+// ---------------------------------------------------------------------------
+// Меню: 12 позиций по категориям дефолтов (шаурма/напитки/соусы/комбо).
+// ---------------------------------------------------------------------------
+
+interface ProductSeed {
+  categorySlug: string;
+  name: string;
+  slug: string;
+  description: string;
+  priceKopecks: number;
+  preparationTimeMin: number;
+  weightGrams: number;
+  tags: string[];
+}
+
+function productCatalog(): ProductSeed[] {
+  return [
+    {
+      categorySlug: 'shawarma',
+      name: 'Шаурма с курицей',
+      slug: 'shaurma-chicken',
+      description: 'Курица, овощи, соус, лаваш',
+      priceKopecks: 25000,
+      preparationTimeMin: 10,
+      weightGrams: 350,
+      tags: ['хит', 'острое-нет'],
+    },
+    {
+      categorySlug: 'shawarma',
+      name: 'Шаурма с говядиной',
+      slug: 'shaurma-beef',
+      description: 'Говядина, овощи, соус, лаваш',
+      priceKopecks: 27000,
+      preparationTimeMin: 12,
+      weightGrams: 360,
+      tags: ['хит'],
+    },
+    {
+      categorySlug: 'shawarma',
+      name: 'Шаурма вегетарианская',
+      slug: 'shaurma-vegetarian',
+      description: 'Фалафель, овощи, соус, лаваш',
+      priceKopecks: 21000,
+      preparationTimeMin: 8,
+      weightGrams: 300,
+      tags: ['вегетарианское'],
+    },
+    {
+      categorySlug: 'shawarma',
+      name: 'Шаурма острая с курицей',
+      slug: 'shaurma-spicy',
+      description: 'Курица, перец, соус шрирача',
+      priceKopecks: 28000,
+      preparationTimeMin: 11,
+      weightGrams: 355,
+      tags: ['острое'],
+    },
+    {
+      categorySlug: 'shawarma',
+      name: 'Ролл с курицей терияки',
+      slug: 'roll-teriyaki',
+      description: 'Курица, соус терияки, салат',
+      priceKopecks: 26000,
+      preparationTimeMin: 10,
+      weightGrams: 320,
+      tags: [],
+    },
+    {
+      categorySlug: 'drinks',
+      name: 'Кола 0.5',
+      slug: 'cola-05',
+      description: 'Газированный напиток',
+      priceKopecks: 10000,
+      preparationTimeMin: 1,
+      weightGrams: 500,
+      tags: [],
+    },
+    {
+      categorySlug: 'drinks',
+      name: 'Чай чёрный 0.4',
+      slug: 'tea-04',
+      description: 'Чёрный чай с лимоном',
+      priceKopecks: 8000,
+      preparationTimeMin: 3,
+      weightGrams: 400,
+      tags: [],
+    },
+    {
+      categorySlug: 'sauces',
+      name: 'Соус чесночный',
+      slug: 'sauce-garlic',
+      description: 'Чесночный соус, 50 г',
+      priceKopecks: 4000,
+      preparationTimeMin: 1,
+      weightGrams: 50,
+      tags: [],
+    },
+    {
+      categorySlug: 'sauces',
+      name: 'Соус сырный',
+      slug: 'sauce-cheese',
+      description: 'Сырный соус, 50 г',
+      priceKopecks: 5000,
+      preparationTimeMin: 1,
+      weightGrams: 50,
+      tags: [],
+    },
+    {
+      categorySlug: 'combo',
+      name: 'Комбо #1: шаурма + кола',
+      slug: 'combo-1',
+      description: 'Шаурма с курицей + Кола 0.5',
+      priceKopecks: 33000,
+      preparationTimeMin: 12,
+      weightGrams: 850,
+      tags: ['выгодно'],
+    },
+    {
+      categorySlug: 'combo',
+      name: 'Комбо #2: шаурма + чай',
+      slug: 'combo-2',
+      description: 'Шаурма с говядиной + Чай 0.4',
+      priceKopecks: 33500,
+      preparationTimeMin: 14,
+      weightGrams: 760,
+      tags: ['выгодно'],
+    },
+    {
+      categorySlug: 'combo',
+      name: 'Сет на компанию',
+      slug: 'set-company',
+      description: '2 шаурмы + 2 соуса + 2 напитка',
+      priceKopecks: 69000,
+      preparationTimeMin: 20,
+      weightGrams: 1500,
+      tags: ['для-компании'],
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Демо-заказы: 15 штук, покрывающие все статусы и типы.
+// ---------------------------------------------------------------------------
+
+type OrderStatus = 'CREATED' | 'CONFIRMED' | 'COOKING' | 'READY' | 'DELIVERING' | 'COMPLETED' | 'CANCELLED';
+type OrderType = 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
+
+interface OrderSeedSpec {
+  status: OrderStatus;
+  type: OrderType;
+  /** Сколько часов назад создан заказ. */
+  ageHours: number;
+}
+
+const ORDER_SPECS: OrderSeedSpec[] = [
+  { status: 'CREATED', type: 'DINE_IN', ageHours: 0.2 },
+  { status: 'CREATED', type: 'TAKEAWAY', ageHours: 0.3 },
+  { status: 'CONFIRMED', type: 'DINE_IN', ageHours: 0.5 },
+  { status: 'CONFIRMED', type: 'DELIVERY', ageHours: 0.6 },
+  { status: 'COOKING', type: 'DINE_IN', ageHours: 0.8 },
+  { status: 'COOKING', type: 'TAKEAWAY', ageHours: 0.9 },
+  { status: 'READY', type: 'TAKEAWAY', ageHours: 1.0 },
+  { status: 'READY', type: 'DELIVERY', ageHours: 1.1 },
+  { status: 'DELIVERING', type: 'DELIVERY', ageHours: 1.2 },
+  { status: 'COMPLETED', type: 'DINE_IN', ageHours: 3 },
+  { status: 'COMPLETED', type: 'TAKEAWAY', ageHours: 5 },
+  { status: 'COMPLETED', type: 'DELIVERY', ageHours: 26 },
+  { status: 'COMPLETED', type: 'DELIVERY', ageHours: 30 },
+  { status: 'CANCELLED', type: 'TAKEAWAY', ageHours: 8 },
+  { status: 'CANCELLED', type: 'DINE_IN', ageHours: 10 },
+];
+
+function access_token(): string {
+  return randomBytes(24).toString('base64url');
+}
+
+/** Изменение статуса → момент времени (последовательно от createdAt). */
+function statusTimestamps(createdAt: Date, status: OrderStatus) {
+  const m = (minutes: number) => new Date(createdAt.getTime() + minutes * 60_000);
+  switch (status) {
+    case 'CREATED':
+      return { confirmedAt: null, cookingAt: null, readyAt: null, completedAt: null, cancelledAt: null };
+    case 'CONFIRMED':
+      return { confirmedAt: m(1), cookingAt: null, readyAt: null, completedAt: null, cancelledAt: null };
+    case 'COOKING':
+      return { confirmedAt: m(1), cookingAt: m(3), readyAt: null, completedAt: null, cancelledAt: null };
+    case 'READY':
+      return { confirmedAt: m(1), cookingAt: m(3), readyAt: m(13), completedAt: null, cancelledAt: null };
+    case 'DELIVERING':
+      return { confirmedAt: m(1), cookingAt: m(3), readyAt: m(13), completedAt: null, cancelledAt: null };
+    case 'COMPLETED':
+      return { confirmedAt: m(1), cookingAt: m(3), readyAt: m(13), completedAt: m(30), cancelledAt: null };
+    case 'CANCELLED':
+      return { confirmedAt: null, cookingAt: null, readyAt: null, completedAt: null, cancelledAt: m(4) };
+  }
+}
+
+/** Позиция в очереди — только для незавершённых заказов. */
+const QUEUE_STATUSES = new Set<OrderStatus>(['CREATED', 'CONFIRMED', 'COOKING', 'READY']);
+
+async function seedTenantDemoData(tenantId: string): Promise<void> {
+  await withTenantTx(tenantId, async (tx) => {
+    // --- Настройки: зона доставки, тарифы, часы работы ---
+    await tx
+      .insert(tenantSettings)
+      .values({
+        tenantId,
+        colors: DEFAULT_COLORS,
+        workingHours: DEFAULT_WORKING_HOURS,
+        deliveryZone: DEMO_DELIVERY_ZONE,
+        deliveryBaseFeeKopecks: 20000,
+        deliveryPerKmKopecks: 3000,
+        minOrderKopecks: 30000,
+        currency: 'RUB',
+        timezone: 'Europe/Moscow',
+        acceptsOrders: true,
+      })
+      .onConflictDoUpdate({
+        target: tenantSettings.tenantId,
+        set: {
+          colors: DEFAULT_COLORS,
+          workingHours: DEFAULT_WORKING_HOURS,
+          deliveryZone: DEMO_DELIVERY_ZONE,
+          deliveryBaseFeeKopecks: 20000,
+          deliveryPerKmKopecks: 3000,
+          minOrderKopecks: 30000,
+        },
+      });
+
+    // --- Станции (идемпотентно) ---
+    const existingStations = await tx.select({ id: stations.id }).from(stations).where(eq(stations.tenantId, tenantId)).limit(1);
+    let grillStationId: string | null = null;
+    if (existingStations.length === 0) {
+      const inserted = await tx
+        .insert(stations)
+        .values([
+          { tenantId, name: 'Гриль', type: 'GRILL', capacity: 2, stepOrder: 1 },
+          { tenantId, name: 'Сборка', type: 'ASSEMBLY', capacity: 3, stepOrder: 2 },
+          { tenantId, name: 'Упаковка', type: 'PACKING', capacity: 4, stepOrder: 3 },
+        ])
+        .returning({ id: stations.id, type: stations.type });
+      grillStationId = inserted.find((s) => s.type === 'GRILL')?.id ?? null;
+    } else {
+      const [grill] = await tx
+        .select({ id: stations.id })
+        .from(stations)
+        .where(eq(stations.tenantId, tenantId))
+        .limit(1);
+      grillStationId = grill?.id ?? null;
+    }
+
+    // --- Категории (идемпотентно) ---
+    const existingCategories = await tx.select({ id: categories.id, slug: categories.slug }).from(categories).limit(1);
+    let categoryRows = existingCategories;
+    if (categoryRows.length === 0) {
+      categoryRows = await tx
+        .insert(categories)
+        .values([
+          { tenantId, name: 'Шаурма', slug: 'shawarma', sortOrder: 1 },
+          { tenantId, name: 'Напитки', slug: 'drinks', sortOrder: 2 },
+          { tenantId, name: 'Соусы', slug: 'sauces', sortOrder: 3 },
+          { tenantId, name: 'Комбо', slug: 'combo', sortOrder: 4 },
+        ])
+        .returning({ id: categories.id, slug: categories.slug });
+    }
+    const categoryBySlug = new Map(categoryRows.map((c) => [c.slug, c.id]));
+
+    // --- seq номеров заказов ---
+    await tx.insert(orderNumberSeq).values({ tenantId, lastNumber: 0 }).onConflictDoNothing();
+
+    // --- Продукты (идемпотентно по slug) ---
+    const existingProducts = await tx.select({ id: products.id, slug: products.slug }).from(products).limit(1);
+    if (existingProducts.length === 0) {
+      const catalog = productCatalog();
+      const inserted = await tx
+        .insert(products)
+        .values(
+          catalog.map((p, index) => ({
+            tenantId,
+            categoryId: categoryBySlug.get(p.categorySlug) ?? categoryRows[0]!.id,
+            name: p.name,
+            slug: p.slug,
+            description: p.description,
+            priceKopecks: p.priceKopecks,
+            preparationTimeMin: p.preparationTimeMin,
+            weightGrams: p.weightGrams,
+            tags: p.tags,
+            sortOrder: index,
+          })),
+        )
+        .returning({ id: products.id, slug: products.slug, priceKopecks: products.priceKopecks, preparationTimeMin: products.preparationTimeMin });
+
+      // Модификаторы «Размер» для первых двух шаурм.
+      const sizeTargets = inserted.filter((p) => p.slug.startsWith('shaurma-')).slice(0, 2);
+      if (sizeTargets.length > 0) {
+        const modifiers = await tx
+          .insert(productModifiers)
+          .values(sizeTargets.map((p) => ({ tenantId, productId: p.id, name: 'Размер', isRequired: false, maxSelect: 1 })))
+          .returning({ id: productModifiers.id });
+        await tx.insert(modifierOptions).values(
+          modifiers.flatMap((modifier) => [
+            { tenantId, modifierId: modifier.id, name: 'Стандарт', priceDeltaKopecks: 0, isDefault: true, sortOrder: 1 },
+            { tenantId, modifierId: modifier.id, name: 'Большой', priceDeltaKopecks: 5000, isDefault: false, sortOrder: 2 },
+          ]),
+        );
+      }
+    }
+
+    // --- Курьеры ---
+    const existingCouriers = await tx.select({ id: couriers.id }).from(couriers).where(eq(couriers.tenantId, tenantId)).limit(1);
+    if (existingCouriers.length === 0) {
+      await tx.insert(couriers).values([
+        { tenantId, name: 'Иван Курьер', phone: '+79000000010', status: 'AVAILABLE' },
+        { tenantId, name: 'Пётр Курьер', phone: '+79000000011', status: 'OFFLINE' },
+      ]);
+    }
+
+    // --- Клиенты ---
+    const existingCustomers = await tx.select({ id: customers.id }).from(customers).where(eq(customers.tenantId, tenantId)).limit(1);
+    const customerIds: string[] = [];
+    if (existingCustomers.length === 0) {
+      const inserted = await tx
+        .insert(customers)
+        .values(
+          Array.from({ length: 6 }, (_, i) => ({
+            tenantId,
+            name: `Клиент ${i + 1}`,
+            phone: `+790010000${String(i).padStart(2, '0')}`,
+            email: `client${i + 1}@demo.local`,
+          })),
+        )
+        .returning({ id: customers.id });
+      customerIds.push(...inserted.map((c) => c.id));
+    } else {
+      const rows = await tx.select({ id: customers.id }).from(customers).where(eq(customers.tenantId, tenantId));
+      customerIds.push(...rows.map((c) => c.id));
+    }
+
+    // --- Заказны (15, идемпотентно по seq) ---
+    const [seq] = await tx.select({ lastNumber: orderNumberSeq.lastNumber }).from(orderNumberSeq).where(eq(orderNumberSeq.tenantId, tenantId)).limit(1);
+    if ((seq?.lastNumber ?? 0) === 0) {
+      const catalog = await tx.select({ id: products.id, name: products.name, priceKopecks: products.priceKopecks }).from(products);
+
+      const orderValues: Array<typeof orders.$inferInsert> = [];
+      for (let i = 0; i < ORDER_SPECS.length; i++) {
+        const spec = ORDER_SPECS[i]!;
+        const createdAt = new Date(Date.now() - spec.ageHours * 3_600_000);
+        const productCount = (i % 3) + 1;
+        const items = Array.from({ length: productCount }, (_, j) => catalog[(i + j) % catalog.length]!);
+        const subtotal = items.reduce((sum, item, j) => sum + item.priceKopecks * ((j % 2) + 1), 0);
+        const deliveryFee = spec.type === 'DELIVERY' ? 20000 + 3000 * ((i % 3) + 1) : 0;
+        const timestamps = statusTimestamps(createdAt, spec.status);
+
+        orderValues.push({
+          tenantId,
+          orderNumber: i + 1,
+          customerId: customerIds.length > 0 ? customerIds[i % customerIds.length]! : null,
+          status: spec.status,
+          orderType: spec.type,
+          subtotalKopecks: subtotal,
+          discountKopecks: 0,
+          deliveryFeeKopecks: deliveryFee,
+          totalKopecks: subtotal + deliveryFee,
+          comment: null,
+          deliveryAddress:
+            spec.type === 'DELIVERY'
+              ? { lat: 55.74 + (i % 5) * 0.01, lon: 37.53 + (i % 4) * 0.02, text: `ул. Демо, д. ${i + 1}` }
+              : null,
+          customerAccessToken: access_token(),
+          createdAt,
+          ...timestamps,
+        });
+      }
+
+      const insertedOrders = await tx.insert(orders).values(orderValues).returning({
+        id: orders.id,
+        status: orders.status,
+        orderType: orders.orderType,
+        totalKopecks: orders.totalKopecks,
+        customerId: orders.customerId,
+        orderNumber: orders.orderNumber,
+        deliveryFeeKopecks: orders.deliveryFeeKopecks,
+        confirmedAt: orders.confirmedAt,
+        cookingAt: orders.cookingAt,
+        readyAt: orders.readyAt,
+        completedAt: orders.completedAt,
+      });
+
+      // Позиции заказа: снапшоты цен и имён.
+      const itemRows: Array<typeof orderItems.$inferInsert> = [];
+      for (let i = 0; i < orderValues.length; i++) {
+        const order = insertedOrders[i]!;
+        const productCount = (i % 3) + 1;
+        for (let j = 0; j < productCount; j++) {
+          const product = catalog[(i + j) % catalog.length]!;
+          const quantity = (j % 2) + 1;
+          itemRows.push({
+            orderId: order.id,
+            productId: product.id,
+            productNameSnapshot: product.name,
+            quantity,
+            unitPriceKopecksSnapshot: product.priceKopecks,
+            modifiers: [],
+            totalPriceKopecks: product.priceKopecks * quantity,
+          });
+        }
+      }
+      await tx.insert(orderItems).values(itemRows);
+
+      // Очередь: незавершённые заказы.
+      const queueRows: Array<typeof queueItems.$inferInsert> = [];
+      let position = 0;
+      for (const order of insertedOrders) {
+        if (!QUEUE_STATUSES.has(order.status)) continue;
+        position += 1;
+        queueRows.push({
+          tenantId,
+          orderId: order.id,
+          stationId: grillStationId,
+          priority: 3,
+          position,
+          estimatedMinutes: 10 + (position - 1) * 5,
+        });
+      }
+      if (queueRows.length > 0) await tx.insert(queueItems).values(queueRows);
+
+      // Доставки: строка delivery_orders на каждый DELIVERY-заказ.
+      const deliveryRows: Array<typeof deliveryOrders.$inferInsert> = [];
+      for (const order of insertedOrders) {
+        if (order.orderType !== 'DELIVERY') continue;
+        const status =
+          order.status === 'COMPLETED' ? 'DELIVERED'
+          : order.status === 'DELIVERING' ? 'ASSIGNED'
+          : order.status === 'CANCELLED' ? 'CANCELLED'
+          : 'WAITING';
+        deliveryRows.push({
+          tenantId,
+          orderId: order.id,
+          courierId: null,
+          status,
+          pickupAddress: { text: 'ул. Центральная, д. 1', lat: 55.75, lon: 37.62 },
+          deliveryAddress: { lat: 55.74, lon: 37.55, text: `ул. Демо, д. ${order.orderNumber}` },
+          distanceMeters: 1500 + order.orderNumber * 100,
+          estimatedMinutes: 25,
+          actualMinutes: status === 'DELIVERED' ? 28 : null,
+          feeKopecks: order.deliveryFeeKopecks,
+          assignedAt: status === 'ASSIGNED' ? new Date() : null,
+          deliveredAt: status === 'DELIVERED' ? new Date() : null,
+        });
+      }
+      if (deliveryRows.length > 0) await tx.insert(deliveryOrders).values(deliveryRows);
+
+      // Платежи: COMPLETED → PAID, остальные → PENDING.
+      const paymentRows: Array<typeof payments.$inferInsert> = insertedOrders.map((order) => ({
+        tenantId,
+        orderId: order.id,
+        method: order.orderType === 'DELIVERY' || order.status === 'COMPLETED' ? 'ONLINE' : 'CASH',
+        status: order.status === 'COMPLETED' ? 'PAID' : 'PENDING',
+        amountKopecks: order.totalKopecks,
+        provider: 'mock',
+        providerPaymentId: `mock_${randomUUID()}`,
+        paidAt: order.status === 'COMPLETED' ? order.completedAt : null,
+      }));
+      await tx.insert(payments).values(paymentRows);
+
+      // Outbox-события (в той же транзакции): created / status_changed / payment.paid.
+      const outboxRows: Array<typeof outboxEvents.$inferInsert> = [];
+      for (let i = 0; i < insertedOrders.length; i++) {
+        const order = insertedOrders[i]!;
+        const spec = ORDER_SPECS[i]!;
+        outboxRows.push({
+          tenantId,
+          eventType: 'order.created',
+          aggregateType: 'order',
+          aggregateId: order.id,
+          payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, orderType: order.orderType, totalKopecks: order.totalKopecks, customerId: order.customerId },
+        });
+        if (spec.status !== 'CREATED') {
+          outboxRows.push({
+            tenantId,
+            eventType: 'order.status_changed',
+            aggregateType: 'order',
+            aggregateId: order.id,
+            payload: { v: 1, orderId: order.id, status: order.status },
+          });
+        }
+        if (spec.status === 'COMPLETED') {
+          outboxRows.push({
+            tenantId,
+            eventType: 'payment.paid',
+            aggregateType: 'payment',
+            aggregateId: order.id,
+            payload: { v: 1, orderId: order.id, amountKopecks: order.totalKopecks, customerId: order.customerId },
+          });
+        }
+      }
+      await tx.insert(outboxEvents).values(outboxRows);
+
+      await tx.update(orderNumberSeq).set({ lastNumber: ORDER_SPECS.length }).where(eq(orderNumberSeq.tenantId, tenantId));
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Public-сущности
+// ---------------------------------------------------------------------------
+
+async function seedPublicData(): Promise<void> {
+  const passwordHash = await hashPassword(SEED_PASSWORD);
+
+  // SUPER_ADMIN — единственный платформенный пользователь.
+  const existingAdmin = await db.select({ id: users.id }).from(users).where(eq(users.email, 'admin@platform.local')).limit(1);
+  if (existingAdmin.length === 0) {
+    await db.insert(users).values({
+      email: 'admin@platform.local',
+      name: 'Platform Admin',
+      role: 'SUPER_ADMIN',
+      tenantId: null,
+      passwordHash,
+    });
+  }
+
+  // Шаблоны уведомлений (upsert по slug).
+  const templates = [
+    {
+      slug: 'order_created',
+      titleTemplate: 'Заказ №{{orderNumber}} принят',
+      bodyTemplate: 'Ваш заказ №{{orderNumber}} на сумму {{total}} принят. Ожидайте подтверждения.',
+      channels: ['PUSH', 'EMAIL'],
+    },
+    {
+      slug: 'order_confirmed',
+      titleTemplate: 'Заказ №{{orderNumber}} подтверждён',
+      bodyTemplate: 'Заказ №{{orderNumber}} подтверждён и передан на кухню.',
+      channels: ['PUSH'],
+    },
+    {
+      slug: 'order_cooking',
+      titleTemplate: 'Заказ №{{orderNumber}} готовится',
+      bodyTemplate: 'Ваш заказ №{{orderNumber}} уже готовится. Ориентировочное время: {{eta}} мин.',
+      channels: ['PUSH'],
+    },
+    {
+      slug: 'order_ready',
+      titleTemplate: 'Заказ №{{orderNumber}} готов',
+      bodyTemplate: order_readyBody(),
+      channels: ['PUSH'],
+    },
+    {
+      slug: 'order_delivering',
+      titleTemplate: 'Заказ №{{orderNumber}} в пути',
+      bodyTemplate: 'Курьер доставляет ваш заказ №{{orderNumber}}. Ожидание: {{eta}} мин.',
+      channels: ['PUSH'],
+    },
+    {
+      slug: 'order_completed',
+      titleTemplate: 'Заказ №{{orderNumber}} завершён',
+      bodyTemplate: 'Спасибо за заказ №{{orderNumber}}! Будем рады видеть вас снова.',
+      channels: ['PUSH', 'EMAIL'],
+    },
+    {
+      slug: 'order_cancelled',
+      titleTemplate: 'Заказ №{{orderNumber}} отменён',
+      bodyTemplate: 'Заказ №{{orderNumber}} отменён. Причина: {{reason}}.',
+      channels: ['PUSH', 'EMAIL', 'SMS'],
+    },
+    {
+      slug: 'payment_paid',
+      titleTemplate: 'Оплата получена',
+      bodyTemplate: 'Оплата заказа №{{orderNumber}} на сумму {{total}} получена. Спасибо!',
+      channels: ['PUSH', 'EMAIL'],
+    },
+    {
+      slug: 'queue_position_changed',
+      titleTemplate: 'Ваш заказ в очереди',
+      bodyTemplate: 'Заказ №{{orderNumber}}: позиция в очереди {{position}}, ожидание {{eta}} мин.',
+      channels: ['PUSH'],
+    },
+  ];
+  for (const template of templates) {
+    await db
+      .insert(notificationTemplates)
+      .values(template)
+      .onConflictDoUpdate({
+        target: notificationTemplates.slug,
+        set: { titleTemplate: template.titleTemplate, bodyTemplate: template.bodyTemplate, channels: template.channels },
+      });
+  }
+
+  // Глобальная рекламная кампания "My Home 3D" (tenant_id NULL → всем тенантам).
+  const existingCampaign = await db.select({ id: adCampaigns.id }).from(adCampaigns).where(eq(adCampaigns.name, 'My Home 3D')).limit(1);
+  if (existingCampaign.length === 0) {
+    const [campaign] = await db
+      .insert(adCampaigns)
+      .values({
+        tenantId: null,
+        name: 'My Home 3D',
+        type: 'BANNER',
+        placement: 'MENU_BOTTOM',
+        targeting: {},
+        startsAt: new Date(Date.now() - 24 * 3_600_000),
+        endsAt: new Date(Date.now() + 30 * 24 * 3_600_000),
+        isActive: true,
+        priority: 10,
+      })
+      .returning({ id: adCampaigns.id });
+    await db.insert(adCreatives).values({
+      campaignId: campaign!.id,
+      title: 'My Home 3D — домашняя шаурма',
+      description: 'Закажи любимую шаурму домой. Доставка за 30 минут.',
+      imageUrl: 'https://cdn.example.local/ads/my-home-3d.png',
+      ctaText: 'Заказать',
+      ctaUrl: '/menu',
+      sortOrder: 0,
+    });
+  }
+}
+
+function order_readyBody(): string {
+  return 'Заказ №{{orderNumber}} готов! Заберите его по готовности или ждите курьера.';
+}
+
+// ---------------------------------------------------------------------------
+// Тенанты
+// ---------------------------------------------------------------------------
+
+async function seedTenant(spec: TenantSpec): Promise<void> {
+  const schemaName = schemaNameForSlug(spec.slug);
+
+  const existing = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.slug, spec.slug)).limit(1);
+  if (existing.length > 0) {
+    logger.log(`Тенант ${spec.slug} уже существует — пропускаю`);
+    return;
+  }
+
+  // 1. Схема тенанта (CREATE SCHEMA + tenant-миграции, одна транзакция).
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await provisionTenantSchema(client, schemaName);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  // 2. Строка тенанта + подписка.
+  const [tenant] = await db
+    .insert(tenants)
+    .values({
+      slug: spec.slug,
+      schemaName,
+      name: spec.name,
+      legalName: spec.legalName,
+      phone: spec.phone,
+      email: spec.email,
+      plan: spec.plan,
+      status: 'ACTIVE',
+      settings: {},
+    })
+    .returning({ id: tenants.id });
+  const tenantId = tenant!.id;
+
+  await db.insert(subscriptions).values({
+    tenantId,
+    plan: spec.plan,
+    amountKopecks: spec.subscriptionKopecks,
+    status: 'ACTIVE',
+    currentPeriodEnd: new Date(Date.now() + 30 * 24 * 3_600_000),
+    nextBillingAt: new Date(Date.now() + 30 * 24 * 3_600_000),
+  });
+
+  // 3. Пользователи (пароль ChangeMe123!).
+  const passwordHash = await hashPassword(SEED_PASSWORD);
+  await db.insert(users).values([
+    { email: spec.ownerEmail, name: `${spec.name} Owner`, role: 'TENANT_OWNER', tenantId, passwordHash },
+    ...spec.extraUsers.map((u) => ({ email: u.email, name: u.name, role: u.role, tenantId, passwordHash })),
+  ]);
+
+  // 4. Демо-данные тенанта.
+  await seedTenantDemoData(tenantId);
+
+  logger.log(`Тенант ${spec.slug} создан (${spec.plan}), schema=${schemaName}`);
+}
+
+/** Точка входа для CLI (npm run db:seed) и для e2e globalSetup. */
+export async function runSeed(): Promise<void> {
+  await seedPublicData();
+  for (const spec of TENANT_SPECS) {
+    await seedTenant(spec);
+  }
+  logger.log('Seed завершён. Демо-доступы:');
+  logger.log('  admin@platform.local / owner@demo.local / staff@demo.local / courier@demo.local — пароль ChangeMe123!');
+  // Пул закрывается только CLI-запуском; globalSetup e2e закрывает сам в teardown.
+  if (require.main === module) await closeDatabase();
+}
+
+if (require.main === module) {
+  runSeed().catch((error) => {
+    logger.error(`Seed прерван: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  });
+}

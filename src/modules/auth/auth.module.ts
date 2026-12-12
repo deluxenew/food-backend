@@ -1,0 +1,29 @@
+import { Module } from '@nestjs/common';
+import { JwtModule } from '@nestjs/jwt';
+import type { SignOptions } from 'jsonwebtoken';
+import { configuration } from '../../config/configuration';
+import { AuthController } from './auth.controller';
+import { AuthService } from './auth.service';
+import { PasswordService } from './password.service';
+import { TokensService } from './tokens.service';
+import { UsersRepository } from './users.repository';
+import { TenantsModule } from '../tenants/tenants.module';
+
+@Module({
+  imports: [
+    JwtModule.registerAsync({
+      useFactory: () => {
+        const env = configuration();
+        return {
+          secret: env.JWT_ACCESS_SECRET,
+          signOptions: { expiresIn: env.JWT_ACCESS_TTL as SignOptions['expiresIn'] },
+        };
+      },
+    }),
+    TenantsModule,
+  ],
+  controllers: [AuthController],
+  providers: [AuthService, PasswordService, TokensService, UsersRepository],
+  exports: [TokensService],
+})
+export class AuthModule {}

@@ -1,0 +1,76 @@
+import { z } from 'zod';
+
+/**
+ * Zod-схема всех переменных окружения. Fail-fast: при старте процесс падает
+ * с понятной ошибкой, если обязательная переменная отсутствует/невалидна.
+ */
+export const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().positive().default(4000),
+
+  DATABASE_URL: z.string().min(1, 'DATABASE_URL обязателен'),
+  REDIS_URL: z.string().min(1, 'REDIS_URL обязателен'),
+
+  JWT_ACCESS_SECRET: z.string().min(8, 'JWT_ACCESS_SECRET минимум 8 символов'),
+  JWT_ACCESS_TTL: z.string().default('15m'),
+  REFRESH_TTL_DAYS: z.coerce.number().int().positive().default(7),
+
+  PLATFORM_DOMAIN: z.string().default('localhost'),
+  TENANT_DOMAIN_SUFFIX: z.string().default('localhost'),
+  CORS_EXTRA_ORIGINS: z.string().default(''),
+
+  MOCK_PAYMENTS: z
+    .string()
+    .default('true')
+    .transform((v) => v === 'true'),
+  MOCK_PAYMENTS_AUTO: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+  PAYMENTS_WEBHOOK_SECRET: z.string().default('dev-secret'),
+
+  VAPID_PUBLIC_KEY: z.string().default(''),
+  VAPID_PRIVATE_KEY: z.string().default(''),
+  VAPID_SUBJECT: z.string().default('mailto:admin@example.local'),
+
+  SMTP_ENABLED: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+  SMTP_HOST: z.string().default(''),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_USER: z.string().default(''),
+  SMTP_PASS: z.string().default(''),
+
+  SMS_ENABLED: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+
+  UPLOAD_DIR: z.string().default('./uploads'),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  METRICS_ENABLED: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+  RATE_LIMIT_ENABLED: z
+    .string()
+    .default('true')
+    .transform((v) => v === 'true'),
+
+  PLATFORM_TIMEZONE: z.string().default('Europe/Moscow'),
+
+  /** Каталог SQL-миграций (в Docker: /app/migrations). */
+  MIGRATIONS_DIR: z.string().default(''),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+export function validateEnv(raw: NodeJS.ProcessEnv = process.env): Env {
+  const parsed = envSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => `  - ${i.path.join('.')}: ${i.message}`).join('\n');
+    throw new Error(`Невалидная конфигурация окружения:\n${issues}`);
+  }
+  return parsed.data;
+}

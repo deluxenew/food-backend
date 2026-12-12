@@ -1,0 +1,203 @@
+import { Injectable } from '@nestjs/common';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
+import { queueItems } from '../../database/schema/tenant/queue-items';
+import { stations } from '../../database/schema/tenant/stations';
+import { orders } from '../../database/schema/tenant/orders';
+import { orderItems } from '../../database/schema/tenant/order-items';
+import { products } from '../../database/schema/tenant/products';
+import { AppError, ErrorCode } from '../../common/errors/app-error';
+import { writeOutboxEvent } from '../outbox/outbox.service';
+
+/** Базовое время на позицию в очереди (мин), когда prep-time неизвестен. */
+const BASE_PREP_MINUTES = 10;
+/** Штраф за каждую позицию перед текущей (мин) — упрощённая модель ETA. */
+const PER_POSITION_MINUTES = 5;
+
+// Максимальный prep-time позиций заказа (подстановка колонки в SQL).
+const productsPrep = products.preparationTimeMin;
+
+export interface QueueEntry {
+  id: string;
+  orderId: string;
+  orderNumber: number;
+  orderStatus: string;
+  position: number;
+  stationId: string | null;
+  stationName: string | null;
+  priority: number;
+  estimatedMinutes: number;
+  startedAt: string | null;
+  createdAt: string;
+}
+
+@Injectable()
+export class QueueService {
+  /** Активная очередь: позиции, станции, ETA. */
+  async getQueue(tenantId: string): Promise<QueueEntry[]> {
+    return withTenantTx(tenantId, async (tx) => buildQueue(tx, tenantId));
+  }
+
+  /**
+   * Пересчёт позиций и ETA (FOR UPDATE — гонки двух планшетов невозможны).
+   * ETA = prep-order + (position-1) × PER_POSITION_MINUTES.
+   */
+  async recompute(tenantId: string): Promise<QueueEntry[]> {
+    return withTenantTx(tenantId, async (tx) => {
+      const locked = await tx
+        .select()
+        .from(queueItems)
+        .where(and(eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)))
+        .orderBy(asc(queueItems.position))
+        .for('update');
+
+      if (locked.length > 0) {
+        // Prep-time каждого заказа — максимум prep времени его позиций.
+        const orderIds = locked.map((i) => i.orderId);
+        const prepRows = await tx
+          .select({ orderId: orderItems.orderId, prep: sql<number>`COALESCE(MAX(${productsPrep}), 0)` })
+          .from(orderItems)
+          .where(inArray(orderItems.orderId, orderIds))
+          .groupBy(orderItems.orderId);
+        const prepMap = new Map(prepRows.map((r) => [r.orderId, r.prep]));
+
+        for (const [index, item] of locked.entries()) {
+          const position = index + 1;
+          const prep = prepMap.get(item.orderId) ?? BASE_PREP_MINUTES;
+          const eta = prep + (position - 1) * PER_POSITION_MINUTES;
+          if (item.position !== position || item.estimatedMinutes !== eta) {
+            await tx
+              .update(queueItems)
+              .set({ position, estimatedMinutes: eta })
+              .where(eq(queueItems.id, item.id));
+          }
+        }
+      }
+
+      const queue = await buildQueue(tx, tenantId);
+      await writeOutboxEvent(tx, {
+        eventType: 'queue.updated',
+        aggregateType: 'queue',
+        aggregateId: tenantId,
+        tenantId,
+        payload: { v: 1, tenantId, positions: queue.map((q) => ({ orderId: q.orderId, position: q.position, eta: q.estimatedMinutes })) },
+      });
+      return queue;
+    });
+  }
+
+  /**
+   * Продвинуть заказ по станциям (GRILL → ASSEMBLY → PACKING по step_order).
+   * После последней станции — completedAt (заказ уходит на выдачу).
+   */
+  async advanceOrder(tenantId: string, orderId: string): Promise<QueueEntry[]> {
+    return withTenantTx(tenantId, async (tx) => {
+      const locked = await tx
+        .select()
+        .from(queueItems)
+        .where(and(eq(queueItems.orderId, orderId), eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)))
+        .for('update')
+        .limit(1);
+      const item = locked[0];
+      if (!item) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не в очереди');
+
+      const stationRows = await tx
+        .select()
+        .from(stations)
+        .where(and(eq(stations.tenantId, tenantId), eq(stations.isActive, true)))
+        .orderBy(asc(stations.stepOrder));
+
+      const currentIndex = stationRows.findIndex((s) => s.id === item.stationId);
+      const next = currentIndex >= 0 ? stationRows[currentIndex + 1] : stationRows[0];
+
+      if (next) {
+        await tx
+          .update(queueItems)
+          .set({ stationId: next.id, startedAt: new Date() })
+          .where(eq(queueItems.id, item.id));
+      } else {
+        // Станции закончились — заказ готов к выдаче.
+        await tx.update(queueItems).set({ completedAt: new Date() }).where(eq(queueItems.id, item.id));
+      }
+
+      return this.recomputeInTx(tx, tenantId);
+    });
+  }
+
+  /** Завершить позицию вручную (например, заказ забрали самовывозом). */
+  async completeOrder(tenantId: string, orderId: string): Promise<QueueEntry[]> {
+    return withTenantTx(tenantId, async (tx) => {
+      const rows = await tx
+        .update(queueItems)
+        .set({ completedAt: new Date() })
+        .where(and(eq(queueItems.orderId, orderId), eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)))
+        .returning({ id: queueItems.id });
+      if (rows.length === 0) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не в активной очереди');
+      return this.recomputeInTx(tx, tenantId);
+    });
+  }
+
+  /** Пересчёт внутри уже открытой транзакции (без вложенного withTenantTx). */
+  private async recomputeInTx(tx: TenantTx, tenantId: string): Promise<QueueEntry[]> {
+    const locked = await tx
+      .select()
+      .from(queueItems)
+      .where(and(eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)))
+      .orderBy(asc(queueItems.position))
+      .for('update');
+
+    for (const [index, item] of locked.entries()) {
+      const position = index + 1;
+      if (item.position !== position) {
+        await tx.update(queueItems).set({ position }).where(eq(queueItems.id, item.id));
+      }
+    }
+
+    const queue = await buildQueue(tx, tenantId);
+    await writeOutboxEvent(tx, {
+      eventType: 'queue.updated',
+      aggregateType: 'queue',
+      aggregateId: tenantId,
+      tenantId,
+      payload: { v: 1, tenantId, positions: queue.map((q) => ({ orderId: q.orderId, position: q.position, eta: q.estimatedMinutes })) },
+    });
+    return queue;
+  }
+}
+
+async function buildQueue(tx: TenantTx, tenantId: string): Promise<QueueEntry[]> {
+  const items = await tx
+    .select()
+    .from(queueItems)
+    .where(and(eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)))
+    .orderBy(asc(queueItems.position));
+
+  if (items.length === 0) return [];
+
+  const orderRows = await tx
+    .select({ id: orders.id, orderNumber: orders.orderNumber, status: orders.status, createdAt: orders.createdAt })
+    .from(orders)
+    .where(inArray(orders.id, items.map((i) => i.orderId)));
+  const orderMap = new Map(orderRows.map((o) => [o.id, o]));
+
+  const stationRows = await tx.select().from(stations).where(eq(stations.tenantId, tenantId));
+  const stationMap = new Map(stationRows.map((s) => [s.id, s]));
+
+  return items.map((item) => {
+    const order = orderMap.get(item.orderId);
+    const station = item.stationId ? stationMap.get(item.stationId) : undefined;
+    return {
+      id: item.id,
+      orderId: item.orderId,
+      orderNumber: order?.orderNumber ?? 0,
+      orderStatus: order?.status ?? 'UNKNOWN',
+      position: item.position,
+      stationId: item.stationId,
+      stationName: station?.name ?? null,
+      priority: item.priority,
+      estimatedMinutes: item.estimatedMinutes,
+      startedAt: item.startedAt?.toISOString() ?? null,
+      createdAt: item.createdAt.toISOString(),
+    };
+  });
+}

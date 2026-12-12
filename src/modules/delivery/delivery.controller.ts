@@ -1,0 +1,95 @@
+import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
+import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { Public } from '../../common/decorators/public.decorator';
+import { RequireFeature } from '../../common/decorators/require-feature.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { requireTenantId } from '../../common/tenant-required';
+import { zodPipe } from '../../common/pipes/zod-validation.pipe';
+import { AppError, ErrorCode } from '../../common/errors/app-error';
+import { and, eq, isNull } from 'drizzle-orm';
+import { couriers } from '../../database/schema/tenant/couriers';
+import { withTenantTx } from '../../database/with-tenant-tx';
+import { DeliveryService } from './delivery.service';
+import { courierAssignSchema, deliveryStatusUpdateSchema, feeCalcSchema, type CourierAssignDto, type DeliveryStatusUpdateDto, type FeeCalcDto } from './dto/delivery.dto';
+
+/** Публичный расчёт доставки для витрины ( зона + тариф ). */
+@Controller('tenant/delivery')
+@RequireFeature('delivery')
+export class DeliveryController {
+  constructor(private readonly delivery: DeliveryService) {}
+
+  @Public()
+  @Post('calculate-fee')
+  async calculateFee(@CurrentTenant() tenant: { id: string } | undefined, @Body(zodPipe({ body: feeCalcSchema })) dto: FeeCalcDto) {
+    return this.delivery.calculateFee(requireTenantId(tenant), { lat: dto.lat, lon: dto.lon });
+  }
+
+  @Get()
+  @Roles('TENANT_OWNER', 'MANAGER')
+  async list(@CurrentTenant() tenant: { id: string } | undefined) {
+    return this.delivery.listDeliveries(requireTenantId(tenant));
+  }
+
+  @Post(':id/assign')
+  @Roles('TENANT_OWNER', 'MANAGER')
+  async assign(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: courierAssignSchema })) dto: CourierAssignDto,
+  ) {
+    return this.delivery.assignCourier(requireTenantId(tenant), id, dto.courierId);
+  }
+
+  @Patch(':id/status')
+  @Roles('TENANT_OWNER', 'MANAGER', 'COURIER')
+  async updateStatus(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: deliveryStatusUpdateSchema })) dto: DeliveryStatusUpdateDto,
+  ) {
+    return this.delivery.updateDeliveryStatus(requireTenantId(tenant), id, dto.status);
+  }
+}
+
+/** Приложение курьера. */
+@Controller('courier')
+@Roles('COURIER')
+@RequireFeature('delivery')
+export class CourierController {
+  constructor(private readonly delivery: DeliveryService) {}
+
+  /** Свободные и свои активные задания. */
+  @Get('delivery')
+  async list(@CurrentTenant() tenant: { id: string } | undefined, @CurrentUser() user: { id: string } | undefined) {
+    const courierId = await requireCourierId(requireTenantId(tenant), user?.id);
+    return this.delivery.listDeliveries(requireTenantId(tenant), { courierId });
+  }
+
+  /** Взять задание (атомарно: только одному курьеру). */
+  @Post('delivery/:id/accept')
+  async accept(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string } | undefined,
+  ) {
+    const courierId = await requireCourierId(requireTenantId(tenant), user?.id);
+    return this.delivery.acceptDelivery(requireTenantId(tenant), id, courierId);
+  }
+}
+
+/** Профиль курьера в тенантовой схеме по public.users.id. */
+async function requireCourierId(tenantId: string, userId: string | undefined): Promise<string> {
+  if (!userId) throw new AppError(ErrorCode.UNAUTHORIZED, 'Профиль курьера не привязан');
+  const rows = await withTenantTx(tenantId, async (tx) =>
+    tx
+      .select({ id: couriers.id })
+      .from(couriers)
+      .where(and(eq(couriers.userId, userId), eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+      .limit(1),
+  );
+  if (!rows[0]) {
+    throw new AppError(ErrorCode.NOT_FOUND, 'Профиль курьера не зарегистрирован в точке');
+  }
+  return rows[0].id;
+}

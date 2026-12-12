@@ -1,0 +1,19 @@
+import { defineConfig } from 'vitest/config';
+import swc from 'unplugin-swc';
+
+export default defineConfig({
+  // esbuild НЕ поддерживает emitDecoratorMetadata: Nest-DI не может
+  // резолвить зависимости по типам параметров конструктора.
+  // SWC эмитит метаданные декораторов (опции берутся из tsconfig.json).
+  plugins: [swc.vite()],
+  test: {
+    // Глоб tinyglobby: '**/' не матчит файлы непосредственно в каталоге.
+    include: ['test/e2e/**/*.e2e-spec.ts', 'test/e2e/*.e2e-spec.ts'],
+    environment: 'node',
+    // Реальные PostgreSQL/Redis: подъём/проверка в globalSetup.
+    globalSetup: ['test/setup/test-infra.ts'],
+    testTimeout: 30000,
+    hookTimeout: 60000,
+    fileParallelism: false,
+  },
+});

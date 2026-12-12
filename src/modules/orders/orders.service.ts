@@ -1,0 +1,516 @@
+import { randomBytes } from 'node:crypto';
+import { Injectable } from '@nestjs/common';
+import { and, asc, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
+import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
+import { products } from '../../database/schema/tenant/products';
+import { productModifiers } from '../../database/schema/tenant/product-modifiers';
+import { modifierOptions } from '../../database/schema/tenant/modifier-options';
+import { orders } from '../../database/schema/tenant/orders';
+import { orderItems } from '../../database/schema/tenant/order-items';
+import { orderNumberSeq } from '../../database/schema/tenant/order-number-seq';
+import { queueItems } from '../../database/schema/tenant/queue-items';
+import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
+import { payments } from '../../database/schema/tenant/payments';
+import { customers } from '../../database/schema/tenant/customers';
+import { AppError, ErrorCode } from '../../common/errors/app-error';
+import { kopecksToRubbles } from '../../common/money/money';
+import { distanceMeters, roundMeters, type GeoPoint } from '../../common/geo/haversine';
+import { isInsideDeliveryZone } from '../../common/geo/zone';
+import { writeOutboxEvent } from '../outbox/outbox.service';
+import { assertTransition, timestampFieldFor, type OrderStatus } from './order-state-machine';
+import { calculatePricing } from './pricing.service';
+import type { CancelOrderDto, CreateOrderDto, OrderListQuery } from './dto/orders.dto';
+
+type OrderRow = typeof orders.$inferSelect;
+type OrderItemRow = typeof orderItems.$inferSelect;
+
+export interface OrderResponse {
+  id: string;
+  orderNumber: number;
+  status: OrderStatus;
+  orderType: string;
+  subtotal: string;
+  discount: string;
+  deliveryFee: string;
+  total: string;
+  comment: string | null;
+  deliveryAddress: unknown;
+  version: number;
+  customerAccessToken?: string;
+  createdAt: string;
+  items: {
+    id: string;
+    productId: string | null;
+    name: string;
+    quantity: number;
+    unitPrice: string;
+    totalPrice: string;
+    comment: string | null;
+  }[];
+}
+
+const STAFF_ROLES = new Set(['TENANT_OWNER', 'MANAGER', 'STAFF', 'COURIER']);
+
+@Injectable()
+export class OrdersService {
+  /**
+   * Создание заказа: одна транзакция — цены-снапшоты, номер из seq,
+   * очередь, доставка, апсерт клиента и outbox order.created.
+   */
+  async createOrder(tenantId: string, dto: CreateOrderDto): Promise<OrderResponse> {
+    return withTenantTx(tenantId, async (tx) => {
+      const settingsRows = await tx.select().from(tenantSettings).where(eq(tenantSettings.tenantId, tenantId)).limit(1);
+      const settings = settingsRows[0];
+      if (!settings) throw new AppError(ErrorCode.NOT_FOUND, 'Настройки точки не найдены');
+      if (!settings.acceptsOrders) {
+        throw new AppError(ErrorCode.ORDER_NOT_AVAILABLE, 'Точка временно не принимает заказы');
+      }
+
+      const productIds = [...new Set(dto.items.map((i) => i.productId))];
+      const productRows = await tx
+        .select()
+        .from(products)
+        .where(
+          and(
+            eq(products.tenantId, tenantId),
+            inArray(products.id, productIds),
+            eq(products.isAvailable, true),
+            isNull(products.deletedAt),
+          ),
+        );
+      const productMap = new Map(productRows.map((p) => [p.id, p]));
+
+      const missing = productIds.filter((id) => !productMap.has(id));
+      if (missing.length > 0) {
+        throw new AppError(ErrorCode.ORDER_NOT_AVAILABLE, 'Некоторые позиции недоступны', { unavailableProductIds: missing });
+      }
+
+      // Модификаторы: опции должны принадлежать модификаторам своих продуктов.
+      const modifierRows = await tx.select().from(productModifiers).where(eq(productModifiers.tenantId, tenantId));
+      const optionRows = await tx.select().from(modifierOptions).where(eq(modifierOptions.tenantId, tenantId));
+      const modifierMap = new Map(modifierRows.map((m) => [m.id, m]));
+      const optionMap = new Map(optionRows.map((o) => [o.id, o]));
+
+      // Доставка: зона + расстояние (от centroid зоны — approximation).
+      let deliveryDistance: number | null = null;
+      if (dto.orderType === 'DELIVERY' && dto.deliveryAddress) {
+        const zone = settings.deliveryZone;
+        if (zone && !isInsideDeliveryZone(dto.deliveryAddress, zone)) {
+          throw new AppError(ErrorCode.DELIVERY_OUT_OF_ZONE, 'Адрес доставки вне зоны обслуживания', {
+            address: dto.deliveryAddress,
+          });
+        }
+        if (zone) {
+          const centroid = polygonCentroid(zone);
+          if (centroid) deliveryDistance = roundMeters(distanceMeters(dto.deliveryAddress, centroid));
+        }
+      }
+
+      const pricingItems = dto.items.map((item) => {
+        const product = productMap.get(item.productId)!;
+        let delta = 0;
+        for (const sel of item.modifiers) {
+          const option = optionMap.get(sel.optionId);
+          const modifier = option ? modifierMap.get(option.modifierId) : undefined;
+          if (!option || !modifier || modifier.productId !== product.id) {
+            throw new AppError(ErrorCode.VALIDATION_ERROR, 'Невалидный модификатор для позиции', {
+              productId: product.id,
+              modifierId: sel.modifierId,
+              optionId: sel.optionId,
+            });
+          }
+          delta += option.priceDeltaKopecks;
+        }
+        return { quantity: item.quantity, unitPriceKopecks: product.priceKopecks, modifiersDeltaKopecks: delta };
+      });
+
+      const pricing = calculatePricing(
+        pricingItems,
+        dto.orderType,
+        deliveryDistance === null
+          ? null
+          : {
+              baseFeeKopecks: settings.deliveryBaseFeeKopecks,
+              perKmKopecks: settings.deliveryPerKmKopecks,
+              distanceMeters: deliveryDistance,
+            },
+      );
+
+      if (settings.minOrderKopecks > 0 && pricing.subtotalKopecks < settings.minOrderKopecks) {
+        throw new AppError(ErrorCode.VALIDATION_ERROR, 'Сумма заказа ниже минимальной', {
+          minOrder: kopecksToRubbles(settings.minOrderKopecks),
+          subtotal: kopecksToRubbles(pricing.subtotalKopecks),
+        });
+      }
+
+      // Клиент: апсерт по телефону (гостевой/авторизованный).
+      let customerId: string | null = null;
+      if (dto.customerPhone) {
+        const phone = dto.customerPhone.replace(/[\s()-]/g, '');
+        const upserted = await tx
+          .insert(customers)
+          .values({ tenantId, name: dto.customerName ?? 'Гость', phone, email: null })
+          .onConflictDoUpdate({
+            target: [customers.tenantId, customers.phone],
+            set: { name: dto.customerName, updatedAt: new Date() },
+          })
+          .returning({ id: customers.id });
+        customerId = upserted[0]?.id ?? null;
+      }
+
+      // Номер заказа: атомарный UPDATE seq (не MAX+1!).
+      const orderNumber = await nextOrderNumber(tx, tenantId);
+
+      const customerAccessToken = randomBytes(24).toString('base64url');
+      const [order] = await tx
+        .insert(orders)
+        .values({
+          tenantId,
+          orderNumber,
+          customerId,
+          orderType: dto.orderType,
+          subtotalKopecks: pricing.subtotalKopecks,
+          deliveryFeeKopecks: pricing.deliveryFeeKopecks,
+          totalKopecks: pricing.totalKopecks,
+          comment: dto.comment ?? null,
+          deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress : null,
+          customerAccessToken,
+        })
+        .returning();
+      const created = order!;
+
+      const insertedItems: OrderItemRow[] = [];
+      for (const [index, item] of dto.items.entries()) {
+        const product = productMap.get(item.productId)!;
+        const pricingInput = pricingItems[index]!;
+        const snapshotModifiers = item.modifiers.flatMap((sel) => {
+          const option = optionMap.get(sel.optionId)!;
+          const modifier = modifierMap.get(option.modifierId)!;
+          return [{ modifierId: modifier.id, optionId: option.id, name: option.name, priceDeltaKopecks: option.priceDeltaKopecks }];
+        });
+        const [row] = await tx
+          .insert(orderItems)
+          .values({
+            orderId: created.id,
+            productId: product.id,
+            productNameSnapshot: product.name,
+            quantity: item.quantity,
+            unitPriceKopecksSnapshot: pricingInput.unitPriceKopecks,
+            modifiers: snapshotModifiers,
+            totalPriceKopecks: pricingInput.quantity * (pricingInput.unitPriceKopecks + pricingInput.modifiersDeltaKopecks),
+            comment: item.comment ?? null,
+          })
+          .returning();
+        insertedItems.push(row!);
+      }
+
+      if (dto.orderType === 'DELIVERY') {
+        await tx.insert(deliveryOrders).values({
+          tenantId,
+          orderId: created.id,
+          status: 'WAITING',
+          pickupAddress: { text: 'Точка выдачи' },
+          deliveryAddress: dto.deliveryAddress ?? {},
+          distanceMeters: deliveryDistance,
+          estimatedMinutes: estimateDeliveryMinutes(deliveryDistance),
+          feeKopecks: pricing.deliveryFeeKopecks,
+        });
+      }
+
+      await writeOutboxEvent(tx, {
+        eventType: 'order.created',
+        aggregateType: 'order',
+        aggregateId: created.id,
+        tenantId,
+        payload: {
+          v: 1,
+          orderId: created.id,
+          orderNumber: created.orderNumber,
+          customerId,
+          totalKopecks: created.totalKopecks,
+          orderType: created.orderType,
+        },
+      });
+
+      return toOrderResponse(created, insertedItems, { includeAccessToken: true });
+    });
+  }
+
+  /** Список заказов (персонал): фильтр по статусу + пагинация. */
+  async listOrders(tenantId: string, query: OrderListQuery): Promise<{ items: OrderResponse[]; total: number }> {
+    return withTenantTx(tenantId, async (tx) => {
+      const conditions = [eq(orders.tenantId, tenantId)];
+      if (query.status) conditions.push(eq(orders.status, query.status));
+
+      const rows = await tx
+        .select()
+        .from(orders)
+        .where(and(...conditions))
+        .orderBy(desc(orders.createdAt))
+        .limit(query.pageSize)
+        .offset((query.page - 1) * query.pageSize);
+
+      const countRows = await tx.select({ count: count() }).from(orders).where(and(...conditions));
+
+      // Позиции/модификаторы подтягиваем пачкой для списка.
+      const ids = rows.map((r) => r.id);
+      const items = ids.length
+        ? await tx.select().from(orderItems).where(inArray(orderItems.orderId, ids)).orderBy(asc(orderItems.createdAt))
+        : [];
+
+      return {
+        items: rows.map((row) => toOrderResponse(row, items.filter((i) => i.orderId === row.id), {})),
+        total: countRows[0]?.count ?? 0,
+      };
+    });
+  }
+
+  /**
+   * Просмотр заказа: персонал — по JWT; гость — только по customerAccessToken.
+   */
+  async getOrder(
+    tenantId: string,
+    orderId: string,
+    access: { userRole: string | null; token: string | null },
+  ): Promise<OrderResponse> {
+    return withTenantTx(tenantId, async (tx) => {
+      const rows = await tx.select().from(orders).where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId))).limit(1);
+      const order = rows[0];
+      if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+
+      const isStaff = access.userRole !== null && STAFF_ROLES.has(access.userRole);
+      if (!isStaff && access.token !== order.customerAccessToken) {
+        throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к заказу (нужен customerAccessToken)');
+      }
+
+      const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
+      return toOrderResponse(order, items, { includeAccessToken: isStaff });
+    });
+  }
+
+  /**
+   * Смена статуса: FOR UPDATE + оптимистичная version; side-эффекты очереди
+   * и доставки; outbox order.status_changed в той же транзакции.
+   */
+  async updateStatus(tenantId: string, orderId: string, to: OrderStatus, version: number): Promise<OrderResponse> {
+    return withTenantTx(tenantId, async (tx) => {
+      const locked = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
+        .for('update')
+        .limit(1);
+      const order = locked[0];
+      if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+      if (order.version !== version) {
+        throw new AppError(ErrorCode.ORDER_VERSION_CONFLICT, 'Заказ уже изменён, обновите данные', {
+          currentVersion: order.version,
+        });
+      }
+
+      assertTransition(order.status, to);
+
+      if (to === 'DELIVERING') {
+        if (order.orderType !== 'DELIVERY') {
+          throw new AppError(ErrorCode.ORDER_INVALID_TRANSITION, 'DELIVERING возможен только для заказов доставки');
+        }
+        const delivery = await tx
+          .select({ courierId: deliveryOrders.courierId })
+          .from(deliveryOrders)
+          .where(eq(deliveryOrders.orderId, order.id))
+          .limit(1);
+        if (!delivery[0]?.courierId) {
+          throw new AppError(ErrorCode.ORDER_INVALID_TRANSITION, 'Для DELIVERING нужен назначенный курьер');
+        }
+        await tx
+          .update(deliveryOrders)
+          .set({ status: 'DELIVERING' })
+          .where(eq(deliveryOrders.orderId, order.id));
+      }
+
+      // Очередь: CONFIRMED → позиция; COOKING → startedAt.
+      if (to === 'CONFIRMED') {
+        await ensureQueueItem(tx, tenantId, order.id);
+      } else if (to === 'COOKING') {
+        await tx
+          .update(queueItems)
+          .set({ startedAt: new Date() })
+          .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.startedAt)));
+      }
+
+      const patch: Partial<typeof orders.$inferInsert> = {
+        status: to,
+        version: order.version + 1,
+        updatedAt: new Date(),
+      };
+      const tsField = timestampFieldFor(to);
+      if (tsField) patch[tsField] = new Date();
+
+      if (to === 'COMPLETED') {
+        await tx
+          .update(queueItems)
+          .set({ completedAt: new Date() })
+          .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)));
+        await tx
+          .update(deliveryOrders)
+          .set({ status: 'DELIVERED', deliveredAt: new Date() })
+          .where(and(eq(deliveryOrders.orderId, order.id), eq(deliveryOrders.status, 'DELIVERING')));
+        // Наличный платёж закрывается автоматически при выдаче/доставке.
+        await tx
+          .update(payments)
+          .set({ status: 'PAID', paidAt: new Date(), updatedAt: new Date() })
+          .where(and(eq(payments.orderId, order.id), eq(payments.method, 'CASH'), eq(payments.status, 'PENDING')));
+      }
+
+      const [updated] = await tx.update(orders).set(patch).where(eq(orders.id, order.id)).returning();
+
+      await writeOutboxEvent(tx, {
+        eventType: 'order.status_changed',
+        aggregateType: 'order',
+        aggregateId: order.id,
+        tenantId,
+        payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to },
+      });
+
+      const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
+      return toOrderResponse(updated!, items, {});
+    });
+  }
+
+  /** Отмена: из любого активного статуса; очередь и доставка закрываются. */
+  async cancelOrder(tenantId: string, orderId: string, dto: CancelOrderDto): Promise<OrderResponse> {
+    return withTenantTx(tenantId, async (tx) => {
+      const locked = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
+        .for('update')
+        .limit(1);
+      const order = locked[0];
+      if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+      if (dto.version !== undefined && order.version !== dto.version) {
+        throw new AppError(ErrorCode.ORDER_VERSION_CONFLICT, 'Заказ уже изменён', {
+          currentVersion: order.version,
+        });
+      }
+
+      assertTransition(order.status, 'CANCELLED');
+
+      await tx
+        .update(orders)
+        .set({ status: 'CANCELLED', cancelledAt: new Date(), cancelReason: dto.reason ?? null, version: order.version + 1, updatedAt: new Date() })
+        .where(eq(orders.id, order.id));
+
+      await tx
+        .update(queueItems)
+        .set({ completedAt: new Date() })
+        .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)));
+
+      await tx
+        .update(deliveryOrders)
+        .set({ status: 'CANCELLED' })
+        .where(and(eq(deliveryOrders.orderId, order.id), eq(deliveryOrders.status, 'WAITING')));
+
+      await tx
+        .update(payments)
+        .set({ status: 'FAILED', updatedAt: new Date() })
+        .where(and(eq(payments.orderId, order.id), eq(payments.status, 'PENDING')));
+
+      await writeOutboxEvent(tx, {
+        eventType: 'order.cancelled',
+        aggregateType: 'order',
+        aggregateId: order.id,
+        tenantId,
+        payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, reason: dto.reason ?? null },
+      });
+
+      const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
+      const [updated] = await tx.select().from(orders).where(eq(orders.id, order.id)).limit(1);
+      return toOrderResponse(updated!, items, {});
+    });
+  }
+}
+
+/** Атомарная выдача номера: UPDATE ... RETURNING (никакого MAX+1). */
+async function nextOrderNumber(tx: TenantTx, tenantId: string): Promise<number> {
+  const rows = await tx
+    .update(orderNumberSeq)
+    .set({ lastNumber: sql`${orderNumberSeq.lastNumber} + 1` })
+    .where(eq(orderNumberSeq.tenantId, tenantId))
+    .returning({ lastNumber: orderNumberSeq.lastNumber });
+  if (rows[0]) return rows[0].lastNumber;
+
+  // Seq-строка отсутствует (теоретически) — заводим с 1.
+  await tx.insert(orderNumberSeq).values({ tenantId, lastNumber: 1 }).onConflictDoNothing();
+  const retry = await tx
+    .select({ lastNumber: orderNumberSeq.lastNumber })
+    .from(orderNumberSeq)
+    .where(eq(orderNumberSeq.tenantId, tenantId))
+    .limit(1);
+  return retry[0]?.lastNumber ?? 1;
+}
+
+async function ensureQueueItem(tx: TenantTx, tenantId: string, orderId: string): Promise<void> {
+  const existing = await tx.select({ id: queueItems.id }).from(queueItems).where(eq(queueItems.orderId, orderId)).limit(1);
+  if (existing[0]) return;
+
+  const depthRows = await tx
+    .select({ maxPos: sql<number>`COALESCE(MAX(${queueItems.position}), 0)` })
+    .from(queueItems)
+    .where(and(eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)));
+  const nextPosition = (depthRows[0]?.maxPos ?? 0) + 1;
+
+  await tx.insert(queueItems).values({ tenantId, orderId, position: nextPosition, estimatedMinutes: 10 });
+}
+
+function estimateDeliveryMinutes(distanceMeters: number | null): number {
+  // Скорость курьера ~30 км/ч → 2 мин/км + 5 мин на оформление.
+  const km = (distanceMeters ?? 0) / 1000;
+  return Math.round(km * 2) + 5;
+}
+
+/** Centroid первого кольца зоны (упрощение для расчёта distances). */
+function polygonCentroid(zone: unknown): GeoPoint | null {
+  if (!zone || typeof zone !== 'object') return null;
+  const coords = (zone as { coordinates?: unknown }).coordinates;
+  if (!Array.isArray(coords) || !Array.isArray(coords[0])) return null;
+  const ring = coords[0] as number[][];
+  if (ring.length === 0) return null;
+  let lat = 0;
+  let lon = 0;
+  for (const point of ring) {
+    lon += point[0] ?? 0;
+    lat += point[1] ?? 0;
+  }
+  return { lat: lat / ring.length, lon: lon / ring.length };
+}
+
+function toOrderResponse(order: OrderRow, items: OrderItemRow[], opts: { includeAccessToken?: boolean }): OrderResponse {
+  return {
+    id: order.id,
+    orderNumber: order.orderNumber,
+    status: order.status,
+    orderType: order.orderType,
+    subtotal: kopecksToRubbles(order.subtotalKopecks),
+    discount: kopecksToRubbles(order.discountKopecks),
+    deliveryFee: kopecksToRubbles(order.deliveryFeeKopecks),
+    total: kopecksToRubbles(order.totalKopecks),
+    comment: order.comment,
+    deliveryAddress: order.deliveryAddress,
+    version: order.version,
+    ...(opts.includeAccessToken ? { customerAccessToken: order.customerAccessToken } : {}),
+    createdAt: order.createdAt.toISOString(),
+    items: items.map((item) => ({
+      id: item.id,
+      productId: item.productId,
+      name: item.productNameSnapshot,
+      quantity: item.quantity,
+      unitPrice: kopecksToRubbles(item.unitPriceKopecksSnapshot),
+      totalPrice: kopecksToRubbles(item.totalPriceKopecks),
+      comment: item.comment,
+    })),
+  };
+}
+
+export { calculatePricing };

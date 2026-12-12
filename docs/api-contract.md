@@ -1,0 +1,237 @@
+# API-контракт shawarma-platform-api
+
+Полная карта публичных и приватных маршрутов, конверты, коды ошибок и правила доступа.
+
+## Общие правила
+
+- **Базовый префикс:** `/api`, версионирование в URI: `/api/v1/...`. Запросы без версии (`/api/menu`) → `404`.
+- **Swagger UI:** `GET /api/docs` (JSON: `/api/docs-json`).
+- **Health (вне `/api`, без версионирования):**
+  - `GET /health/live` — процесс жив;
+  - `GET /health/ready` — Postgres + Redis доступны.
+
+### Конверт успеха
+
+```json
+{ "data": { "...": "..." }, "meta": { "page": 1, "pageSize": 20, "total": 57 } }
+```
+
+`meta` присутствует только там, где есть пагинация; иначе — только `data`.
+
+### Конверт ошибки
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Человекочитаемое сообщение",
+    "details": { "issues": [] },
+    "requestId": "uuid запроса"
+  }
+}
+```
+
+### Resolución тенанта (обязательна для tenant-роутов)
+
+Порядок: **поддомен** (`{slug}.TENANT_DOMAIN_SUFFIX`) → заголовок `X-Tenant-Slug` → `?tenant=slug` (**только в development**).
+Нет тенанта → `404 TENANT_NOT_FOUND`. Тенант `SUSPENDED` → `403 TENANT_SUSPENDED`.
+
+Исключение: вебхуки `POST /api/v1/payments/webhooks/:provider` — тенант определяется по `providerPaymentId`, заголовки не нужны.
+
+### Авторизация
+
+- `Authorization: Bearer <accessToken>` — JWT, TTL 15 мин (`JWT_ACCESS_TTL`).
+- Refresh — opaque-токен (sha256-хэш в БД), ротация семьи; повторное использование отозванного → `401 TOKEN_REUSED`.
+- Гость: `POST /auth/customer-entry` (телефон + имя, тенант через `?tenant=slug`) → access+refresh для роли `CUSTOMER`.
+- Гостевой просмотр заказа: `GET /orders/:id?token=<customerAccessToken>` (токен возвращается при создании заказа).
+
+### Роли
+
+`SUPER_ADMIN` (платформа) · `TENANT_OWNER` · `MANAGER` · `STAFF` · `COURIER` · `CUSTOMER` (гость/клиент).
+
+### Идемпотентность
+
+Заголовок `Idempotency-Key` (uuid) обязателен для `POST /orders`; опционален для `POST /payments`.
+Повтор с тем же ключом и тем же телом → кэшированный ответ; тело отличается → `409 IDEMPOTENCY_CONFLICT`.
+
+### Деньги
+
+В БД — целые копейки (`bigint`); в API — строки: `"250.00"`. Ни float, ни копеек-числом.
+
+### План-фичи (гейт `PLAN_FEATURE_REQUIRED → 402`)
+
+| Фича | Минимальный план |
+|---|---|
+| `menu` | FREE |
+| `queue` | BASIC |
+| `delivery` | BUSINESS |
+| `ads` | BUSINESS |
+| `analytics_extended` | PREMIUM |
+
+### Коды ошибок → HTTP
+
+| Код | HTTP | | Код | HTTP |
+|---|---|---|---|---|
+| `TENANT_NOT_FOUND` | 404 | | `TOKEN_REUSED` / `TOKEN_INVALID` | 401 |
+| `TENANT_SUSPENDED` | 403 | | `RATE_LIMITED` | 429 |
+| `VALIDATION_ERROR` | 422 | | `WEBHOOK_INVALID_SIGNATURE` | 400 |
+| `UNAUTHORIZED` | 401 | | `PAYMENT_PROVIDER_ERROR` | 502 |
+| `FORBIDDEN` | 403 | | `FILE_TOO_LARGE` | 413 |
+| `NOT_FOUND` | 404 | | `FILE_TYPE_INVALID` | 415 |
+| `CONFLICT` / `IDEMPOTENCY_CONFLICT` | 409 | | `TIMEOUT` | 504 |
+| `ORDER_INVALID_TRANSITION` / `ORDER_VERSION_CONFLICT` | 409 | | `INTERNAL` | 500 |
+| `ORDER_NOT_AVAILABLE` / `DELIVERY_OUT_OF_ZONE` | 422 | | `PLAN_FEATURE_REQUIRED` | 402 |
+
+### Rate limiting
+
+`@nestjs/throttler` с Redis-хранилищем. Лимиты — в `src/config/configuration.ts` (`RATE_LIMIT_*`). Превышение → `429 RATE_LIMITED`, заголовки `X-RateLimit-*`.
+
+---
+
+## Маршруты (все под `/api/v1`)
+
+### Auth — `/auth`
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| POST | `/auth/login` | public | email+пароль → `{accessToken, refreshToken, user}` |
+| POST | `/auth/register` | public | регистрация staff-пользователя тенанта |
+| POST | `/auth/refresh` | public | refresh → новая пара (ротация семьи) |
+| POST | `/auth/logout` | public | отзыв refresh-токена |
+| GET | `/auth/me` | auth | текущий пользователь |
+| POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов роли CUSTOMER |
+
+### Меню
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| GET | `/menu` | public | витрина: категории+товары+модификаторы, цены строкой |
+
+### Админ-меню — `/admin/menu` (TENANT_OWNER, MANAGER)
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/admin/menu/categories` | список категорий |
+| POST | `/admin/menu/categories` | создать категорию |
+| PATCH | `/admin/menu/categories/:id` | обновить категорию |
+| GET | `/admin/menu/products` | список товаров |
+| POST | `/admin/menu/products` | создать товар |
+| PATCH | `/admin/menu/products/:id` | обновить товар |
+| PUT | `/admin/menu/products/:id/availability` | вкл/выкл доступность |
+| POST | `/admin/menu/products/:id/modifiers` | добавить модификатор товару |
+| POST | `/admin/menu/modifiers/:id/options` | опции модификатора |
+
+> Admin-CRUD принимает `priceKopecks` (целое) и возвращает сырые строки БД с `priceKopecks` числом — см. раздел «Деньги» ниже.
+
+### Заказы — `/orders`
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| POST | `/orders` | public, `Idempotency-Key` | создать заказ; ответ содержит `customerAccessToken` |
+| GET | `/orders` | STAFF_ROLES | список заказов тенанта (фильтры: status, type, дата) |
+| GET | `/orders/:id` | OptionalAuth | staff видит всё; гость — только с `?token=` |
+| PATCH | `/orders/:id/status` | STAFF_ROLES | переход состояния (машина состояний) |
+| POST | `/orders/:id/cancel` | STAFF_ROLES | отмена с причиной |
+
+Машина состояний: `CREATED → CONFIRMED → COOKING → READY → DELIVERING → COMPLETED`, `CANCELLED` из любого не-terminus. Недопустимый переход → `409 ORDER_INVALID_TRANSITION`.
+
+### Платежи — `/payments`
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| POST | `/payments` | public | интент: `{orderId, method, provider?}` → `providerPaymentId`, `confirmationUrl` |
+| GET | `/payments/:id` | auth (участник тенанта) | статус платежа |
+| POST | `/payments/webhooks/:provider` | public | колбэк провайдера, HMAC-подпись по rawBody |
+
+Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMENTS_WEBHOOK_SECRET`, rawBody).
+Смоук: `npm run mock:pay -- <providerPaymentId> [succeeded|failed]`.
+
+### Уведомления — `/notifications`
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| POST | `/notifications/push-subscribe` | public | сохранить VAPID-подписку |
+| DELETE | `/notifications/push-subscribe` | public | удалить подписку (endpoint в теле/query) |
+| GET | `/notifications` | TENANT_OWNER, MANAGER, STAFF | журнал уведомлений (notification_log) |
+
+### Доставка — `/tenant/delivery` (фича `delivery`, план ≥ BUSINESS)
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| POST | `/tenant/delivery/calculate-fee` | public | тариф+зона по точке (turf point-in-polygon + haversine) |
+| GET | `/tenant/delivery` | TENANT_OWNER, MANAGER | список доставок |
+| POST | `/tenant/delivery/:id/assign` | TENANT_OWNER, MANAGER | назначить курьера |
+| PATCH | `/tenant/delivery/:id/status` | TENANT_OWNER, MANAGER, COURIER | статус доставки |
+
+Вне зоны → `422 DELIVERY_OUT_OF_ZONE`.
+
+### Курьер — `/courier` (роль COURIER, фича `delivery`)
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/courier/delivery` | лента назначенных доставок |
+| POST | `/courier/delivery/:id/accept` | принять доставку |
+
+### Очередь — `/tenant/queue` (STAFF_ROLES, фича `queue`, план ≥ BASIC)
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/tenant/queue` | очередь заказов (station-борд) |
+| POST | `/tenant/queue/recompute` | пересчёт позиций очереди |
+| POST | `/tenant/queue/:orderId/advance` | сдвинуть заказ вперёд |
+| POST | `/tenant/queue/:orderId/complete` | завершить позицию |
+
+### Настройки тенанта — `/tenant/settings`
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| GET | `/tenant/settings` | auth (участник) | настройки точки |
+| PATCH | `/tenant/settings` | TENANT_OWNER, MANAGER | патч настроек (логотип, часы, зона, тарифы) |
+
+### Аналитика
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| GET | `/tenant/analytics/orders` | TENANT_OWNER, MANAGER | сводка по заказам |
+| GET | `/tenant/analytics/extended` | TENANT_OWNER, MANAGER + PREMIUM | расширенная аналитика |
+| GET | `/platform/analytics` | SUPER_ADMIN | платформенные метрики |
+
+### Реклама — `/ads`
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| GET | `/ads` | public | подбор креативов (freq cap 3/час на сессию через Redis) |
+| POST | `/ads/impressions` | public | регистрация показа |
+| POST | `/ads/clicks` | public | регистрация клика |
+
+Платформа (`/platform/ads`, SUPER_ADMIN): `GET /`, `POST /`, `PUT /:id`, `POST /:id/creatives`.
+Тенант (`/tenant/ads`, TENANT_OWNER/MANAGER, фича `ads`): `GET /` — креативы тенанта.
+Кампании хранятся в `public`-схеме; `tenantId = null` — глобальная кампания.
+
+### Платформа — `/platform/tenants` (SUPER_ADMIN)
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/platform/tenants` | список тенантов (пагинация) |
+| POST | `/platform/tenants` | создать тенант (проект схемы `tenant_{slug}`) |
+| PATCH | `/platform/tenants/:id/status` | ACTIVE / SUSPENDED |
+| PATCH | `/platform/tenants/:id/plan` | FREE / BASIC / BUSINESS / PREMIUM |
+
+---
+
+## Деньги: контракт
+
+- Публичные ответы: `"price": "250.00"`, `priceDelta`, `amount`, `total` — строки руб+копейки.
+- Admin-CRUD меню: вход `priceKopecks: 25000` (целое), ответ — сырая строка БД с `priceKopecks` числом. Витрина и касса работают с целыми копейками; это осознанное отклонение от «везде строки» ради точности админки (никаких float-потерь при редактировании).
+
+## Пагинация
+
+Query: `page` (≥1, дефолт 1), `pageSize` (1–100, дефолт 20). Ответ: `meta: { page, pageSize, total }`.
+
+## Health
+
+```
+GET /health/ready
+200 → { "status": "ok", "checks": { "postgres": "ok", "redis": "ok" }, "timestamp": "..." }
+```
+При недоступности инфраструктуры — `503` со списком упавших проверок.

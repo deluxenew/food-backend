@@ -1,0 +1,83 @@
+# Deployment
+
+## Локальная разработка (без Docker для API)
+
+```bash
+# 1. Инфраструктура
+docker compose up -d postgres redis
+
+# 2. Конфиг
+copy .env.example .env        # и заменить секреты
+
+# 3. Миграции + сид
+npm install
+npm run db:migrate
+npm run db:seed
+
+# 4. Запуск
+npm run start:dev              # API на :4000 (watch)
+npm run start:worker           # BullMQ-воркер (отдельный процесс)
+```
+
+Проверка: `curl localhost:4000/health/ready` → `{"status":"ok",...}`, Swagger — `localhost:4000/api/docs`.
+
+## Docker (полный стек)
+
+```bash
+docker compose up -d --build
+# миграции из контейнера api (собранный бандл лежит в dist/src):
+docker compose exec api node dist/src/database/migrate.js
+```
+
+Сервисы `docker-compose.yml`:
+
+| Сервис | Образ/команда | Порты | Примечание |
+|---|---|---|---|
+| postgres | postgres:16-alpine | 5432 | volume `pgdata`, healthcheck pg_isready |
+| redis | redis:7-alpine | 6379 | volume `redisdata` |
+| api | build `.`, `node dist/main.js` | 4000 | env_file `.env`, DATABASE_URL/REDIS_URL переопределены на сервисные hostname |
+| worker | `node dist/worker.js` | — | тот же образ, отдельный процесс джоб |
+
+В контейнере путь к SQL-миграциям задаётся через `MIGRATIONS_DIR` (см. Dockerfile).
+`docker-compose.test.yml` — изолированный стек для e2e (ephemeral БД/Redis).
+
+## Миграции и новый тенант
+
+```bash
+npm run db:migrate                       # public + все tenant-схемы
+npm run tenant:create -- new-slug        # проект схемы tenant_new_slug + запись в public.tenants
+npm run db:seed                          # идемпотентный демо-сид
+```
+
+Сид идемпотентен: повторный запуск не дублирует данные (upsert-логика в `src/database/seed.ts`).
+
+## Переменные окружения
+
+Полный список — `.env.example`; валидация — zod-схема в `src/config/configuration.ts`
+(при старте процесс падает с понятным списком ошибок, а не живёт с кривым env).
+Ключевое:
+
+| Переменная | Дефолт | Смысл |
+|---|---|---|
+| `DATABASE_URL` | postgres://app:app@localhost:5432/shawarma | PG |
+| `REDIS_URL` | redis://localhost:6379 | Redis (throttler, adapter, BullMQ) |
+| `JWT_ACCESS_SECRET` / `JWT_ACCESS_TTL` | change-me / 15m | access-JWT |
+| `REFRESH_TTL_DAYS` | 7 | срок refresh |
+| `TENANT_DOMAIN_SUFFIX` | localhost | поддомены тенантов |
+| `MOCK_PAYMENTS` | true | mock-провайдер |
+| `MOCK_PAYMENTS_AUTO` | false | авто-подтверждение платежей |
+| `PAYMENTS_WEBHOOK_SECRET` | dev-secret | HMAC вебхуков |
+| `VAPID_*` | — | web-push |
+| `SMTP_ENABLED` | false | email-канал (лог вместо отправки) |
+| `RATE_LIMIT_ENABLED` | true | throttler |
+| `MIGRATIONS_DIR` | — | путь к SQL в Docker |
+
+## Наблюдаемость
+
+- Логи: pino + pino-http (JSON), уровень — `LOG_LEVEL`.
+- Health: `/health/live`, `/health/ready` (postgres+redis), без авторизации и вне `/api`.
+- Метрики: `METRICS_ENABLED=true` → prom-client (`/metrics`).
+
+## Node
+
+Требуется **Node ≥ 24** (scrypt maxmem, stability). `.nvmrc`/`engines` — в package.json.
