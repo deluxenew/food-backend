@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { and, asc, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
+import { sha256Hex } from '../../common/security/hashing';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { products } from '../../database/schema/tenant/products';
 import { productModifiers } from '../../database/schema/tenant/product-modifiers';
@@ -172,6 +173,8 @@ export class OrdersService {
       // Номер заказа: атомарный UPDATE seq (не MAX+1!).
       const orderNumber = await nextOrderNumber(tx, tenantId);
 
+      // Гостевой токен: plaintext возвращается ОДИН раз в ответе создания,
+      // в БД — только sha256-хеш.
       const customerAccessToken = randomBytes(24).toString('base64url');
       const [order] = await tx
         .insert(orders)
@@ -185,7 +188,7 @@ export class OrdersService {
           totalKopecks: pricing.totalKopecks,
           comment: dto.comment ?? null,
           deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress : null,
-          customerAccessToken,
+          customerAccessTokenHash: sha256Hex(customerAccessToken),
         })
         .returning();
       const created = order!;
@@ -243,10 +246,13 @@ export class OrdersService {
         },
       });
 
-      return toOrderResponse(created, insertedItems, {
-        includeAccessToken: true,
-        customer: dto.customerPhone ? { name: dto.customerName ?? 'Гость', phone: dto.customerPhone } : null,
-      });
+      return {
+        ...toOrderResponse(created, insertedItems, {
+          customer: dto.customerPhone ? { name: dto.customerName ?? 'Гость', phone: dto.customerPhone } : null,
+        }),
+        // Единственный раз, когда plaintext-токен покидает сервер.
+        customerAccessToken,
+      };
     });
   }
 
@@ -304,13 +310,17 @@ export class OrdersService {
       if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
 
       const isStaff = access.userRole !== null && STAFF_ROLES.has(access.userRole);
-      if (!isStaff && access.token !== order.customerAccessToken) {
-        throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к заказу (нужен customerAccessToken)');
+      // Гостевой доступ: sha256(token) сверяется с хеш-колонкой (plaintext в БД не храним).
+      if (!isStaff) {
+        const hashMatch = access.token !== null && order.customerAccessTokenHash !== null && sha256Hex(access.token) === order.customerAccessTokenHash;
+        if (!hashMatch) {
+          throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к заказу (нужен customerAccessToken)');
+        }
       }
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const customer = await fetchCustomer(tx, order.customerId);
-      return toOrderResponse(order, items, { includeAccessToken: isStaff, customer });
+      return toOrderResponse(order, items, { customer });
     });
   }
 
@@ -527,7 +537,7 @@ function polygonCentroid(zone: unknown): GeoPoint | null {
 function toOrderResponse(
   order: OrderRow,
   items: OrderItemRow[],
-  opts: { includeAccessToken?: boolean; customer?: { name: string; phone: string } | null },
+  opts: { customer?: { name: string; phone: string } | null },
 ): OrderResponse {
   return {
     id: order.id,
@@ -541,7 +551,6 @@ function toOrderResponse(
     comment: order.comment,
     deliveryAddress: order.deliveryAddress,
     version: order.version,
-    ...(opts.includeAccessToken ? { customerAccessToken: order.customerAccessToken } : {}),
     customerName: opts.customer?.name ?? null,
     customerPhone: opts.customer?.phone ?? null,
     createdAt: order.createdAt.toISOString(),

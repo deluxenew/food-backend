@@ -37,8 +37,8 @@ export const orders = pgTable(
     totalKopecks: bigint('total_kopecks', { mode: 'number' }).notNull(),
     comment: text('comment'),
     deliveryAddress: jsonb('delivery_address'),
-    // Гостевой трекинг заказа (передаётся в ответе POST /orders).
-    customerAccessToken: varchar('customer_access_token', { length: 64 }).notNull(),
+    // Гостевой трекинг заказа: sha256-хеш токена из ответа создания (plaintext не храним).
+    customerAccessTokenHash: varchar('customer_access_token_hash', { length: 64 }),
     // Оптимистичная блокировка.
     version: integer('version').notNull().default(1),
     confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
@@ -53,5 +53,6 @@ export const orders = pgTable(
   (table) => [
     uniqueIndex('orders_tenant_number_idx').on(table.tenantId, table.orderNumber),
     index('orders_tenant_status_created_idx').on(table.tenantId, table.status, table.createdAt),
+    index('orders_access_token_hash_idx').on(table.customerAccessTokenHash),
   ],
 );

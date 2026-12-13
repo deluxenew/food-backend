@@ -17,6 +17,7 @@ import { pool, db, closeDatabase } from './connection';
 import { provisionTenantSchema } from './tenant-schema.service';
 import { withTenantTx } from './with-tenant-tx';
 import { hashPassword } from '../common/security/password';
+import { sha256Hex } from '../common/security/hashing';
 import { tenants } from './schema/public/tenants';
 import { users } from './schema/public/users';
 import { subscriptions } from './schema/public/subscriptions';
@@ -290,8 +291,9 @@ const ORDER_SPECS: OrderSeedSpec[] = [
   { status: 'CANCELLED', type: 'DINE_IN', ageHours: 10 },
 ];
 
-function access_token(): string {
-  return randomBytes(24).toString('base64url');
+function access_token_hash(): string {
+  // Plaintext-токены демо-заказов не храним и не печатаем: только sha256-хеш.
+  return sha256Hex(randomBytes(24).toString('base64url'));
 }
 
 /** Изменение статуса → момент времени (последовательно от createdAt). */
@@ -486,7 +488,7 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
             spec.type === 'DELIVERY'
               ? { lat: 55.74 + (i % 5) * 0.01, lon: 37.53 + (i % 4) * 0.02, text: `ул. Демо, д. ${i + 1}` }
               : null,
-          customerAccessToken: access_token(),
+          customerAccessTokenHash: access_token_hash(),
           createdAt,
           ...timestamps,
         });
