@@ -4,7 +4,6 @@
  *
  * Использование: npx tsx scripts/backfill-stats.ts [days]
  */
-import { eq } from 'drizzle-orm';
 import { db, closeDatabase } from '../src/database/connection';
 import { tenants } from '../src/database/schema/public/tenants';
 import { seedStatsForTenant } from '../src/database/seed';

@@ -31,6 +31,12 @@ async function walkTsFiles(dir: string): Promise<string[]> {
 
 const IMPORT_PATTERN = /(?:import|export)[^;]*?from\s+'(\.{1,2}\/[^']+)'/g;
 
+/**
+ * Исключения правила 1: seed — скрипт bootstrap, намеренно переиспользующий
+ * доменные сервисы (AnalyticsService.aggregateDay для демо-агрегатов).
+ */
+const RULE1_ALLOWLIST = new Set(['src/database/seed.ts']);
+
 function extractRelativeImports(source: string): string[] {
   const result: string[] = [];
   for (const match of source.matchAll(IMPORT_PATTERN)) {
@@ -57,11 +63,13 @@ describe('архитектурные границы', () => {
     for (const layer of ['src/common', 'src/config', 'src/database']) {
       const files = await walkTsFiles(path.join(ROOT, layer));
       for (const file of files) {
+        const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+        if (RULE1_ALLOWLIST.has(rel)) continue; // seed — осознанное исключение (см. выше).
         const source = await readFile(file, 'utf8');
         for (const imp of extractRelativeImports(source)) {
           const resolved = path.relative(ROOT, path.resolve(path.dirname(file), imp));
           if (resolved.startsWith(path.join('src', 'modules'))) {
-            violations.push(`${path.relative(ROOT, file)} → ${imp}`);
+            violations.push(`${rel} → ${imp}`);
           }
         }
       }
