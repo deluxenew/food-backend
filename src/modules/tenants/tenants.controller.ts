@@ -36,6 +36,9 @@ export class PlatformTenantsController {
         name: t.name,
         plan: t.plan,
         status: t.status,
+        // Живая статистика 30d (без отменённых заказов) — см. api-contract.md.
+        ordersCount30d: t.ordersCount30d,
+        revenue30d: t.revenue30d,
         createdAt: t.createdAt.toISOString(),
       })),
       meta: pageMeta(query.page, query.pageSize, total),

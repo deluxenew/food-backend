@@ -24,6 +24,7 @@
 | 13 | Роли и доступ (`STAFF_ROLES`, CUSTOMER, SUPER_ADMIN) | `api-contract.md` «Роли» | RBAC frontend (`docs/rbac.md`) | синхронизировано |
 | 14 | План-фичи: `402 PLAN_FEATURE_REQUIRED` | `api-contract.md` «План-фичи» | гейты frontend | синхронизировано |
 | 15 | Resync после разрыва: `sync:resume` | `realtime.md` | socket-клиент | scope у `/client` — только подписанные заказы (проекция) |
+| 16 | Платформенный список: статистика 30d (`ordersCount30d`, `revenue30d`) | `api-contract.md` «Платформа — /platform/tenants» | `mappers.ts` (`mapTenantSummary`) | backend готов (живая агрегация, только добавление полей); frontend-потребитель — следующий этап (сейчас хардкод 0) |
 
 ## Идемпотентность `POST /orders` (P2, точная семантика)
 

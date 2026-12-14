@@ -1,8 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, gte, ne, sum } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
+import { orders } from '../../database/schema/tenant/orders';
 import { subscriptions } from '../../database/schema/public/subscriptions';
 import { auditLogs } from '../../database/schema/public/audit-logs';
 import { tenants, users } from '../../database/schema/public/index';
@@ -34,6 +35,13 @@ export interface SettingsResponse {
   currency: string;
   timezone: string;
   acceptsOrders: boolean;
+}
+
+/** Статистика заказов точки за последние 30 дней (исключая отменённые). */
+export interface TenantStats30d {
+  ordersCount30d: number;
+  /** Сумма рублей в строковом виде ("750.00") — контракт денег. */
+  revenue30d: string;
 }
 
 @Injectable()
@@ -125,8 +133,34 @@ export class TenantsService {
     return { tenant, ownerUserId: ownerId, temporaryPassword: input.ownerPassword ? null : temporaryPassword };
   }
 
-  async list(limit: number, offset: number): Promise<{ items: TenantRow[]; total: number }> {
-    return this.repository.list(limit, offset);
+  async list(limit: number, offset: number): Promise<{ items: (TenantRow & TenantStats30d)[]; total: number }> {
+    const { items, total } = await this.repository.list(limit, offset);
+    // Статистика 30d — по одному запросу на тенант через withTenantTx
+    // (установленный паттерн кросс-тенантного доступа, см. platformSummary).
+    const withStats: (TenantRow & TenantStats30d)[] = [];
+    for (const t of items) {
+      withStats.push({ ...t, ...(await this.ordersStats30d(t.id)) });
+    }
+    return { items: withStats, total };
+  }
+
+  /**
+   * Живая агрегация заказов за последние 30 дней (без CANCELLED) по tenant-схеме.
+   * Считается по orders, а не из ночных агрегатов order_stats_daily — данные
+   * актуальны всегда, включая заказы текущего дня.
+   */
+  async ordersStats30d(tenantId: string): Promise<TenantStats30d> {
+    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const [agg] = await withTenantTx(tenantId, async (tx) =>
+      tx
+        .select({ orderCount: count(), revenueKopecks: sum(orders.totalKopecks) })
+        .from(orders)
+        .where(and(eq(orders.tenantId, tenantId), gte(orders.createdAt, since), ne(orders.status, 'CANCELLED'))),
+    );
+    return {
+      ordersCount30d: agg?.orderCount ?? 0,
+      revenue30d: kopecksToRubbles(Number(agg?.revenueKopecks ?? 0)),
+    };
   }
 
   async getById(id: string): Promise<TenantRow> {

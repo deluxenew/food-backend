@@ -259,12 +259,23 @@ Sequencing: заказ входит в очередь на `CONFIRMED`; `COOKING
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| GET | `/platform/tenants` | список тенантов (пагинация) |
+| GET | `/platform/tenants` | список тенантов (пагинация), с живыми полями статистики 30d |
 | POST | `/platform/tenants` | создать тенант (проект схемы `tenant_{slug}`) |
 | PATCH | `/platform/tenants/:id/status` | ACTIVE / SUSPENDED |
 | PATCH | `/platform/tenants/:id/plan` | FREE / BASIC / BUSINESS / PREMIUM |
 | GET | `/platform/audit` | журнал аудита (`?tenantId=`, `?limit=`) |
 | GET | `/platform/subscriptions` | подписки + joined-данные точки |
+
+`GET /platform/tenants` — каждый элемент дополнительно содержит:
+
+| Поле | Тип | Смысл |
+|---|---|---|
+| `ordersCount30d` | number | число заказов точки за последние 30 дней (исключая `CANCELLED`) |
+| `revenue30d` | string | сумма рублей тех же заказов («750.00», контракт денег) |
+
+Считается **живьём** агрегацией по `orders` тенанта (не из ночных агрегатов
+`order_stats_daily`) — данные актуальны всегда, включая текущий день. Только
+добавление полей: прежние поля ответа не изменились.
 
 ---
 
