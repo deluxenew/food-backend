@@ -31,8 +31,10 @@ const LOCK_TIMEOUT = '5s';
  * может тянуть соединение (db/pool) из database/connection.
  *
  * Graceful-деградация: на ошибке ROLLBACK обёрнут в try/catch (соединение могло
- * быть уже убито таймаутом), а release(true) уничтожает соединение вместо
- * возврата в пул — «битый» коннект не переиспользуется.
+ * быть уже убито таймаутом). release(true) — ТОЛЬКО когда ROLLBACK не прошёл
+ * (соединение действительно битое): pg-pool разрушает такой коннект вместо
+ * возврата в idle. Исправный коннект после ошибки приложения (ROLLBACK прошёл)
+ * возвращается в пул обычным release и годен к переиспользованию.
  */
 export async function withTenantTx<T>(tenantId: string, fn: (tx: TenantTx) => Promise<T>): Promise<T> {
   const [tenant] = await db
@@ -49,7 +51,9 @@ export async function withTenantTx<T>(tenantId: string, fn: (tx: TenantTx) => Pr
   }
 
   const client = await pool.connect();
-  let failed = false;
+  // Соединение считается битым ТОЛЬКО если ROLLBACK не прошёл (разрыв/таймаут
+  // убил сессию). Ошибка приложения при живом соединении — НЕ битое.
+  let broken = false;
   try {
     await client.query('BEGIN');
     await client.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
@@ -60,19 +64,19 @@ export async function withTenantTx<T>(tenantId: string, fn: (tx: TenantTx) => Pr
     await client.query('COMMIT');
     return result;
   } catch (error) {
-    failed = true;
     try {
       await client.query('ROLLBACK');
     } catch {
-      // Соединение могло быть уже разорвано (statement_timeout убивает
-      // транзакцию и сессию) — роллбек не обязателен: ниже соединение
-      // уничтожается через release(true).
+      // Соединение разорвано (statement_timeout убивает транзакцию и сессию) —
+      // помечаем как битое: в finally коннект уничтожается через release(true).
+      broken = true;
     }
     throw error;
   } finally {
-    // Ошибка → release(true): соединение удаляется из пула (pg-pool
-    // разрушает его вместо возврата в idle). Успех → обычный возврат.
+    // Битое соединение (ROLLBACK не прошёл) → release(true): pg-pool разрушает
+    // коннект вместо возврата в idle — «битый» не переиспользуется.
+    // Исправный (даже после ошибки приложения) → обычный возврат в пул.
     // Вызов единственный (повторный release бросает в pg-pool).
-    client.release(failed ? true : undefined);
+    client.release(broken ? true : undefined);
   }
 }
