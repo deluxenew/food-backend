@@ -22,6 +22,7 @@ import { isInsideDeliveryZone } from '../../common/geo/zone';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import { assertTransition, timestampFieldFor, type OrderStatus } from './order-state-machine';
 import { calculatePricing } from './pricing.service';
+import { assertModifierRules, type ModifierRule } from './modifier-rules';
 import { normalizeCustomerPhone, resolveCustomerNameForInsert } from './customer-name';
 import { isWithinWorkingHours, parseWorkingHours } from './working-hours';
 import type { CancelOrderDto, CreateOrderDto, OrderListQuery } from './dto/orders.dto';
@@ -116,6 +117,13 @@ export class OrdersService {
       const optionRows = await tx.select().from(modifierOptions).where(eq(modifierOptions.tenantId, tenantId));
       const modifierMap = new Map(modifierRows.map((m) => [m.id, m]));
       const optionMap = new Map(optionRows.map((o) => [o.id, o]));
+      // Правила модификаторов продуктов (L5): обязательные и лимит maxSelect.
+      const rulesByProduct = new Map<string, ModifierRule[]>();
+      for (const m of modifierRows) {
+        const list = rulesByProduct.get(m.productId) ?? [];
+        list.push({ id: m.id, name: m.name, isRequired: m.isRequired, maxSelect: m.maxSelect });
+        rulesByProduct.set(m.productId, list);
+      }
 
       // Доставка: зона + расстояние (от centroid зоны — approximation).
       // Без lat/lon (только текст адреса) зона и дистанция пропускаются → базовый тариф.
@@ -152,6 +160,9 @@ export class OrdersService {
           }
           delta += option.priceDeltaKopecks;
         }
+        // L5: после проверки принадлежности — правила модификаторов продукта
+        // (обязательные выбраны; число опций не превышает maxSelect).
+        assertModifierRules(item.modifiers, rulesByProduct.get(product.id) ?? []);
         return { quantity: item.quantity, unitPriceKopecks: product.priceKopecks, modifiersDeltaKopecks: delta };
       });
 
