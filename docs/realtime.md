@@ -13,7 +13,8 @@
 - **`/client` не входит в `tenant:{id}`** — гость по одному `tenantSlug` не получает события
   чужих заказов. События заказа приходят только в комнаты `order:{orderId}`, а вход в комнату
   требует доказательства владения: `orderToken` (из ответа создания заказа) либо
-  CUSTOMER-JWT, у которого `customer_id` заказа совпадает.
+  CUSTOMER-JWT (L2): email пользователя совпадает с email карточки клиента заказа
+  (`sub` платформу ≠ `orders.customerId`, прямая сверка id не работает).
 - Персональный staff-JWT на `/client` отклоняется (`error:auth` + disconnect) — персонал только `/staff`.
 - Тенант обязан быть `ACTIVE` (проверка в БД при handshake).
 - Невалидный токен/slug → `error:auth` + отказ соединения.
@@ -32,7 +33,7 @@
 | Событие | Payload | Ответ (ack) | Назначение |
 |---|---|---|---|
 | `hb:ack` | `{ seq }` | — | ответ на `hb:ping` (seq обязателен) |
-| `order:subscribe` | `{ orderId, token }` | `{ ok: true }` / `{ ok: false, code: 'FORBIDDEN' }` | подписка гостя на свой заказ (proof владения) |
+| `order:subscribe` | `{ orderId, token? }` | `{ ok: true }` / `{ ok: false, code: 'FORBIDDEN' }` | подписка на свой заказ: гостевой `token` ИЛИ CUSTOMER-JWT (L2, proof владения по email) |
 | `order:unsubscribe` | `{ orderId }` | — | отписка от заказа |
 | `sync:resume` | `{ sequence }` | — | resync после разрыва (см. ниже) |
 
@@ -125,6 +126,9 @@ socket.on('hb:ping', ({ seq }) => socket.emit('hb:ack', { seq })); // обяза
 socket.on('order:status_changed', render);
 // без orderId в handshake — подписка после получения токена:
 socket.emit('order:subscribe', { orderId, token: customerAccessToken }, (ack) => { ... });
+// авторизованный клиент (L2): JWT-only, token не нужен — владение доказывает email из JWT:
+const authed = io('http://host:4000/client', { auth: { token: accessToken } });
+authed.emit('order:subscribe', { orderId }, (ack) => { ... });
 // после реконнекта:
 socket.emit('sync:resume', { sequence: lastSeenSequence });
 

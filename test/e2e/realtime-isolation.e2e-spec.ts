@@ -9,9 +9,11 @@
  *  T3 — order:subscribe: неверный токен → FORBIDDEN, верный → ok и события;
  *  T4 — staff-JWT на /client отклоняется (error:auth + disconnect);
  *  T5 — /staff: события costroma не видны персоналу demo (cross-tenant);
- *  T6 — sync:resume: /client — только свои заказы (проекция), пустой scope → [].
+ *  T6 — sync:resume: /client — только свои заказы (проекция), пустой scope → [];
+ *  T7 — L2: CUSTOMER-JWT-only order:subscribe — свой заказ ok (proof по email),
+ *        чужой заказ (без customer_id) → FORBIDDEN.
  */
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
@@ -81,7 +83,7 @@ async function login(email: string): Promise<string> {
   return (res.body as LoginResponse).data.accessToken;
 }
 
-async function createOrder(slug: string): Promise<OrderResponse['data']> {
+async function createOrder(slug: string, customerPhone?: string): Promise<OrderResponse['data']> {
   const menuRes = await http().get(`${API}/menu`).set('X-Tenant-Slug', slug).expect(200);
   const productId = (menuRes.body as MenuResponse).data[0]!.products[0]!.id;
   const res = await http()
@@ -89,7 +91,11 @@ async function createOrder(slug: string): Promise<OrderResponse['data']> {
     .set('X-Tenant-Slug', slug)
     .set('Idempotency-Key', randomUUID())
     // quantity=2: сумма ≥ minOrder точки (300.00 в сее).
-    .send({ orderType: 'TAKEAWAY', items: [{ productId, quantity: 2 }] })
+    .send({
+      orderType: 'TAKEAWAY',
+      items: [{ productId, quantity: 2 }],
+      ...(customerPhone ? { customerPhone } : {}),
+    })
     .expect(201);
   return (res.body as OrderResponse).data;
 }
@@ -348,5 +354,51 @@ describe('изоляция realtime (e2e)', () => {
     expect(staffResumed.events.some((e) => e.aggregateId === demoOrder.id)).toBe(true);
     // Чужой тенант в scope персонала demo не попал.
     expect(staffResumed.events.some((e) => e.aggregateId === costromaOrder.id)).toBe(false);
+  });
+
+  it('T7: CUSTOMER-JWT-only подписка — свой заказ ok, чужой FORBIDDEN (L2)', async () => {
+    // Уникальная личность прогона: email и телефон платформы уникальны.
+    let digits = '';
+    for (let i = 0; i < 10; i++) digits += String(randomInt(0, 10));
+    const phone = `+7${digits}`;
+    const email = `t7-${randomUUID().replace(/-/g, '')}@example.com`;
+
+    const regRes = await http()
+      .post(`${API}/auth/customer-register?tenant=demo-shaurma`)
+      .send({ name: 'T7 Клиент', email, phone, password: PASSWORD })
+      .expect(201);
+    const customerToken = (regRes.body as LoginResponse).data.accessToken;
+
+    // Заказ с телефоном клиента: customerId = карточка (email из регистрации).
+    const myOrder = await createOrder('demo-shaurma', phone);
+
+    // JWT-only handshake: ни tenantSlug, ни orderToken (L2).
+    const customer = await connect('/client', { token: customerToken });
+    const seen = collect(customer);
+
+    // Свой заказ без token — proof владения по email из JWT.
+    const ownAck = await new Promise<AckResponse>((resolve) => {
+      customer.emit('order:subscribe', { orderId: myOrder.id }, resolve);
+    });
+    expect(ownAck).toEqual({ ok: true });
+
+    // Чужой заказ (demoOrder без customer_id) — FORBIDDEN.
+    const foreignAck = await new Promise<AckResponse>((resolve) => {
+      customer.emit('order:subscribe', { orderId: demoOrder.id }, resolve);
+    });
+    expect(foreignAck).toEqual({ ok: false, code: 'FORBIDDEN' });
+
+    // Событие своего заказа доходит после подписки; чужого — нет.
+    await http()
+      .patch(`${API}/orders/${myOrder.id}/status`)
+      .set('Authorization', `Bearer ${ownerDemoToken}`)
+      .set('X-Tenant-Slug', 'demo-shaurma')
+      .send({ status: 'CONFIRMED', version: myOrder.version })
+      .expect(200);
+
+    const payload = await once<StatusPayload>(customer, 'order:status_changed');
+    expect(payload.orderId).toBe(myOrder.id);
+    expect(payload.to).toBe('CONFIRMED');
+    expect(seen.filter((e) => e.payload.orderId === demoOrder.id)).toHaveLength(0);
   });
 });

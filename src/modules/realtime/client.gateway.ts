@@ -28,7 +28,8 @@ interface AckCallback {
  * Безопасность (P0): комната tenant:{id} здесь ЗАПРЕЩЕНА — гость по одному
  * tenantSlug не получает события чужих заказов. Подписка на заказ возможна
  * только с доказательством владения (orderToken из ответа создания или
- * CUSTOMER-JWT с customer_id заказа). События — только проекции (whitelist).
+ * CUSTOMER-JWT: email пользователя ↔ карточка клиента заказа, L2).
+ * События — только проекции (whitelist).
  */
 @WebSocketGateway({ namespace: '/client' })
 export class ClientGateway extends RealtimeGatewayBase {
@@ -55,7 +56,7 @@ export class ClientGateway extends RealtimeGatewayBase {
         // Тенант обязан быть ACTIVE (public.tenants).
         const tenant = await this.loadActiveTenantById(payload.tenantId);
         if (!tenant) return null;
-        return { tenantId: tenant.id, role: 'CUSTOMER', userId: payload.sub, orderId: null };
+        return { tenantId: tenant.id, role: 'CUSTOMER', userId: payload.sub, email: payload.email ?? null, orderId: null };
       } catch {
         this.logger.debug('Невалидный JWT в handshake /client');
         return null;
@@ -83,7 +84,7 @@ export class ClientGateway extends RealtimeGatewayBase {
       }
     }
 
-    return { tenantId: tenant.id, role: null, userId: null, orderId };
+    return { tenantId: tenant.id, role: null, userId: null, email: null, orderId };
   }
 
   /**
@@ -116,13 +117,16 @@ export class ClientGateway extends RealtimeGatewayBase {
         }
         const orderId = typeof input?.orderId === 'string' ? input.orderId : '';
         const token = typeof input?.token === 'string' ? input.token : '';
-        if (!orderId || !token || !auth.tenantId) {
+        // L2: нужно orderId + ЛИБО гостевой token ЛИБО CUSTOMER-JWT (auth.userId
+        // и email приходят из handshake). Ни одного доказательства → FORBIDDEN.
+        if (!orderId || (!token && !auth.userId) || !auth.tenantId) {
           ack?.({ ok: false, code: 'FORBIDDEN' });
           return;
         }
         const ok = await this.orderAccess.verifyOrderAccess(auth.tenantId, orderId, {
           customerUserId: auth.userId ?? undefined,
-          orderToken: token,
+          customerEmail: auth.email ?? undefined,
+          orderToken: token || undefined,
         });
         if (!ok) {
           // Комнату не создаём — отказ.

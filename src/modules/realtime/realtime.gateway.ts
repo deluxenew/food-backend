@@ -24,6 +24,12 @@ export interface AuthenticatedContext {
   role: string | null;
   userId: string | null;
   /**
+   * Email из access-JWT (L2): доказательство владения заказом для /client —
+   * карточка клиента тенанта с этим email (email платформы уникален).
+   * Гостевой handshake — null.
+   */
+  email: string | null;
+  /**
    * /client: заказ из handshake.auth (гость с orderToken), владение проверено.
    * Сокет подписывается на order:{orderId} при подключении.
    */
