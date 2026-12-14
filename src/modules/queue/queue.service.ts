@@ -65,10 +65,13 @@ export class QueueService {
 
       if (locked.length > 0) {
         // Prep-time каждого заказа — максимум prep времени его позиций.
+        // JOIN с products обязателен: колонка preparation_time_min живёт в
+        // products, а не в order_items (без join — ошибка запроса).
         const orderIds = locked.map((i) => i.orderId);
         const prepRows = await tx
           .select({ orderId: orderItems.orderId, prep: sql<number>`COALESCE(MAX(${productsPrep}), 0)` })
           .from(orderItems)
+          .innerJoin(products, eq(orderItems.productId, products.id))
           .where(inArray(orderItems.orderId, orderIds))
           .groupBy(orderItems.orderId);
         const prepMap = new Map(prepRows.map((r) => [r.orderId, r.prep]));
