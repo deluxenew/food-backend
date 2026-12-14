@@ -7,6 +7,9 @@
  *   DTO-типы auth, realtime-гейтвеи диспетчера).
  * Правило 3: запрещённые зависимости (bcrypt/argon2/sharp/Prisma/TypeORM/mongoose)
  *   отсутствуют в package.json.
+ * Правило 4: файлы src/database/schema/** — ЧИСТЫЕ объявления таблиц; они не
+ *   могут импортировать соединения (connection/redis/with-tenant-tx). Схема
+ *   не тянет пул: объявления переиспользуются в сервисх без побочных эффектов.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -36,6 +39,15 @@ const IMPORT_PATTERN = /(?:import|export)[^;]*?from\s+'(\.{1,2}\/[^']+)'/g;
  * доменные сервисы (AnalyticsService.aggregateDay для демо-агрегатов).
  */
 const RULE1_ALLOWLIST = new Set(['src/database/seed.ts']);
+
+/**
+ * Исключения правила 4: schema-файлы, которым разрешено тянуть соединение.
+ * Пустой — исключений нет; потенциальные добавляются только с обоснованием.
+ */
+const RULE4_ALLOWLIST = new Set<string>();
+
+/** Модули соединения, запрещённые для schema/** (имя без расширения). */
+const FORBIDDEN_CONNECTION_MODULES = new Set(['connection', 'redis', 'with-tenant-tx', 'tenant-lock']);
 
 function extractRelativeImports(source: string): string[] {
   const result: string[] = [];
@@ -97,6 +109,25 @@ describe('архитектурные границы', () => {
           if (!ALLOWED_CROSS_MODULE_IMPORTS.has(imp)) {
             violations.push(`${path.relative(ROOT, file)} → ${imp}`);
           }
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it('schema/** не импортирует соединения (connection/redis/with-tenant-tx/tenant-lock)', async () => {
+    const violations: string[] = [];
+    const schemaDir = path.join(ROOT, 'src', 'database', 'schema');
+    const files = await walkTsFiles(schemaDir);
+    for (const file of files) {
+      const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+      if (RULE4_ALLOWLIST.has(rel)) continue;
+      const source = await readFile(file, 'utf8');
+      for (const imp of extractRelativeImports(source)) {
+        const target = path.resolve(path.dirname(file), imp).replace(/\\/g, '/');
+        const base = target.slice(target.lastIndexOf('/') + 1);
+        if (FORBIDDEN_CONNECTION_MODULES.has(base)) {
+          violations.push(`${rel} → ${imp}`);
         }
       }
     }

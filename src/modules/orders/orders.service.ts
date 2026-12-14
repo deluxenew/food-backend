@@ -22,6 +22,7 @@ import { isInsideDeliveryZone } from '../../common/geo/zone';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import { assertTransition, timestampFieldFor, type OrderStatus } from './order-state-machine';
 import { calculatePricing } from './pricing.service';
+import { normalizeCustomerPhone, resolveCustomerNameForInsert } from './customer-name';
 import type { CancelOrderDto, CreateOrderDto, OrderListQuery } from './dto/orders.dto';
 
 type OrderRow = typeof orders.$inferSelect;
@@ -156,19 +157,23 @@ export class OrdersService {
         });
       }
 
-      // Клиент: апсерт по телефону (гостевой/авторизованный).
+      // Клиент: запись по телефону с ЗАЩИТОЙ ИМЕНИ (4.2).
+      // Имя фиксируется только при первой записи: ON CONFLICT DO NOTHING —
+      // повторный заказ с тем же телефоном имя НЕ переписывает.
+      // SELECT после DO NOTHING race-safe: конкурентная вставка ждёт
+      // завершения первой по unique-индексу, поэтому строка всегда найдётся.
       let customerId: string | null = null;
       if (dto.customerPhone) {
-        const phone = dto.customerPhone.replace(/[\s()-]/g, '');
-        const upserted = await tx
+        const phone = normalizeCustomerPhone(dto.customerPhone);
+        await tx
           .insert(customers)
-          .values({ tenantId, name: dto.customerName ?? 'Гость', phone, email: null })
-          .onConflictDoUpdate({
-            target: [customers.tenantId, customers.phone],
-            set: { name: dto.customerName, updatedAt: new Date() },
-          })
-          .returning({ id: customers.id });
-        customerId = upserted[0]?.id ?? null;
+          .values({ tenantId, name: resolveCustomerNameForInsert(dto.customerName), phone, email: null })
+          .onConflictDoNothing({ target: [customers.tenantId, customers.phone] });
+        const [existing] = await tx
+          .select({ id: customers.id })
+          .from(customers)
+          .where(and(eq(customers.tenantId, tenantId), eq(customers.phone, phone)));
+        customerId = existing?.id ?? null;
       }
 
       // Номер заказа: атомарный UPDATE seq (не MAX+1!).

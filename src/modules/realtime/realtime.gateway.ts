@@ -9,6 +9,7 @@ import { db } from '../../database/connection';
 import { redis, redisSubscriber } from '../../database/redis';
 import { outboxEvents } from '../../database/schema/public/outbox-events';
 import { ConnectionRegistry } from './connection-registry';
+import { HeartbeatMonitor } from './heartbeat';
 
 /** Интервал heartbeat-пинга и лимит пропущенных ack до отключения. */
 const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -126,6 +127,7 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
       role: auth.role,
       userId: auth.userId,
       connectedAt: new Date(),
+      heartbeat: null, // монитор стартовает после joinRooms — см. startHeartbeat
     });
 
     await this.joinRooms(socket, auth);
@@ -190,26 +192,29 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
   }
 
   /**
-   * Heartbeat: сервер шлёт hb:ping, клиент обязан ответить hb:ack.
-   * MAX_MISSED_ACKS подряд без ack → принудительное отключение.
+   * Heartbeat (P3): сервер шлёт hb:ping { seq, t }, клиент отвечает hb:ack { seq }.
+   * Счётчик пропусков и seq живут в HeartbeatMonitor (юнит-тесты на fake
+   * timers); состояние (lastPingAt/lastAckAt/missedAcks) — в реестре.
+   * MAX_MISSED_ACKS подряд без ack → error:heartbeat + принудительный disconnect.
    */
   private startHeartbeat(socket: Socket): void {
-    let missed = 0;
-    const interval = setInterval(() => {
-      if (missed >= MAX_MISSED_ACKS) {
-        clearInterval(interval);
-        socket.emit('error:heartbeat', { message: 'Нет ответа на heartbeat' });
-        socket.disconnect(true);
-        return;
-      }
-      missed += 1;
-      socket.emit('hb:ping', { t: Date.now() });
-    }, HEARTBEAT_INTERVAL_MS);
+    const monitor = new HeartbeatMonitor(
+      { intervalMs: HEARTBEAT_INTERVAL_MS, maxMissedAcks: MAX_MISSED_ACKS },
+      {
+        emitPing: (payload) => socket.emit('hb:ping', payload),
+        onKicked: () => {
+          socket.emit('error:heartbeat', { message: 'Нет ответа на heartbeat' });
+          socket.disconnect(true);
+        },
+        onStateChange: (state) => this.registry.updateHeartbeat(socket.id, state),
+      },
+    );
+    monitor.start();
 
-    socket.on('hb:ack', () => {
-      missed = 0;
+    socket.on('hb:ack', (ack: { seq?: unknown }) => {
+      monitor.onAck(ack?.seq);
     });
-    socket.on('disconnect', () => clearInterval(interval));
+    socket.on('disconnect', () => monitor.stop());
   }
 
   /**
