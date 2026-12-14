@@ -381,7 +381,8 @@ export class OrdersService {
     return withTenantTx(tenantId, async (tx) => {
       // Переходы, трогающие очередь, берут tenant-лок очереди ПЕРВЫМ
       // (правило порядка локов — см. database/tenant-lock.ts; deadlock-free).
-      if (to === 'CONFIRMED' || to === 'COOKING' || to === 'COMPLETED') {
+      // READY — тоже закрывает позицию (B: ручной PATCH не оставляет зомби).
+      if (to === 'CONFIRMED' || to === 'COOKING' || to === 'COMPLETED' || to === 'READY') {
         await lockTenantQueue(tx, tenantId);
       }
       const locked = await tx
@@ -418,10 +419,11 @@ export class OrdersService {
           .where(eq(deliveryOrders.orderId, order.id));
       }
 
-      // Очередь: CONFIRMED → позиция; COOKING → startedAt. Любое изменение
-      // активной очереди дополняется outbox queue.updated в той же транзакции
-      // (доска кухни живьём + fan-out позиций гостям — без него доска и
-      // трекинг гостя не обновляются при подтверждении/старте/закрытии).
+      // Очередь: CONFIRMED → позиция; COOKING → startedAt; READY → закрытие
+      // активной позиции (B). Любое изменение активной очереди дополняется
+      // outbox queue.updated в той же транзакции (доска кухни живьём +
+      // fan-out позиций гостям — без него доска и трекинг гостя не
+      // обновляются при подтверждении/старте/закрытии).
       if (to === 'CONFIRMED') {
         const created = await ensureQueueItem(tx, tenantId, order.id);
         if (created) await emitQueueUpdated(tx, tenantId);
@@ -432,6 +434,17 @@ export class OrdersService {
           .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.startedAt)))
           .returning({ id: queueItems.id });
         if (started.length > 0) await emitQueueUpdated(tx, tenantId);
+      } else if (to === 'READY') {
+        // B (зомби-позиция): ручной PATCH COOKING→READY закрывает активную
+        // позицию тем же паттерном, что COMPLETED/advance — иначе готовый
+        // заказ оставался в очереди (доска и getOrder показывали позицию).
+        // Delivery/платежи на READY НЕ трогаются (это семантика COMPLETED).
+        const closed = await tx
+          .update(queueItems)
+          .set({ completedAt: new Date() })
+          .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)))
+          .returning({ id: queueItems.id });
+        if (closed.length > 0) await emitQueueUpdated(tx, tenantId);
       }
 
       const patch: Partial<typeof orders.$inferInsert> = {

@@ -242,9 +242,14 @@ Sequencing: заказ входит в очередь на `CONFIRMED`; `COOKING
 ORDER_INVALID_TRANSITION` и никаких мутаций (позиция очереди и статус не меняются;
 CONFIRMED-заказ сначала переводят в COOKING через `PATCH /orders/:id/status`).
 Позиция закрывается после последней станции, заказ автоматически переходит
-**`COOKING → READY`** (readyAt, version+1, outbox `order.status_changed`). Все мутации
-очереди и статусов берут tenant-лок очереди ПЕРЕД строками orders/queueItems
-(deadlock-free порядок локов).
+**`COOKING → READY`** (readyAt, version+1, outbox `order.status_changed`).
+**Ручной `PATCH /orders/:id/status` со `status: READY`** (из COOKING) закрывает
+активную позицию очереди так же, как финальный advance (B): борд заказ больше не
+содержит, `getOrder` отдаёт `queuePosition/estimatedMinutes = null`, outbox
+`queue.updated` — в той же транзакции. advance и ручной PATCH эквивалентны по
+side-эффектам очереди; delivery/платежи на READY НЕ трогаются (это семантика
+COMPLETED). Все мутации очереди и статусов берут tenant-лок очереди ПЕРЕД строками
+orders/queueItems (deadlock-free порядок локов).
 
 ### Настройки тенанта — `/tenant/settings`
 

@@ -15,6 +15,8 @@
  *  T4 — L3: getOrder отдаёт queuePosition/estimatedMinutes заказа в активной
  *       очереди (позиция > 0, ETA — число; совпадает с /tenant/queue); после
  *       закрытия позиции (READY) оба поля null.
+ *  T5 — B: РУЧНОЙ PATCH COOKING→READY закрывает активную позицию (борд не
+ *       содержит заказ, getOrder → null/null; queue.updated в outbox).
  */
 import { randomUUID } from 'node:crypto';
 import express from 'express';
@@ -23,6 +25,7 @@ import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { io, type Socket } from 'socket.io-client';
+import { eq } from 'drizzle-orm';
 import { AppModule } from '../../src/app.module';
 import { db } from '../../src/database/connection';
 import { outboxEvents } from '../../src/database/schema/public/outbox-events';
@@ -193,6 +196,12 @@ async function outboxCounts(orderId: string): Promise<{ statusToReady: number; o
     }
   }
   return { statusToReady, orderReady, queueUpdated };
+}
+
+/** Счётчик ВСЕХ queue.updated (после закрытия позиции снапшот уже без заказа). */
+async function countQueueUpdated(): Promise<number> {
+  const rows = await db.select({ id: outboxEvents.id }).from(outboxEvents).where(eq(outboxEvents.eventType, 'queue.updated'));
+  return rows.length;
 }
 
 describe('очередь → READY после кухни (e2e)', () => {
@@ -386,5 +395,33 @@ describe('очередь → READY после кухни (e2e)', () => {
     expect(current.status).toBe('READY');
     expect(current.queuePosition).toBeNull();
     expect(current.estimatedMinutes).toBeNull();
+  });
+
+  it('T5: ручной PATCH READY закрывает позицию очереди (B)', async () => {
+    const order = await createOrder();
+    await patchStatus(order.id, 'CONFIRMED', order.version);
+    await patchStatus(order.id, 'COOKING', order.version + 1);
+
+    // До ручного READY заказ в активной очереди.
+    const inQueue = await getQueueEntry(order.id);
+    expect(inQueue).toBeDefined();
+    expect(inQueue!.position).toBeGreaterThan(0);
+
+    // Базовый счётчик queue.updated: после READY снапшот позиции уже БЕЗ заказа,
+    // поэтому считаем все события этого типа (не по позиции заказа).
+    const before = await countQueueUpdated();
+
+    // Ручной PATCH COOKING→READY (без advance).
+    await patchStatus(order.id, 'READY', order.version + 2);
+
+    // Борд очереди заказ НЕ содержит; getOrder — null/null (позиция закрыта).
+    expect(await getQueueEntry(order.id)).toBeUndefined();
+    const current = await getOrder(order.id);
+    expect(current.status).toBe('READY');
+    expect(current.queuePosition).toBeNull();
+    expect(current.estimatedMinutes).toBeNull();
+
+    // queue.updated написано в той же транзакции, что и статус READY.
+    expect(await countQueueUpdated()).toBe(before + 1);
   });
 });
