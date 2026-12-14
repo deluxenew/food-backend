@@ -213,14 +213,17 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 |---|---|---|
 | GET | `/tenant/queue` | очередь заказов (station-борд) |
 | POST | `/tenant/queue/recompute` | пересчёт позиций очереди |
-| POST | `/tenant/queue/:orderId/advance` | продвинуть заказ по станциям |
+| POST | `/tenant/queue/:orderId/advance` | продвинуть заказ по станциям (только из COOKING) |
 | POST | `/tenant/queue/:orderId/complete` | завершить позицию |
 
 Sequencing: заказ входит в очередь на `CONFIRMED`; `COOKING` фиксирует `startedAt`.
-Позиция закрывается после последней станции: если заказ в `COOKING` — авто-переход
-**`COOKING → READY`** (readyAt, version+1, outbox `order.status_changed`); при прочих
-статусах позиция закрывается lenient (статус не меняется). Все мутации очереди и статусов
-берут tenant-лок очереди ПЕРЕД строками orders/queueItems (deadlock-free порядок локов).
+`advance` возможен **только для заказа в статусе `COOKING`**: иначе — `409
+ORDER_INVALID_TRANSITION` и никаких мутаций (позиция очереди и статус не меняются;
+CONFIRMED-заказ сначала переводят в COOKING через `PATCH /orders/:id/status`).
+Позиция закрывается после последней станции, заказ автоматически переходит
+**`COOKING → READY`** (readyAt, version+1, outbox `order.status_changed`). Все мутации
+очереди и статусов берут tenant-лок очереди ПЕРЕД строками orders/queueItems
+(deadlock-free порядок локов).
 
 ### Настройки тенанта — `/tenant/settings`
 

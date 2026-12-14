@@ -7,7 +7,8 @@
  *  T1 — advance через все станции переводит заказ COOKING → READY (version+1);
  *  T2 — каждый advance пишет queue.updated (в той же транзакции), а последний
  *       (закрывающий позицию) — ещё и order.status_changed (to READY);
- *  T3 — заказ не в COOKING (CONFIRMED): станции закрываются, статус НЕ меняется.
+ *  T3 — advance не-COOKING заказа (CONFIRMED) → 409 ORDER_INVALID_TRANSITION,
+ *       мутаций нет (позиция и статус не меняются); после COOKING advance работает.
  */
 import { randomUUID } from 'node:crypto';
 import express from 'express';
@@ -41,7 +42,11 @@ interface LoginResponse {
 }
 
 interface QueueResponse {
-  data: Array<{ orderId: string }>;
+  data: Array<{ orderId: string; position: number; orderStatus: string; stationId: string | null }>;
+}
+
+interface ErrorBody {
+  error: { code: string };
 }
 
 let app: INestApplication;
@@ -81,6 +86,16 @@ async function getOrder(orderId: string): Promise<OrderResponse['data']> {
     .set('X-Tenant-Slug', SLUG)
     .expect(200);
   return (res.body as OrderResponse).data;
+}
+
+/** Позиция заказа в активной очереди (undefined — заказа нет в очереди). */
+async function getQueueEntry(orderId: string): Promise<QueueResponse['data'][number] | undefined> {
+  const res = await http()
+    .get(`${API}/tenant/queue`)
+    .set('Authorization', `Bearer ${ownerToken}`)
+    .set('X-Tenant-Slug', SLUG)
+    .expect(200);
+  return (res.body as QueueResponse).data.find((q) => q.orderId === orderId);
 }
 
 /** Счётчики outbox по заказу: status_changed(to READY) и queue.updated с его позицией. */
@@ -183,31 +198,40 @@ describe('очередь → READY после кухни (e2e)', () => {
     expect(diffs.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('T3: заказ не в COOKING — станции закрываются, статус не меняется', async () => {
+  it('T3: advance не-COOKING заказа → 409 ORDER_INVALID_TRANSITION, мутаций нет', async () => {
     const order = await createOrder();
     await patchStatus(order.id, 'CONFIRMED', order.version);
 
-    // Продвигаем до закрытия позиции (после последнего advance — 404 «не в очереди»).
-    let closed = false;
-    for (let i = 0; i < 8 && !closed; i++) {
-      const res = await http()
-        .post(`${API}/tenant/queue/${order.id}/advance`)
-        .set('Authorization', `Bearer ${ownerToken}`)
-        .set('X-Tenant-Slug', SLUG);
-      if (res.status === 404) closed = true;
-    }
-    expect(closed).toBe(true);
+    // Заказ в очереди на CONFIRMED; фиксируем позицию до попытки advance.
+    const before = await getQueueEntry(order.id);
+    expect(before).toBeDefined();
 
-    // Позиция закрыта — заказа нет в активной очереди.
-    const queueRes = await http()
-      .get(`${API}/tenant/queue`)
+    const res = await http()
+      .post(`${API}/tenant/queue/${order.id}/advance`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Tenant-Slug', SLUG)
-      .expect(200);
-    expect((queueRes.body as QueueResponse).data.some((q) => q.orderId === order.id)).toBe(false);
+      .expect(409);
+    expect((res.body as ErrorBody).error.code).toBe('ORDER_INVALID_TRANSITION');
 
-    // Статус остался CONFIRMED (кухня не переводила READY — заказ не был в работе).
+    // Мутаций нет: статус остался CONFIRMED, позиция не сдвинулась, заказ в очереди.
     const current = await getOrder(order.id);
     expect(current.status).toBe('CONFIRMED');
+    const after = await getQueueEntry(order.id);
+    expect(after).toBeDefined();
+    expect(after!.position).toBe(before!.position);
+    expect(after!.stationId).toBe(before!.stationId);
+
+    // После перевода в COOKING advance работает: заказ доходит до READY.
+    await patchStatus(order.id, 'COOKING', current.version);
+    let cooking = await getOrder(order.id);
+    for (let i = 0; i < 10 && cooking.status !== 'READY'; i++) {
+      await http()
+        .post(`${API}/tenant/queue/${order.id}/advance`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .set('X-Tenant-Slug', SLUG)
+        .expect(201);
+      cooking = await getOrder(order.id);
+    }
+    expect(cooking.status).toBe('READY');
   });
 });

@@ -103,8 +103,11 @@ export class QueueService {
 
   /**
    * Продвинуть заказ по станциям (GRILL → ASSEMBLY → PACKING по step_order).
-   * После последней станции — completedAt; заказ в статусе COOKING
-   * автоматически переходит в READY (outbox order.status_changed + queue.updated).
+   * Условие: заказ в статусе COOKING — иначе 409 ORDER_INVALID_TRANSITION без
+   * каких-либо мутаций (кухня двигает только реально готовящийся заказ;
+   * CONFIRMED-заказ сначала переводится в COOKING через PATCH /orders/:id/status).
+   * После последней станции — completedAt; заказ автоматически переходит
+   * COOKING → READY (outbox order.status_changed + queue.updated).
    */
   async advanceOrder(tenantId: string, orderId: string): Promise<QueueEntry[]> {
     return withTenantTx(tenantId, async (tx) => {
@@ -118,6 +121,24 @@ export class QueueService {
         .limit(1);
       const item = locked[0];
       if (!item) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не в очереди');
+
+      // Проверка статуса — ДО любых мутаций. FOR UPDATE на строке заказа:
+      // параллельная смена статуса в другой транзакции невозможна, пока она открыта.
+      const orderRows = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
+        .for('update')
+        .limit(1);
+      const order = orderRows[0];
+      if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+      if (order.status !== 'COOKING') {
+        throw new AppError(
+          ErrorCode.ORDER_INVALID_TRANSITION,
+          `Продвижение возможно только для заказа в статусе COOKING (текущий: ${order.status})`,
+          { orderId, status: order.status, required: 'COOKING' },
+        );
+      }
 
       const stationRows = await tx
         .select()
@@ -134,33 +155,23 @@ export class QueueService {
           .set({ stationId: next.id, startedAt: new Date() })
           .where(eq(queueItems.id, item.id));
       } else {
-        // Станции закончились — заказ готов к выдаче.
+        // Станции закончились — позиция закрывается, заказ готов к выдаче.
         await tx.update(queueItems).set({ completedAt: new Date() }).where(eq(queueItems.id, item.id));
 
-        // Авто-переход COOKING → READY (кухня закончила). Прочие статусы
-        // (CREATED/CONFIRMED — заказ не подтверждён/не в работе) статус не меняем:
-        // закрывается только позиция очереди.
-        const orderRows = await tx
-          .select()
-          .from(orders)
-          .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
-          .for('update')
-          .limit(1);
-        const order = orderRows[0];
-        if (order && order.status === 'COOKING') {
-          assertTransition(order.status, 'READY');
-          await tx
-            .update(orders)
-            .set({ status: 'READY', readyAt: new Date(), version: order.version + 1, updatedAt: new Date() })
-            .where(eq(orders.id, order.id));
-          await writeOutboxEvent(tx, {
-            eventType: 'order.status_changed',
-            aggregateType: 'order',
-            aggregateId: order.id,
-            tenantId,
-            payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to: 'READY' },
-          });
-        }
+        // Авто-переход COOKING → READY (кухня закончила). Статус COOKING гарантирован
+        // проверкой выше (строка под FOR UPDATE в этой же транзакции).
+        assertTransition(order.status, 'READY');
+        await tx
+          .update(orders)
+          .set({ status: 'READY', readyAt: new Date(), version: order.version + 1, updatedAt: new Date() })
+          .where(eq(orders.id, order.id));
+        await writeOutboxEvent(tx, {
+          eventType: 'order.status_changed',
+          aggregateType: 'order',
+          aggregateId: order.id,
+          tenantId,
+          payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to: 'READY' },
+        });
       }
 
       return this.recomputeInTx(tx, tenantId);
