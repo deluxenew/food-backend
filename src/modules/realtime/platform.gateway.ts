@@ -1,9 +1,11 @@
 import { WebSocketGateway } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import type { Socket } from 'socket.io';
+import { isNull } from 'drizzle-orm';
 import { RealtimeGatewayBase, type AuthenticatedContext } from './realtime.gateway';
 import { ConnectionRegistry } from './connection-registry';
 import type { JwtPayloadShape } from '../../common/decorators/public.decorator';
+import { outboxEvents } from '../../database/schema/public/outbox-events';
 
 /**
  * Namespace /platform — платформенные админы (SUPER_ADMIN).
@@ -21,17 +23,22 @@ export class PlatformGateway extends RealtimeGatewayBase {
     try {
       const payload = this.jwt.verify<JwtPayloadShape>(auth.token);
       if (payload.role !== 'SUPER_ADMIN') return null;
-      return { tenantId: null, role: payload.role, userId: payload.sub };
+      return { tenantId: null, role: payload.role, userId: payload.sub, orderId: null };
     } catch {
       return null;
     }
   }
 
   /** Платформенный сокет дополнительно входит в общую комнату. */
-  override async handleConnection(socket: Socket): Promise<void> {
-    await super.handleConnection(socket);
-    if (this.registry.get(socket.id)?.role === 'SUPER_ADMIN') {
+  protected override async joinRooms(socket: Socket, auth: AuthenticatedContext): Promise<void> {
+    await super.joinRooms(socket, auth); // user-комната
+    if (auth.role === 'SUPER_ADMIN') {
       await socket.join('platform');
     }
+  }
+
+  /** sync:resume у /platform: только глобальные события (tenantId IS NULL). */
+  protected override buildResumeCondition(_socket: Socket, _tenantId: string | null) {
+    return isNull(outboxEvents.tenantId);
   }
 }

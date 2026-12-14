@@ -3,7 +3,7 @@ import type { OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit } from '@n
 import { JwtService } from '@nestjs/jwt';
 import type { Namespace, Server, Socket } from 'socket.io';
 import { WebSocketServer } from '@nestjs/websockets';
-import { and, asc, eq, gt } from 'drizzle-orm';
+import { and, asc, eq, gt, type SQL } from 'drizzle-orm';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { db } from '../../database/connection';
 import { redis, redisSubscriber } from '../../database/redis';
@@ -21,12 +21,41 @@ export interface AuthenticatedContext {
   tenantId: string | null;
   role: string | null;
   userId: string | null;
+  /**
+   * /client: заказ из handshake.auth (гость с orderToken), владение проверено.
+   * Сокет подписывается на order:{orderId} при подключении.
+   */
+  orderId: string | null;
+}
+
+/** Строка ответа sync:events (сырой outbox-вид; /client проецирует). */
+export interface ResumeEvent {
+  sequence: number;
+  eventType: string;
+  aggregateType: string;
+  aggregateId: string;
+  payload: unknown;
+  createdAt: string;
+}
+
+/**
+ * Ready-gate: контекст аутентификации становится доступен обработчикам
+ * только после завершения authenticate(). Обработчики namespace
+ * (order:subscribe, sync:resume) регистрируются СИНХРОННО в начале
+ * handleConnection — клиентское событие может прийти до завершения
+ * аутентификации (CONNECT-ack сервер шлёт раньше, чем handleConnection
+ * отработает). Обработчик ждёт гейт и читает auth из него; при провале
+ * auth (null) завершается рано — сокет всё равно отключается.
+ */
+interface ReadyGate {
+  readonly done: Promise<AuthenticatedContext | null>;
+  finish(auth: AuthenticatedContext | null): void;
 }
 
 /**
  * Базовый gateway: heartbeat (hb:ping/hb:ack, 2 пропуска → disconnect)
- * и sync:resume по sequence из outbox. Аутентификация и namespace
- * определяются в конкретном гейтвее-наследнике.
+ * и sync:resume по sequence из outbox. Аутентификация, комнаты и scope
+ * resume определяются в гейтвеях-наследниках через хуки.
  */
 export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit {
   protected readonly logger = new Logger(RealtimeGatewayBase.name);
@@ -42,17 +71,20 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
   /** Аутентификация handshake; null → отклонить соединение. */
   protected abstract authenticate(socket: Socket): Promise<AuthenticatedContext | null>;
 
-  /** Инициализация: Redis-адаптер ставится один раз (все namespace делят один Server). */
-  private static adapterConfigured = false;
+  /**
+   * Redis-адаптер ставится один раз на корневой Server. WeakSet по серверу —
+   * устойчив к нескольким app-инстансам (e2e поднимает по одному на файл).
+   */
+  private static configuredServers = new WeakSet<object>();
 
   afterInit(server: Server | Namespace): void {
-    if (RealtimeGatewayBase.adapterConfigured) return;
-    RealtimeGatewayBase.adapterConfigured = true;
     // Гейтвей с namespace получает Namespace, а не корневой Server:
     // метод adapter() есть только у корневого Server, но у Namespace
     // есть ссылка на него (this.server). Адаптер ставится на корень.
     const root =
       typeof (server as Server).adapter === 'function' ? (server as Server) : (server as Namespace).server;
+    if (RealtimeGatewayBase.configuredServers.has(root)) return;
+    RealtimeGatewayBase.configuredServers.add(root);
     // Отдельный publisher: адаптеру нужен собственный connection.
     const publisher = redis.duplicate();
     root.adapter(createAdapter(publisher, redisSubscriber));
@@ -60,8 +92,28 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
   }
 
   async handleConnection(socket: Socket): Promise<void> {
-    const auth = await this.authenticate(socket);
+    // Синхронная стадия: ready-gate + прикладные обработчики. Регистрируются
+    // до первого await — клиентские события не теряются (гонка: событие
+    // приходит раньше, чем завершится authenticate/joinRooms).
+    const gate = this.createReadyGate();
+    socket.data.readyGate = gate;
+    socket.data.subscribedOrderIds = new Set<string>();
+    this.registerResume(socket);
+    this.registerExtraHandlers(socket);
+
+    let auth: AuthenticatedContext | null;
+    try {
+      auth = await this.authenticate(socket);
+    } catch (err) {
+      // Ошибка БД/инфраструктуры при аутентификации — не unhandled rejection.
+      this.logger.error(`Аутентификация упала: ${err instanceof Error ? err.message : String(err)}`);
+      gate.finish(null);
+      socket.emit('error:internal', { message: 'Внутренняя ошибка при аутентификации' });
+      socket.disconnect(true);
+      return;
+    }
     if (!auth) {
+      gate.finish(null);
       socket.emit('error:auth', { message: 'Не авторизован' });
       socket.disconnect(true);
       return;
@@ -76,24 +128,60 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
       connectedAt: new Date(),
     });
 
+    await this.joinRooms(socket, auth);
+    this.startHeartbeat(socket);
+    gate.finish(auth);
+  }
+
+  private createReadyGate(): ReadyGate {
+    let finish!: (auth: AuthenticatedContext | null) => void;
+    const done = new Promise<AuthenticatedContext | null>((resolve) => {
+      finish = resolve;
+    });
+    return { done, finish };
+  }
+
+  /** Контекст аутентификации из ready-gate (null — auth не completed/провален). */
+  protected async awaitReady(socket: Socket): Promise<AuthenticatedContext | null> {
+    const gate = socket.data.readyGate as ReadyGate | undefined;
+    return gate ? gate.done : null;
+  }
+
+  /**
+   * Комнаты при подключении. База: tenant + user (/staff, /platform).
+   * /client переопределяет: комната tenant:{id} ЗАПРЕЩЕНА (гость не видит
+   * все заказы точки), только user:{userId} и order-комнаты по владению.
+   */
+  protected async joinRooms(socket: Socket, auth: AuthenticatedContext): Promise<void> {
     if (auth.tenantId) {
       await socket.join(`tenant:${auth.tenantId}`);
     }
     if (auth.userId) {
       await socket.join(`user:${auth.userId}`);
     }
+  }
 
-    this.startHeartbeat(socket);
-    this.registerResume(socket, auth.tenantId);
+  /**
+   * Хук для прикладных обработчиков namespace (order:subscribe у /client).
+   * Вызывается СИНХРОННО до аутентификации; обработчики сами ждут ready-gate
+   * через awaitReady(socket).
+   */
+  protected registerExtraHandlers(_socket: Socket): void {
+    // По умолчанию — нет дополнительных обработчиков.
   }
 
   handleDisconnect(socket: Socket): void {
     this.registry.unregister(socket.id);
   }
 
-  /** Рассылка событиям тенанта (используется outbox-диспетчером). */
+  /** Рассылка событиям тенанта (используется outbox-диспетчером; /staff). */
   emitToTenant(tenantId: string, event: string, payload: unknown): void {
     this.server.to(`tenant:${tenantId}`).emit(event, payload);
+  }
+
+  /** Рассылка подписчикам конкретного заказа (комнаты order:{orderId} в /client). */
+  emitToOrder(orderId: string, event: string, payload: unknown): void {
+    this.server.to(`order:${orderId}`).emit(event, payload);
   }
 
   /** Рассылка платформенным админам. */
@@ -125,31 +213,55 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
   }
 
   /**
-   * sync:resume — клиент сообщает последний виденный sequence,
-   * сервер отдаёт все события тенанта после него (из outbox).
+   * Scope-фильтр sync:resume (переопределяемый):
+   *  - /staff, /platform: eq(tenantId) — все события тенанта;
+   *  - /client: только свои подписанные заказы;
+   *  - null — пустой scope, в БД не ходим (см. registerResume);
+   *  - undefined — без тенантового фильтра (не должно случаться: auth всегда с tenantId либо null-scope).
    */
-  private registerResume(socket: Socket, tenantId: string | null): void {
+  protected buildResumeCondition(_socket: Socket, tenantId: string | null): SQL | null | undefined {
+    if (tenantId) return eq(outboxEvents.tenantId, tenantId);
+    return undefined;
+  }
+
+  /** Вид строки в ответе sync:events (сырой payload; /client проецирует). */
+  protected mapResumeRows(rows: (typeof outboxEvents.$inferSelect)[]): ResumeEvent[] {
+    return rows.map((r) => ({
+      sequence: r.sequence,
+      eventType: r.eventType,
+      aggregateType: r.aggregateType,
+      aggregateId: r.aggregateId,
+      payload: r.payload,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  }
+
+  /**
+   * sync:resume — клиент сообщает последний виденный sequence,
+   * сервер отдаёт события в scope соединения (лимит RESUME_LIMIT).
+   * Курсор: клиент повторяет запрос с последним sequence.
+   */
+  private registerResume(socket: Socket): void {
     socket.on('sync:resume', async (input: { sequence?: number }) => {
       try {
+        const auth = await this.awaitReady(socket);
+        if (!auth) return; // auth не completed/провален — сокет отключается, молча игнорируем
         const after = typeof input?.sequence === 'number' ? input.sequence : 0;
+        const condition = this.buildResumeCondition(socket, auth.tenantId);
+        if (condition === null) {
+          // Пустой scope (например, клиент без подписок) — не ходим в БД.
+          socket.emit('sync:events', { events: [] });
+          return;
+        }
         const conditions = [gt(outboxEvents.sequence, after)];
-        if (tenantId) conditions.push(eq(outboxEvents.tenantId, tenantId));
+        if (condition) conditions.push(condition);
         const rows = await db
           .select()
           .from(outboxEvents)
           .where(and(...conditions))
           .orderBy(asc(outboxEvents.sequence))
           .limit(RESUME_LIMIT);
-        socket.emit('sync:events', {
-          events: rows.map((r) => ({
-            sequence: r.sequence,
-            eventType: r.eventType,
-            aggregateType: r.aggregateType,
-            aggregateId: r.aggregateId,
-            payload: r.payload,
-            createdAt: r.createdAt.toISOString(),
-          })),
-        });
+        socket.emit('sync:events', { events: this.mapResumeRows(rows) });
       } catch (err) {
         this.logger.error(`sync:resume failed: ${err instanceof Error ? err.message : String(err)}`);
         socket.emit('error:sync', { message: 'Не удалось восстановить состояние' });

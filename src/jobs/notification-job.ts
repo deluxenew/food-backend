@@ -12,7 +12,9 @@ export const notificationJobSchema = z.object({
 
 export type NotificationJobData = z.infer<typeof notificationJobSchema>;
 
-/** Постановка задачи уведомления в очередь (используется диспетчером). */
-export async function enqueueNotification(data: NotificationJobData): Promise<void> {
-  await notificationsQueue.add('send', data);
+/** Постановка задачи уведомления в очередь (используется диспетчером).
+ *  jobId — дедупликация BullMQ (evt-{outboxId}): повторная обработка
+ *  того же события не создаёт второй job. */
+export async function enqueueNotification(data: NotificationJobData, jobId?: string): Promise<void> {
+  await notificationsQueue.add('send', data, jobId ? { jobId } : undefined);
 }

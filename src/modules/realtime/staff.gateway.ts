@@ -26,7 +26,7 @@ export class StaffGateway extends RealtimeGatewayBase {
         this.logger.debug(`Отказ /staff: role=${payload.role}`);
         return null;
       }
-      return { tenantId: payload.tenantId, role: payload.role, userId: payload.sub };
+      return { tenantId: payload.tenantId, role: payload.role, userId: payload.sub, orderId: null };
     } catch {
       this.logger.debug('Невалидный JWT в handshake /staff');
       return null;

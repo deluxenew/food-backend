@@ -49,7 +49,9 @@ function extractRelativeImports(source: string): string[] {
 const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../outbox/outbox.service', // writeOutboxEvent — общая pure-функция
   '../realtime/client.gateway', // диспетчер outbox → клиентские события
+  '../realtime/staff.gateway', // диспетчер outbox → события кухни/персонала
   '../realtime/platform.gateway', // диспетчер outbox → платформенные события
+  '../realtime/client-event-projector', // диспетчер outbox → проекции для /client
   '../realtime/realtime.module', // OutboxModule → RealtimeModule (gateway-зависимость)
   '../orders/order-state-machine', // чистая машина состояний (delivery)
   '../tenants/tenants.service', // auth → тенанты (регистрация/провижининг)

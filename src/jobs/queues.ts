@@ -6,14 +6,15 @@ export const AGGREGATION_QUEUE = 'aggregation';
 
 const connection = { url: configuration().REDIS_URL };
 
-/** Очередь уведомлений (web-push/email/sms-джобы из outbox-событий). */
+/** Очередь уведомлений (web-push/email/sms-джобы из outbox-событий).
+ *  completed-джобы хранятся сутки — окно дедупликации по jobId evt-{id}. */
 export const notificationsQueue = new Queue(NOTIFICATIONS_QUEUE, {
   connection,
   defaultJobOptions: {
     attempts: 3,
     backoff: { type: 'exponential', delay: 2000 },
-    removeOnComplete: 1000,
-    removeOnFail: 5000,
+    removeOnComplete: { age: 86400, count: 50000 },
+    removeOnFail: { age: 604800 },
   },
 });
 

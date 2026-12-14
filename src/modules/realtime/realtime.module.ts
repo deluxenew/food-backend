@@ -3,6 +3,7 @@ import { JwtModule } from '@nestjs/jwt';
 import type { SignOptions } from 'jsonwebtoken';
 import { configuration } from '../../config/configuration';
 import { ConnectionRegistry } from './connection-registry';
+import { OrderAccessService } from './order-access.service';
 import { ClientGateway } from './client.gateway';
 import { StaffGateway } from './staff.gateway';
 import { PlatformGateway } from './platform.gateway';
@@ -15,7 +16,7 @@ import { PlatformGateway } from './platform.gateway';
       signOptions: { expiresIn: configuration().JWT_ACCESS_TTL as SignOptions['expiresIn'] },
     }),
   ],
-  providers: [ConnectionRegistry, ClientGateway, StaffGateway, PlatformGateway],
-  exports: [ConnectionRegistry, ClientGateway, StaffGateway, PlatformGateway],
+  providers: [ConnectionRegistry, OrderAccessService, ClientGateway, StaffGateway, PlatformGateway],
+  exports: [ConnectionRegistry, OrderAccessService, ClientGateway, StaffGateway, PlatformGateway],
 })
 export class RealtimeModule {}

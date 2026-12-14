@@ -3,7 +3,9 @@ import { asc, eq, isNull } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { outboxEvents } from '../../database/schema/public/outbox-events';
 import { ClientGateway } from '../realtime/client.gateway';
+import { StaffGateway } from '../realtime/staff.gateway';
 import { PlatformGateway } from '../realtime/platform.gateway';
+import { projectClientEvent } from '../realtime/client-event-projector';
 import { enqueueNotification, type NotificationJobData } from '../../jobs/notification-job';
 
 /** Интервал опроса очереди outbox. */
@@ -18,11 +20,26 @@ const NOTIFICATION_MAP: Record<string, { templateSlug: string; customerFromPaylo
   'payment.paid': { templateSlug: 'payment_paid', customerFromPayload: 'customerId' },
 };
 
+type OutboxRow = typeof outboxEvents.$inferSelect;
+
+interface QueuePosition {
+  orderId: string;
+  position: number;
+  eta: number;
+}
+
 /**
- * Outbox-диспетчер: опрашивает outbox_events (undispatched-хвост),
- * рассылает socket-события в комнаты тенантов и ставит задачи
- * уведомлений в BullMQ. Маркировка dispatchedAt — после успешной
- * обработки (at-least-once; получатели идемпотентны по sequence).
+ * Outbox-диспетчер: опрашивает outbox_events (undispatched-хвост) и
+ * маршрутизирует события по получателям (таблица в docs/realtime.md):
+ *
+ *  - /staff (комната tenant:{id}) — полный payload всех тенантовых событий;
+ *  - /client (комната order:{orderId}) — только проекции whitelist-полей
+ *    заказов, на которые сокет подписан (order:subscribe + proof владения);
+ *    queue.updated раскладывается fan-out'ом → order:queue_position;
+ *  - /platform (комната platform) — глобальные события (tenantId IS NULL).
+ *
+ * Уведомления ставятся в BullMQ с jobId evt-{id} (дедупликация; ':' в jobId BullMQ запрещает).
+ * Маркировка dispatchedAt — после успешной обработки (at-least-once).
  */
 @Injectable()
 export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
@@ -32,6 +49,7 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     private readonly clientGateway: ClientGateway,
+    private readonly staffGateway: StaffGateway,
     private readonly platformGateway: PlatformGateway,
   ) {}
 
@@ -70,19 +88,52 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async handle(row: typeof outboxEvents.$inferSelect): Promise<void> {
-    // Socket-событие: 'order.created' → 'order:created'.
+  private async handle(row: OutboxRow): Promise<void> {
+    const payload = (row.payload ?? {}) as Record<string, unknown>;
+    // Идентификатор заказа для /client: payload.orderId либо aggregateId (aggregateType=order).
+    const orderId =
+      typeof payload.orderId === 'string' && payload.orderId.length > 0
+        ? payload.orderId
+        : row.aggregateType === 'order'
+          ? row.aggregateId
+          : null;
+
+    // Сокет-имя: 'order.created' → 'order:created' (полный payload — только /staff).
     const eventName = row.eventType.replace(/\./g, ':');
+
     if (row.tenantId) {
-      this.clientGateway.emitToTenant(row.tenantId, eventName, row.payload);
+      // /staff: полный payload (кухня/менеджер видят всё по точке).
+      this.staffGateway.emitToTenant(row.tenantId, eventName, row.payload);
+
+      // /client: только проекции, только в комнаты подписанных заказов.
+      if (orderId) {
+        if (row.eventType === 'queue.updated') {
+          // Fan-out: на каждый элемент positions[] → order:queue_position.
+          const positions = Array.isArray(payload.positions) ? (payload.positions as QueuePosition[]) : [];
+          for (const position of positions) {
+            if (position && typeof position.orderId === 'string') {
+              this.clientGateway.emitToOrder(position.orderId, 'order:queue_position', {
+                orderId: position.orderId,
+                position: position.position,
+                eta: position.eta,
+              });
+            }
+          }
+        } else {
+          const projected = projectClientEvent(row.eventType, payload);
+          if (projected) {
+            this.clientGateway.emitToOrder(orderId, projected.event, projected.payload);
+          }
+        }
+      }
     } else {
+      // tenant.* / subscription.* и прочие глобальные события → /platform.
       this.platformGateway.emitToPlatform(eventName, row.payload);
     }
 
     // Задача уведомления (если тип события картирован).
     const mapping = NOTIFICATION_MAP[row.eventType];
     if (mapping && row.tenantId) {
-      const payload = row.payload as Record<string, unknown>;
       const customerId = typeof payload[mapping.customerFromPayload ?? ''] === 'string' ? String(payload[mapping.customerFromPayload ?? '']) : null;
       const job: NotificationJobData = {
         templateSlug: mapping.templateSlug,
@@ -90,7 +141,8 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
         customerId,
         vars: payload,
       };
-      await enqueueNotification(job);
+      // BullMQ запрещает ':' в jobId → формат evt-{id} (дедупликация повторного драйна).
+      await enqueueNotification(job, `evt-${row.id}`);
     }
   }
 }
