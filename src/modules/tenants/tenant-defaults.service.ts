@@ -8,15 +8,21 @@ import { orderNumberSeq } from '../../database/schema/tenant/order-number-seq';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 
 const DEFAULT_COLORS = { primary: '#c2703d', secondary: '#f5e6d3', accent: '#e8b23a' };
-const DEFAULT_WORKING_HOURS = {
-  mon: [{ open: '10:00', close: '23:00' }],
-  tue: [{ open: '10:00', close: '23:00' }],
-  wed: [{ open: '10:00', close: '23:00' }],
-  thu: [{ open: '10:00', close: '23:00' }],
-  fri: [{ open: '10:00', close: '23:00' }],
-  sat: [{ open: '10:00', close: '23:00' }],
-  sun: [{ open: '10:00', close: '23:00' }],
-};
+/**
+ * Часы работы НОВОГО тенанта (провижининг) — МАССИВ окон [{day, open, close}]
+ * (контракт api-contract.md). Дефолт 10:00–23:00 ежедневно: новый тенант
+ * сразу получает работающее расписание (проверка часов включена). Демо-тенанты
+ * в сиде пишут пустой массив [] (круглосуточно) — см. src/database/seed.ts.
+ */
+const DEFAULT_WORKING_HOURS: Array<{ day: string; open: string; close: string }> = [
+  { day: 'mon', open: '10:00', close: '23:00' },
+  { day: 'tue', open: '10:00', close: '23:00' },
+  { day: 'wed', open: '10:00', close: '23:00' },
+  { day: 'thu', open: '10:00', close: '23:00' },
+  { day: 'fri', open: '10:00', close: '23:00' },
+  { day: 'sat', open: '10:00', close: '23:00' },
+  { day: 'sun', open: '10:00', close: '23:00' },
+];
 
 /**
  * Дефолты тенантовой схемы (идемпотентно): настройки, станции

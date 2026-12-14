@@ -46,15 +46,14 @@ const logger = new Logger('seed');
 const SEED_PASSWORD = 'ChangeMe123!';
 
 const DEFAULT_COLORS = { primary: '#c2703d', secondary: '#f5e6d3', accent: '#e8b23a' };
-const DEFAULT_WORKING_HOURS = {
-  mon: [{ open: '10:00', close: '23:00' }],
-  tue: [{ open: '10:00', close: '23:00' }],
-  wed: [{ open: '10:00', close: '23:00' }],
-  thu: [{ open: '10:00', close: '23:00' }],
-  fri: [{ open: '10:00', close: '23:00' }],
-  sat: [{ open: '10:00', close: '23:00' }],
-  sun: [{ open: '11:00', close: '22:00' }],
-};
+/**
+ * Часы работы ДЕМО-тенантов (demo-shaurma, costroma-grill) — пустой массив []
+ * = круглосуточно (контракт api-contract.md: пустой расписание → 24/7).
+ * Проверка часов для демо отключена, чтобы e2e/демо не зависели от текущего
+ * времени. Реальное расписание (массив окон 10:00–23:00) проставляется только
+ * НОВЫМ тенантам при провижининге — см. tenant-defaults.service.ts.
+ */
+const DEMO_WORKING_HOURS: Array<{ day: string; open: string; close: string }> = [];
 
 /** Зона доставки — квадрат вокруг центра Москвы (GeoJSON Polygon). */
 const DEMO_DELIVERY_ZONE = {
@@ -328,7 +327,7 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
       .values({
         tenantId,
         colors: DEFAULT_COLORS,
-        workingHours: DEFAULT_WORKING_HOURS,
+        workingHours: DEMO_WORKING_HOURS,
         deliveryZone: DEMO_DELIVERY_ZONE,
         deliveryBaseFeeKopecks: 20000,
         deliveryPerKmKopecks: 3000,
@@ -341,7 +340,7 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
         target: tenantSettings.tenantId,
         set: {
           colors: DEFAULT_COLORS,
-          workingHours: DEFAULT_WORKING_HOURS,
+          workingHours: DEMO_WORKING_HOURS,
           deliveryZone: DEMO_DELIVERY_ZONE,
           deliveryBaseFeeKopecks: 20000,
           deliveryPerKmKopecks: 3000,
@@ -751,7 +750,17 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
 
   const existing = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.slug, spec.slug)).limit(1);
   if (existing.length > 0) {
-    logger.log(`Тенант ${spec.slug} уже существует — пропускаю`);
+    // Повторный прогон сида: демо-тенанты уже есть. Обновляем им workingHours
+    // в [] (24/7) — идемпотентно, чтобы повторный seed приводил демо-часы к
+    // контракту (пустой массив = круглосуточно), даже если раньше был dict-формат.
+    const tenantId = existing[0]!.id;
+    logger.log(`Тенант ${spec.slug} уже существует — обновляю workingHours (демо = 24/7)`);
+    await withTenantTx(tenantId, async (tx) => {
+      await tx
+        .update(tenantSettings)
+        .set({ workingHours: DEMO_WORKING_HOURS, updatedAt: new Date() })
+        .where(eq(tenantSettings.tenantId, tenantId));
+    });
     return;
   }
 

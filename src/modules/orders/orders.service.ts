@@ -75,8 +75,8 @@ export class OrdersService {
       }
 
       // Рабочие часы (Раздел 5): вне часов точка не принимает заказы.
-      // Часы НЕ в формате массива окон → круглосуточно (сиды — dict-формат,
-      // см. src/modules/orders/working-hours.ts).
+      // Часы НЕ в формате массива окон (в т.ч. пустой массив []) → круглосуточно
+      // (демо-сиды пишут []; см. src/modules/orders/working-hours.ts).
       const hours = parseWorkingHours(settings.workingHours);
       if (hours && !isWithinWorkingHours(hours, settings.timezone, new Date())) {
         throw new AppError(ErrorCode.ORDER_NOT_AVAILABLE, 'Точка не принимает заказы вне рабочих часов', {

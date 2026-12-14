@@ -15,7 +15,8 @@ import { writeOutboxEvent } from '../outbox/outbox.service';
 export interface SettingsResponse {
   logoUrl: string | null;
   colors: Record<string, string>;
-  workingHours: Record<string, unknown>;
+  /** Контракт часов — массив окон [{day, open, close}]; [] = 24/7. */
+  workingHours: unknown[];
   deliveryZone: unknown;
   deliveryBaseFeeKopecks: number;
   deliveryPerKmKopecks: number;
@@ -96,7 +97,7 @@ function toSettingsResponse(settings: typeof tenantSettings.$inferSelect): Setti
   return {
     logoUrl: settings.logoUrl,
     colors: (settings.colors ?? {}) as Record<string, string>,
-    workingHours: (settings.workingHours ?? {}) as Record<string, unknown>,
+    workingHours: (settings.workingHours ?? []) as unknown[],
     deliveryZone: settings.deliveryZone,
     deliveryBaseFeeKopecks: settings.deliveryBaseFeeKopecks,
     deliveryPerKmKopecks: settings.deliveryPerKmKopecks,

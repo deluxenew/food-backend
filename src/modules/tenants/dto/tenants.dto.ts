@@ -17,10 +17,22 @@ export const tenantPlanSchema = z.object({
   plan: z.enum(['FREE', 'BASIC', 'BUSINESS', 'PREMIUM']),
 });
 
+/**
+ * Окно рабочих часов: день mon..sun + время 'HH:MM' (24-часовой формат).
+ * Формат времени совпадает с парсером (src/modules/orders/working-hours.ts),
+ * чтобы в хранилище не попадало то, что парсер отбросит.
+ */
+const workingHoursWindowSchema = z.object({
+  day: z.enum(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']),
+  open: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Формат времени: HH:MM'),
+  close: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Формат времени: HH:MM'),
+});
+
 export const settingsPatchSchema = z.object({
   logoUrl: z.string().max(500).nullable().optional(),
   colors: z.record(z.string(), z.string()).optional(),
-  workingHours: z.record(z.string(), z.unknown()).optional(),
+  // Контракт часов — МАССИВ окон [{day, open, close}]; пустой массив [] = 24/7.
+  workingHours: z.array(workingHoursWindowSchema).optional(),
   // GeoJSON Polygon: { type: 'Polygon', coordinates: [[[lon,lat],...]] }
   deliveryZone: z
     .object({
