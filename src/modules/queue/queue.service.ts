@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
+import { lockTenantQueue } from '../../database/tenant-lock';
+import { assertTransition } from '../orders/order-state-machine';
 import { queueItems } from '../../database/schema/tenant/queue-items';
 import { stations } from '../../database/schema/tenant/stations';
 import { orders } from '../../database/schema/tenant/orders';
@@ -53,6 +55,7 @@ export class QueueService {
    */
   async recompute(tenantId: string): Promise<QueueEntry[]> {
     return withTenantTx(tenantId, async (tx) => {
+      await lockTenantQueue(tx, tenantId);
       const locked = await tx
         .select()
         .from(queueItems)
@@ -97,10 +100,13 @@ export class QueueService {
 
   /**
    * Продвинуть заказ по станциям (GRILL → ASSEMBLY → PACKING по step_order).
-   * После последней станции — completedAt (заказ уходит на выдачу).
+   * После последней станции — completedAt; заказ в статусе COOKING
+   * автоматически переходит в READY (outbox order.status_changed + queue.updated).
    */
   async advanceOrder(tenantId: string, orderId: string): Promise<QueueEntry[]> {
     return withTenantTx(tenantId, async (tx) => {
+      // Лок очереди ПЕРВЫМ (правило порядка локов — см. tenant-lock.ts).
+      await lockTenantQueue(tx, tenantId);
       const locked = await tx
         .select()
         .from(queueItems)
@@ -127,6 +133,31 @@ export class QueueService {
       } else {
         // Станции закончились — заказ готов к выдаче.
         await tx.update(queueItems).set({ completedAt: new Date() }).where(eq(queueItems.id, item.id));
+
+        // Авто-переход COOKING → READY (кухня закончила). Прочие статусы
+        // (CREATED/CONFIRMED — заказ не подтверждён/не в работе) статус не меняем:
+        // закрывается только позиция очереди.
+        const orderRows = await tx
+          .select()
+          .from(orders)
+          .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
+          .for('update')
+          .limit(1);
+        const order = orderRows[0];
+        if (order && order.status === 'COOKING') {
+          assertTransition(order.status, 'READY');
+          await tx
+            .update(orders)
+            .set({ status: 'READY', readyAt: new Date(), version: order.version + 1, updatedAt: new Date() })
+            .where(eq(orders.id, order.id));
+          await writeOutboxEvent(tx, {
+            eventType: 'order.status_changed',
+            aggregateType: 'order',
+            aggregateId: order.id,
+            tenantId,
+            payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to: 'READY' },
+          });
+        }
       }
 
       return this.recomputeInTx(tx, tenantId);
@@ -136,6 +167,7 @@ export class QueueService {
   /** Завершить позицию вручную (например, заказ забрали самовывозом). */
   async completeOrder(tenantId: string, orderId: string): Promise<QueueEntry[]> {
     return withTenantTx(tenantId, async (tx) => {
+      await lockTenantQueue(tx, tenantId);
       const rows = await tx
         .update(queueItems)
         .set({ completedAt: new Date() })

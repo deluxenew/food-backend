@@ -59,45 +59,94 @@ export class TokensService {
   }
 
   /**
-   * Ротация: предъявленный токен гасится (replacedBy → новый), выдаётся новый
-   * в той же family. Reuse отозванного → revoke всей family + 401 TOKEN_REUSED.
+   * Ротация с АТОМАРНЫМ claim'ом: UPDATE ... WHERE revokedAt IS NULL RETURNING.
+   * При гонке двух одновременных refresh'ов с одним токеном claim побеждает
+   * только один (row-lock + повторная проверка предиката под READ COMMITTED);
+   * проигравший видит отозванный токен и distinctions ниже.
+   *
+   * Дискриминация отозванных предъявлений:
+   *  - replacedBy заполнен → токен легитимно ротирован (проигравший гонки /
+   *    устаревший токен) → 401 TOKEN_INVALID, family НЕ гасим (сессия жива);
+   *  - replacedBy NULL → погашен logout'ом/reuse → настоящий reuse:
+   *    гасим всю family + 401 TOKEN_REUSED.
+   * Невалидный/просроченный/неактивный пользователь — тоже через outcome'ы
+   * (транзакция не роллбечется на полпути: claim коммитится целиком).
    */
   async rotate(refreshToken: string, meta: TokenMeta): Promise<IssuedPair> {
     const hash = this.hashToken(refreshToken);
-    const rows = await db.select().from(refreshTokens).where(eq(refreshTokens.tokenHash, hash)).limit(1);
-    const row = rows[0];
-    if (!row) {
-      throw new AppError(ErrorCode.TOKEN_INVALID, 'Refresh-токен не найден');
-    }
-
-    if (row.revokedAt) {
-      // Reuse-detection: токен уже был использован — вероятно компромат, гасим family.
-      await db
+    const outcome = await db.transaction(async (tx) => {
+      // Атомарный claim: гасим предъявленный токен, только если он ещё активен.
+      const claimed = await tx
         .update(refreshTokens)
         .set({ revokedAt: new Date() })
-        .where(and(eq(refreshTokens.familyId, row.familyId), isNull(refreshTokens.revokedAt)));
-      throw new AppError(ErrorCode.TOKEN_REUSED, 'Повторное использование refresh-токена — сессия завершена');
+        .where(and(eq(refreshTokens.tokenHash, hash), isNull(refreshTokens.revokedAt)))
+        .returning();
+      const row = claimed[0];
+
+      if (!row) {
+        // Токен не активен: либо не существует, либо уже отозван.
+        const rows = await tx.select().from(refreshTokens).where(eq(refreshTokens.tokenHash, hash)).limit(1);
+        const existing = rows[0];
+        if (!existing) return { status: 'missing' as const };
+        return existing.replacedBy
+          ? { status: 'rotated' as const }
+          : { status: 'reused' as const, familyId: existing.familyId };
+      }
+
+      if (row.expiresAt.getTime() < Date.now()) {
+        return { status: 'expired' as const }; // claim уже погасил просроченный токен
+      }
+
+      const userRows = await tx.select().from(users).where(eq(users.id, row.userId)).limit(1);
+      const user = userRows[0];
+      if (!user || !user.isActive) {
+        // Неактивный пользователь: гасим всю family (токен не переживает блокировку).
+        await tx
+          .update(refreshTokens)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(refreshTokens.familyId, row.familyId), isNull(refreshTokens.revokedAt)));
+        return { status: 'inactive' as const };
+      }
+
+      // Новый токен в той же family + связь replacedBy на старом.
+      const newToken = randomBytes(48).toString('base64url');
+      const ttlDays = configuration().REFRESH_TTL_DAYS;
+      const [newRow] = await tx
+        .insert(refreshTokens)
+        .values({
+          userId: user.id,
+          tokenHash: this.hashToken(newToken),
+          familyId: row.familyId,
+          expiresAt: new Date(Date.now() + ttlDays * 86_400_000),
+          userAgent: meta.userAgent ?? null,
+          ip: meta.ip ?? null,
+        })
+        .returning({ id: refreshTokens.id });
+      await tx.update(refreshTokens).set({ replacedBy: newRow?.id ?? null }).where(eq(refreshTokens.id, row.id));
+
+      return { status: 'ok' as const, pair: { accessToken: this.signAccess(user), refreshToken: newToken } };
+    });
+
+    switch (outcome.status) {
+      case 'ok':
+        return outcome.pair;
+      case 'expired':
+        throw new AppError(ErrorCode.TOKEN_INVALID, 'Refresh-токен просрочен');
+      case 'missing':
+        throw new AppError(ErrorCode.TOKEN_INVALID, 'Refresh-токен не найден');
+      case 'rotated':
+        // Проигравший гонки / устаревший токен: family жива, сессию не гасим.
+        throw new AppError(ErrorCode.TOKEN_INVALID, 'Refresh-токен уже ротирован');
+      case 'reused':
+        // Настоящий reuse: гасим всю family (идемпотентно).
+        await db
+          .update(refreshTokens)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(refreshTokens.familyId, outcome.familyId), isNull(refreshTokens.revokedAt)));
+        throw new AppError(ErrorCode.TOKEN_REUSED, 'Повторное использование refresh-токена — сессия завершена');
+      case 'inactive':
+        throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь неактивен');
     }
-
-    if (row.expiresAt.getTime() < Date.now()) {
-      await db.update(refreshTokens).set({ revokedAt: new Date() }).where(eq(refreshTokens.id, row.id));
-      throw new AppError(ErrorCode.TOKEN_INVALID, 'Refresh-токен просрочен');
-    }
-
-    const user = await this.loadAuthUser(row.userId);
-    const pair = await this.issuePair(user, meta, row.familyId);
-
-    const newRows = await db
-      .select({ id: refreshTokens.id })
-      .from(refreshTokens)
-      .where(eq(refreshTokens.tokenHash, this.hashToken(pair.refreshToken)))
-      .limit(1);
-    await db
-      .update(refreshTokens)
-      .set({ revokedAt: new Date(), replacedBy: newRows[0]?.id ?? null })
-      .where(eq(refreshTokens.id, row.id));
-
-    return pair;
   }
 
   /** Logout: revoke всей family предъявленного токена (идемпотентно). */
@@ -117,15 +166,6 @@ export class TokensService {
       .update(refreshTokens)
       .set({ revokedAt: new Date() })
       .where(and(eq(refreshTokens.userId, userId), isNull(refreshTokens.revokedAt)));
-  }
-
-  private async loadAuthUser(userId: string): Promise<AuthUser> {
-    const rows = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-    const user = rows[0];
-    if (!user || !user.isActive) {
-      throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь неактивен');
-    }
-    return { id: user.id, role: user.role, tenantId: user.tenantId, email: user.email, name: user.name };
   }
 
   hashToken(token: string): string {

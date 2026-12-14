@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { asc, eq, isNull } from 'drizzle-orm';
+import { asc, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { outboxEvents } from '../../database/schema/public/outbox-events';
 import { ClientGateway } from '../realtime/client.gateway';
@@ -12,6 +12,12 @@ import { enqueueNotification, type NotificationJobData } from '../../jobs/notifi
 const POLL_INTERVAL_MS = 1000;
 /** Размер пачки за один проход. */
 const BATCH_SIZE = 100;
+/**
+ * Advisory-lock диспетчера (xact-уровень, освобождается на commit/rollback
+ * транзакции драйна): из нескольких инстансов приложения драйнит только один.
+ * Seed 420001 — отдельное пространство от tenant-лока очереди (420002).
+ */
+const OUTBOX_ADVISORY_LOCK = 420001;
 
 /** eventType → задача уведомления (шаблон + источник данных). */
 const NOTIFICATION_MAP: Record<string, { templateSlug: string; customerFromPayload?: string }> = {
@@ -40,6 +46,10 @@ interface QueuePosition {
  *
  * Уведомления ставятся в BullMQ с jobId evt-{id} (дедупликация; ':' в jobId BullMQ запрещает).
  * Маркировка dispatchedAt — после успешной обработки (at-least-once).
+ *
+ * Гонки инстансов: весь драйн — в одной транзакции с pg_try_advisory_xact_lock(420001);
+ * инстанс-конкурент пропускает проход. Ошибка события — break-on-error:
+ * остаток пачки ждёт следующего дренажа (гарантия порядка sequence).
  */
 @Injectable()
 export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
@@ -68,21 +78,37 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
     if (this.draining) return;
     this.draining = true;
     try {
-      const rows = await db
-        .select()
-        .from(outboxEvents)
-        .where(isNull(outboxEvents.dispatchedAt))
-        .orderBy(asc(outboxEvents.sequence))
-        .limit(BATCH_SIZE);
+      // Одна транзакция = один advisory-lock (pg_advisory_xact_lock снимается
+      // на commit/rollback). try-lock: если другой инстанс уже драйнит —
+      // пропускаем этот проход без блокировки.
+      await db.transaction(async (tx) => {
+        const result = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(${OUTBOX_ADVISORY_LOCK}::bigint) AS locked`);
+        const lockRows = (result as unknown as { rows: Array<{ locked: unknown }> }).rows;
+        if (lockRows[0]?.locked !== true) return; // инстанс-конкурент драйнит сейчас
 
-      for (const row of rows) {
-        try {
-          await this.handle(row);
-          await db.update(outboxEvents).set({ dispatchedAt: new Date() }).where(eq(outboxEvents.id, row.id));
-        } catch (err) {
-          this.logger.error(`Outbox dispatch failed (event ${row.id}): ${err instanceof Error ? err.message : String(err)}`);
+        const rows = await tx
+          .select()
+          .from(outboxEvents)
+          .where(isNull(outboxEvents.dispatchedAt))
+          .orderBy(asc(outboxEvents.sequence))
+          .limit(BATCH_SIZE);
+
+        for (const row of rows) {
+          try {
+            await this.handle(row);
+            await tx.update(outboxEvents).set({ dispatchedAt: new Date() }).where(eq(outboxEvents.id, row.id));
+          } catch (err) {
+            // break-on-error: остаток пачки остаётся на следующий дренаж —
+            // гарантия порядка (N+1 не обрабатывается раньше успешного N).
+            // Если handle() упал после enqueue в BullMQ — jobId evt-{id}
+            // даст дедупликацию при повторной обработке (at-least-once).
+            this.logger.error(`Outbox dispatch failed (event ${row.id}): ${err instanceof Error ? err.message : String(err)}`);
+            break;
+          }
         }
-      }
+      });
+    } catch (err) {
+      this.logger.error(`Outbox drain failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.draining = false;
     }
@@ -105,25 +131,24 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
       // /staff: полный payload (кухня/менеджер видят всё по точке).
       this.staffGateway.emitToTenant(row.tenantId, eventName, row.payload);
 
-      // /client: только проекции, только в комнаты подписанных заказов.
-      if (orderId) {
-        if (row.eventType === 'queue.updated') {
-          // Fan-out: на каждый элемент positions[] → order:queue_position.
-          const positions = Array.isArray(payload.positions) ? (payload.positions as QueuePosition[]) : [];
-          for (const position of positions) {
-            if (position && typeof position.orderId === 'string') {
-              this.clientGateway.emitToOrder(position.orderId, 'order:queue_position', {
-                orderId: position.orderId,
-                position: position.position,
-                eta: position.eta,
-              });
-            }
+      if (row.eventType === 'queue.updated') {
+        // Fan-out: на каждый элемент positions[] → order:queue_position.
+        // НЕ зависит от orderId строки: очередь адресует заказы через positions.
+        const positions = Array.isArray(payload.positions) ? (payload.positions as QueuePosition[]) : [];
+        for (const position of positions) {
+          if (position && typeof position.orderId === 'string') {
+            this.clientGateway.emitToOrder(position.orderId, 'order:queue_position', {
+              orderId: position.orderId,
+              position: position.position,
+              eta: position.eta,
+            });
           }
-        } else {
-          const projected = projectClientEvent(row.eventType, payload);
-          if (projected) {
-            this.clientGateway.emitToOrder(orderId, projected.event, projected.payload);
-          }
+        }
+      } else if (orderId) {
+        // /client: только проекции, только в комнаты подписанных заказов.
+        const projected = projectClientEvent(row.eventType, payload);
+        if (projected) {
+          this.clientGateway.emitToOrder(orderId, projected.event, projected.payload);
         }
       }
     } else {

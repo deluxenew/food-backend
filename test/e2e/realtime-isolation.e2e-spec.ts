@@ -18,7 +18,10 @@ import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { io, type Socket } from 'socket.io-client';
+import { isNull } from 'drizzle-orm';
 import { AppModule } from '../../src/app.module';
+import { db } from '../../src/database/connection';
+import { outboxEvents } from '../../src/database/schema/public/outbox-events';
 
 const API = '/api/v1';
 const PASSWORD = 'ChangeMe123!';
@@ -157,7 +160,18 @@ describe('изоляция realtime (e2e)', () => {
     demoOrder = await createOrder('demo-shaurma');
     costromaOrder = await createOrder('costroma-grill');
 
-    // Диспетчер outbox уже отработал события создания заказов к этому моменту.
+    // Реально ждём дренаж outbox: события от предыдущих e2e-прогонов (их
+    // приложение могло закрыться раньше) не должны попадать в наши сессии
+    // и ломать ожидания «первого» события.
+    for (let i = 0; i < 75; i++) {
+      const pending = await db
+        .select({ id: outboxEvents.id })
+        .from(outboxEvents)
+        .where(isNull(outboxEvents.dispatchedAt))
+        .limit(1);
+      if (pending.length === 0) break;
+      await sleep(200);
+    }
   });
 
   afterAll(async () => {

@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { and, asc, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
+import { lockTenantQueue } from '../../database/tenant-lock';
 import { sha256Hex } from '../../common/security/hashing';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { products } from '../../database/schema/tenant/products';
@@ -330,6 +331,11 @@ export class OrdersService {
    */
   async updateStatus(tenantId: string, orderId: string, to: OrderStatus, version: number): Promise<OrderResponse> {
     return withTenantTx(tenantId, async (tx) => {
+      // Переходы, трогающие очередь, берут tenant-лок очереди ПЕРВЫМ
+      // (правило порядка локов — см. database/tenant-lock.ts; deadlock-free).
+      if (to === 'CONFIRMED' || to === 'COOKING' || to === 'COMPLETED') {
+        await lockTenantQueue(tx, tenantId);
+      }
       const locked = await tx
         .select()
         .from(orders)
@@ -417,6 +423,8 @@ export class OrdersService {
   /** Отмена: из любого активного статуса; очередь и доставка закрываются. */
   async cancelOrder(tenantId: string, orderId: string, dto: CancelOrderDto): Promise<OrderResponse> {
     return withTenantTx(tenantId, async (tx) => {
+      // Отмена закрывает позицию очереди — лок очереди ПЕРВЫМ (deadlock-free).
+      await lockTenantQueue(tx, tenantId);
       const locked = await tx
         .select()
         .from(orders)

@@ -1,0 +1,199 @@
+/**
+ * Юнит-тесты outbox-диспетчера (P1): маршрутизация, break-on-error,
+ * advisory-lock, маркировка dispatched, fan-out очереди, глобальные события.
+ * Все внешние зависимости замоканы (db/redis/queue) — инфраструктура не нужна.
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { OutboxDispatcher } from './outbox-dispatcher';
+import type { ClientGateway } from '../realtime/client.gateway';
+import type { StaffGateway } from '../realtime/staff.gateway';
+import type { PlatformGateway } from '../realtime/platform.gateway';
+import { outboxEvents } from '../../database/schema/public/outbox-events';
+import { kopecksToRubbles } from '../../common/money/money';
+
+type OutboxRow = typeof outboxEvents.$inferSelect;
+
+const TENANT_ID = '11111111-1111-4111-8111-111111111111';
+
+const mocks = vi.hoisted(() => ({
+  tx: { execute: vi.fn(), select: vi.fn(), update: vi.fn() },
+  db: { transaction: vi.fn() },
+  enqueueNotification: vi.fn(),
+}));
+
+vi.mock('../../database/connection', () => ({ db: mocks.db, pool: {}, closeDatabase: vi.fn() }));
+vi.mock('../../database/redis', () => ({ redis: {}, redisSubscriber: {}, closeRedis: vi.fn() }));
+vi.mock('../../jobs/notification-job', () => ({ enqueueNotification: mocks.enqueueNotification }));
+
+/** Стенд-строка outbox (полный набор полей схемы). */
+function makeRow(id: number, overrides: Partial<OutboxRow> = {}): OutboxRow {
+  return {
+    id,
+    tenantId: TENANT_ID,
+    eventType: 'order.created',
+    aggregateType: 'order',
+    aggregateId: `o${id}`,
+    payload: { orderId: `o${id}` },
+    sequence: id,
+    dispatchedAt: null,
+    createdAt: new Date(),
+    ...overrides,
+  };
+}
+
+/** Цепочка tx.select().from().where().orderBy().limit() → rows. */
+function selectRows(rows: OutboxRow[]): void {
+  mocks.tx.select.mockReturnValue({
+    from: () => ({
+      where: () => ({
+        orderBy: () => ({
+          limit: () => Promise.resolve(rows),
+        }),
+      }),
+    }),
+  });
+}
+
+/** Собранные значения tx.update(...).set({...}) — для проверки dispatched-маркировки. */
+let dispatchedUpdates: Array<Record<string, unknown>> = [];
+
+function makeGateways(): {
+  client: { emitToOrder: ReturnType<typeof vi.fn> };
+  staff: { emitToTenant: ReturnType<typeof vi.fn> };
+  platform: { emitToPlatform: ReturnType<typeof vi.fn> };
+} {
+  return {
+    client: { emitToOrder: vi.fn() },
+    staff: { emitToTenant: vi.fn() },
+    platform: { emitToPlatform: vi.fn() },
+  };
+}
+
+function buildDispatcher(gateways: ReturnType<typeof makeGateways>): OutboxDispatcher {
+  return new OutboxDispatcher(
+    gateways.client as unknown as ClientGateway,
+    gateways.staff as unknown as StaffGateway,
+    gateways.platform as unknown as PlatformGateway,
+  );
+}
+
+/** Вызов приватного drain() (в продакшене его запускает таймер onModuleInit). */
+async function drain(dispatcher: OutboxDispatcher): Promise<void> {
+  await (dispatcher as unknown as { drain(): Promise<void> }).drain();
+}
+
+describe('outbox-dispatcher (юнит)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dispatchedUpdates = [];
+    mocks.db.transaction.mockImplementation(async (cb: (tx: typeof mocks.tx) => Promise<unknown>) => cb(mocks.tx));
+    mocks.tx.execute.mockResolvedValue({ rows: [{ locked: true }] });
+    mocks.tx.update.mockImplementation(() => ({
+      set: (values: Record<string, unknown>) => {
+        dispatchedUpdates.push(values);
+        return { where: () => Promise.resolve() };
+      },
+    }));
+    selectRows([]);
+  });
+
+  it('happy path: тенантовое событие → /staff + проекция /client + dispatched + уведомление', async () => {
+    const row = makeRow(1, {
+      payload: { orderId: 'o1', orderNumber: 5, orderType: 'TAKEAWAY', totalKopecks: 33000, customerId: 'c1' },
+    });
+    selectRows([row]);
+    const gateways = makeGateways();
+
+    await drain(buildDispatcher(gateways));
+
+    // /staff — полный payload.
+    expect(gateways.staff.emitToTenant).toHaveBeenCalledWith(TENANT_ID, 'order:created', row.payload);
+    // /client — whitelist-проекция order.created (деньги строкой рублей).
+    expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o1', 'order:created', {
+      orderId: 'o1',
+      orderNumber: 5,
+      orderType: 'TAKEAWAY',
+      status: 'CREATED',
+      total: kopecksToRubbles(33000),
+    });
+    // Маркировка dispatched после успешной обработки.
+    expect(dispatchedUpdates).toHaveLength(1);
+    expect(dispatchedUpdates[0]?.dispatchedAt).toBeInstanceOf(Date);
+    // Уведомление с jobId evt-{id} (дедупликация BullMQ).
+    expect(mocks.enqueueNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ templateSlug: 'order_created', tenantId: TENANT_ID, customerId: 'c1' }),
+      'evt-1',
+    );
+  });
+
+  it('break-on-error: событие упало — остаток пачки не обработан и не помечен', async () => {
+    selectRows([makeRow(1, { payload: { orderId: 'o1' } }), makeRow(2, { payload: { orderId: 'o2' } })]);
+    const gateways = makeGateways();
+    gateways.client.emitToOrder.mockImplementationOnce(() => {
+      throw new Error('boom');
+    });
+
+    await drain(buildDispatcher(gateways));
+
+    // Первый заказ обработан (эмитт попытка была), второй — нет (break).
+    expect(gateways.client.emitToOrder).toHaveBeenCalledTimes(1);
+    // Ни dispatched-маркировки, ни уведомления (handle упал до enqueue).
+    expect(dispatchedUpdates).toHaveLength(0);
+    expect(mocks.enqueueNotification).not.toHaveBeenCalled();
+  });
+
+  it('advisory-lock занят конкурентом — драйн пропускается, события не тронуты', async () => {
+    mocks.tx.execute.mockResolvedValue({ rows: [{ locked: false }] });
+    selectRows([makeRow(1)]);
+    const gateways = makeGateways();
+
+    await drain(buildDispatcher(gateways));
+
+    expect(mocks.tx.select).not.toHaveBeenCalled();
+    expect(gateways.staff.emitToTenant).not.toHaveBeenCalled();
+    expect(dispatchedUpdates).toHaveLength(0);
+  });
+
+  it('queue.updated → fan-out order:queue_position по positions[] (не зависит от orderId строки)', async () => {
+    const row = makeRow(7, {
+      eventType: 'queue.updated',
+      aggregateType: 'queue',
+      aggregateId: TENANT_ID,
+      payload: {
+        v: 1,
+        tenantId: TENANT_ID,
+        positions: [
+          { orderId: 'o1', position: 1, eta: 10 },
+          { orderId: 'o2', position: 2, eta: 15 },
+        ],
+      },
+    });
+    selectRows([row]);
+    const gateways = makeGateways();
+
+    await drain(buildDispatcher(gateways));
+
+    expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o1', 'order:queue_position', { orderId: 'o1', position: 1, eta: 10 });
+    expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o2', 'order:queue_position', { orderId: 'o2', position: 2, eta: 15 });
+    expect(gateways.staff.emitToTenant).toHaveBeenCalledWith(TENANT_ID, 'queue:updated', row.payload);
+  });
+
+  it('глобальное событие (tenantId null) → только /platform, без уведомления', async () => {
+    const row = makeRow(3, {
+      tenantId: null,
+      eventType: 'tenant.created',
+      aggregateType: 'tenant',
+      aggregateId: 't1',
+      payload: { slug: 'demo-shaurma' },
+    });
+    selectRows([row]);
+    const gateways = makeGateways();
+
+    await drain(buildDispatcher(gateways));
+
+    expect(gateways.platform.emitToPlatform).toHaveBeenCalledWith('tenant:created', row.payload);
+    expect(gateways.staff.emitToTenant).not.toHaveBeenCalled();
+    expect(gateways.client.emitToOrder).not.toHaveBeenCalled();
+    expect(mocks.enqueueNotification).not.toHaveBeenCalled();
+  });
+});
