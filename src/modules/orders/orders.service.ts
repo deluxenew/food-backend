@@ -45,6 +45,13 @@ export interface OrderResponse {
   /** Гостевые данные (join customers); null — если телефон не передавался. */
   customerName: string | null;
   customerPhone: string | null;
+  /**
+   * Позиция в активной очереди (L3, только getOrder): null — заказ не в
+   * активной очереди (completedAt NOT NULL / нет позиции / другие эндпоинты).
+   */
+  queuePosition: number | null;
+  /** Оценка минут из активной очереди (L3, только getOrder): null — как queuePosition. */
+  estimatedMinutes: number | null;
   createdAt: string;
   items: {
     id: string;
@@ -316,6 +323,8 @@ export class OrdersService {
 
   /**
    * Просмотр заказа: персонал — по JWT; гость — только по customerAccessToken.
+   * L3: additionally returns queuePosition/estimatedMinutes from the ACTIVE
+   * queue position (null — the order is not in the active queue).
    */
   async getOrder(
     tenantId: string,
@@ -323,9 +332,17 @@ export class OrdersService {
     access: { userRole: string | null; token: string | null },
   ): Promise<OrderResponse> {
     return withTenantTx(tenantId, async (tx) => {
-      const rows = await tx.select().from(orders).where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId))).limit(1);
-      const order = rows[0];
-      if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+      // L3: LEFT JOIN активной позиции очереди — queue_items.orderId уникален
+      // (максимум одна строка); completedAt IS NULL = заказ ещё в работе.
+      const rows = await tx
+        .select({ order: orders, queuePosition: queueItems.position, estimatedMinutes: queueItems.estimatedMinutes })
+        .from(orders)
+        .leftJoin(queueItems, and(eq(queueItems.orderId, orders.id), isNull(queueItems.completedAt)))
+        .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
+        .limit(1);
+      const row = rows[0];
+      if (!row) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+      const order = row.order;
 
       const isStaff = access.userRole !== null && STAFF_ROLES.has(access.userRole);
       // Гостевой доступ: sha256(token) сверяется с хеш-колонкой (plaintext в БД не храним).
@@ -338,7 +355,10 @@ export class OrdersService {
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const customer = await fetchCustomer(tx, order.customerId);
-      return toOrderResponse(order, items, { customer });
+      return toOrderResponse(order, items, {
+        customer,
+        queue: row.queuePosition !== null ? { position: row.queuePosition, estimatedMinutes: row.estimatedMinutes ?? 0 } : null,
+      });
     });
   }
 
@@ -596,7 +616,11 @@ function polygonCentroid(zone: unknown): GeoPoint | null {
 function toOrderResponse(
   order: OrderRow,
   items: OrderItemRow[],
-  opts: { customer?: { name: string; phone: string } | null },
+  opts: {
+    customer?: { name: string; phone: string } | null;
+    /** Активная позиция очереди (L3); null/отсутствует — заказ не в очереди. */
+    queue?: { position: number; estimatedMinutes: number } | null;
+  },
 ): OrderResponse {
   return {
     id: order.id,
@@ -612,6 +636,8 @@ function toOrderResponse(
     version: order.version,
     customerName: opts.customer?.name ?? null,
     customerPhone: opts.customer?.phone ?? null,
+    queuePosition: opts.queue?.position ?? null,
+    estimatedMinutes: opts.queue?.estimatedMinutes ?? null,
     createdAt: order.createdAt.toISOString(),
     items: items.map((item) => ({
       id: item.id,

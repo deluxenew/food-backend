@@ -11,7 +11,10 @@
  *       (закрывающий позицию) — ещё и order.status_changed (to READY) +
  *       queue.order_ready;
  *  T3 — advance не-COOKING заказа (CONFIRMED) → 409 ORDER_INVALID_TRANSITION,
- *       мутаций нет (позиция и статус не меняются); после COOKING advance работает.
+ *       мутаций нет (позиция и статус не меняются); после COOKING advance работает;
+ *  T4 — L3: getOrder отдаёт queuePosition/estimatedMinutes заказа в активной
+ *       очереди (позиция > 0, ETA — число; совпадает с /tenant/queue); после
+ *       закрытия позиции (READY) оба поля null.
  */
 import { randomUUID } from 'node:crypto';
 import express from 'express';
@@ -40,6 +43,10 @@ interface OrderResponse {
     status: string;
     /** Гостевой токен витрины (из ответа создания заказа). */
     customerAccessToken?: string;
+    /** Позиция в активной очереди (L3, getOrder); null — заказа нет в очереди. */
+    queuePosition: number | null;
+    /** Оценка минут очереди (L3, getOrder); null — заказа нет в очереди. */
+    estimatedMinutes: number | null;
   };
 }
 
@@ -345,5 +352,39 @@ describe('очередь → READY после кухни (e2e)', () => {
       cooking = await getOrder(order.id);
     }
     expect(cooking.status).toBe('READY');
+  });
+
+  it('T4: getOrder отдаёт queuePosition/estimatedMinutes очереди; после READY — null (L3)', async () => {
+    const order = await createOrder();
+
+    // До CONFIRMED заказа нет в активной очереди — оба поля null.
+    const created = await getOrder(order.id);
+    expect(created.queuePosition).toBeNull();
+    expect(created.estimatedMinutes).toBeNull();
+
+    // CONFIRMED — заказ входит в очередь: позиция > 0, ETA — число.
+    await patchStatus(order.id, 'CONFIRMED', created.version);
+    const inQueue = await getOrder(order.id);
+    expect(inQueue.queuePosition).toBeGreaterThan(0);
+    expect(typeof inQueue.estimatedMinutes).toBe('number');
+    // Позиция из getOrder совпадает с позицией из списка очереди.
+    const entry = await getQueueEntry(order.id);
+    expect(entry).toBeDefined();
+    expect(inQueue.queuePosition).toBe(entry!.position);
+
+    // Финальный advance закрывает позицию → READY: оба поля снова null.
+    await patchStatus(order.id, 'COOKING', inQueue.version);
+    let current = await getOrder(order.id);
+    for (let i = 0; i < 10 && current.status !== 'READY'; i++) {
+      await http()
+        .post(`${API}/tenant/queue/${order.id}/advance`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .set('X-Tenant-Slug', SLUG)
+        .expect(201);
+      current = await getOrder(order.id);
+    }
+    expect(current.status).toBe('READY');
+    expect(current.queuePosition).toBeNull();
+    expect(current.estimatedMinutes).toBeNull();
   });
 });

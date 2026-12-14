@@ -156,6 +156,13 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 
 Машина состояний: `CREATED → CONFIRMED → COOKING → READY → DELIVERING → COMPLETED`, `CANCELLED` из любого не-terminus. Недопустимый переход → `409 ORDER_INVALID_TRANSITION`; расхождение `version` → `409 ORDER_VERSION_CONFLICT`.
 
+Ответ `GET /orders/:id` содержит поля очереди (L3): **`queuePosition`** (номер позиции в активной
+очереди) и **`estimatedMinutes`** (оценка минут). Значения — из **активной** позиции
+(`queue_items`, `completedAt IS NULL`): заказ в очереди → числа; заказ не в активной очереди
+(ещё не CONFIRMED, позиция закрыта — READY через advance/COMPLETED, отменён) → `null`.
+Остальные эндпоинты заказов (`POST /orders`, `PATCH /orders/:id/status`, список) эти поля
+всегда возвращают `null` — join очереди выполняет только `getOrder`.
+
 Дополнительные проверки создания (`POST /orders`):
 
 - **Рабочие часы точки**: если `workingHours` задан в формате массива окон
