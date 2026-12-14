@@ -49,6 +49,13 @@
   - неактивный/истёкший/отсутствующий → `401 TOKEN_INVALID`.
 - `POST /auth/logout` — отзыв refresh-токена.
 - Гость: `POST /auth/customer-entry` (телефон + имя, тенант через `?tenant=slug`) → access+refresh для роли `CUSTOMER`.
+  **Только для нового телефона** (A1, P0): телефон уже занят → `401 UNAUTHORIZED`
+  (аккаунт с паролем — вход через `POST /auth/login`) либо `409 CONFLICT` (гостевой
+  аккаунт — вход с паролем или восстановление доступа). Токены НЕ выдаются, карточка
+  клиента НЕ меняется. Выдача JWT по одному знанию телефона — захват чужого аккаунта;
+  enumeration не ухудшается (`customer-register` на занятый телефон уже даёт 409).
+  Карточка клиента (`customers`) — append-only по имени/email: при повторной записи
+  заполняются только пустые поля, существующие не затираются (A2).
 - Гостевой просмотр заказа: `GET /orders/:id?token=<customerAccessToken>` (токен возвращается при создании заказа).
 
 ### Роли
@@ -115,7 +122,7 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | POST | `/auth/refresh` | public | refresh → новая пара (ротация семьи; исходы — см. «Авторизация») |
 | POST | `/auth/logout` | public | отзыв refresh-токена; тело `{refreshToken}`, ответ — **201 с пустым телом** |
 | GET | `/auth/me` | auth | текущий пользователь |
-| POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов роли CUSTOMER |
+| POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов CUSTOMER; занятый телефон → 401/409, токенов нет (A1) |
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
 | POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |

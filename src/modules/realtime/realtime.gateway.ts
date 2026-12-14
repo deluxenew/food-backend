@@ -30,6 +30,13 @@ export interface AuthenticatedContext {
    */
   email: string | null;
   /**
+   * A3: claim emailVerified из access-JWT (аккаунт С паролем). Email-proof
+   * владения заказом срабатывает только при true: passwordless-гость не
+   * доказывает владение email'ом (его аккаунт мог создан по чужому телефону).
+   * Гостевой handshake и старые токены без claim — false.
+   */
+  emailVerified: boolean;
+  /**
    * /client: заказ из handshake.auth (гость с orderToken), владение проверено.
    * Сокет подписывается на order:{orderId} при подключении.
    */

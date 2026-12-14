@@ -12,6 +12,8 @@
  *  T6 — sync:resume: /client — только свои заказы (проекция), пустой scope → [];
  *  T7 — L2: CUSTOMER-JWT-only order:subscribe — свой заказ ok (proof по email),
  *        чужой заказ (без customer_id) → FORBIDDEN.
+ *  T8 — A3: passwordless-гость (customerEntry) НЕ подписывается по email-proof
+ *        (свой заказ без orderToken → FORBIDDEN); с orderToken — ok.
  */
 import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
@@ -400,5 +402,39 @@ describe('изоляция realtime (e2e)', () => {
     expect(payload.orderId).toBe(myOrder.id);
     expect(payload.to).toBe('CONFIRMED');
     expect(seen.filter((e) => e.payload.orderId === demoOrder.id)).toHaveLength(0);
+  });
+
+  it('T8: passwordless-гость не подписывается по email-proof; orderToken работает (A3)', async () => {
+    // Гость через customerEntry: passwordHash NULL → emailVerified=false в JWT.
+    // Email карточки совпадает с email JWT, но email-proof для passwordless
+    // НЕ работает (аккаунт мог быть создан по чужому телефону).
+    let digits = '';
+    for (let i = 0; i < 10; i++) digits += String(randomInt(0, 10));
+    const phone = `+7${digits}`;
+    const email = `t8-${randomUUID().replace(/-/g, '')}@example.com`;
+
+    const entryRes = await http()
+      .post(`${API}/auth/customer-entry?tenant=demo-shaurma`)
+      .send({ name: 'T8 Гость', phone, email })
+      .expect(201);
+    const guestToken = (entryRes.body as LoginResponse).data.accessToken;
+
+    // Заказ с телефоном гостя: customerId = карточка (email из customerEntry).
+    const myOrder = await createOrder('demo-shaurma', phone);
+
+    // JWT-only handshake гостя (роль CUSTOMER, tenantId есть — подключение ok).
+    const guest = await connect('/client', { token: guestToken });
+
+    // Свой заказ БЕЗ orderToken: email-proof недоступен passwordless → FORBIDDEN.
+    const deniedAck = await new Promise<AckResponse>((resolve) => {
+      guest.emit('order:subscribe', { orderId: myOrder.id }, resolve);
+    });
+    expect(deniedAck).toEqual({ ok: false, code: 'FORBIDDEN' });
+
+    // Контроль: с orderToken из ответа создания заказа — подписка работает.
+    const allowedAck = await new Promise<AckResponse>((resolve) => {
+      guest.emit('order:subscribe', { orderId: myOrder.id, token: myOrder.customerAccessToken }, resolve);
+    });
+    expect(allowedAck).toEqual({ ok: true });
   });
 });

@@ -15,6 +15,10 @@
   требует доказательства владения: `orderToken` (из ответа создания заказа) либо
   CUSTOMER-JWT (L2): email пользователя совпадает с email карточки клиента заказа
   (`sub` платформу ≠ `orders.customerId`, прямая сверка id не работает).
+  **A3**: email-proof срабатывает только для **парольных** аккаунтов — claim `emailVerified`
+  в access-JWT (`passwordHash != null` при выдаче). Passwordless-гость (created через
+  `customer-entry` по чужому телефону) по email НЕ подписывается. Старые токены без claim
+  → `emailVerified=false` → email-proof выключен до перелогина (ожидаемое поведение).
 - Персональный staff-JWT на `/client` отклоняется (`error:auth` + disconnect) — персонал только `/staff`.
 - Тенант обязан быть `ACTIVE` (проверка в БД при handshake).
 - Невалидный токен/slug → `error:auth` + отказ соединения.
@@ -33,7 +37,7 @@
 | Событие | Payload | Ответ (ack) | Назначение |
 |---|---|---|---|
 | `hb:ack` | `{ seq }` | — | ответ на `hb:ping` (seq обязателен) |
-| `order:subscribe` | `{ orderId, token? }` | `{ ok: true }` / `{ ok: false, code: 'FORBIDDEN' }` | подписка на свой заказ: гостевой `token` ИЛИ CUSTOMER-JWT (L2, proof владения по email) |
+| `order:subscribe` | `{ orderId, token? }` | `{ ok: true }` / `{ ok: false, code: 'FORBIDDEN' }` | подписка на свой заказ: гостевой `token` ИЛИ CUSTOMER-JWT (L2, proof владения по email — только для парольных аккаунтов, A3) |
 | `order:unsubscribe` | `{ orderId }` | — | отписка от заказа |
 | `sync:resume` | `{ sequence }` | — | resync после разрыва (см. ниже) |
 
@@ -126,7 +130,9 @@ socket.on('hb:ping', ({ seq }) => socket.emit('hb:ack', { seq })); // обяза
 socket.on('order:status_changed', render);
 // без orderId в handshake — подписка после получения токена:
 socket.emit('order:subscribe', { orderId, token: customerAccessToken }, (ack) => { ... });
-// авторизованный клиент (L2): JWT-only, token не нужен — владение доказывает email из JWT:
+// авторизованный клиент (L2+A3): JWT-only, token не нужен — владение доказывает
+// email из JWT, но только для аккаунта С паролем (claim emailVerified;
+// passwordless-гость подписается лишь по orderToken):
 const authed = io('http://host:4000/client', { auth: { token: accessToken } });
 authed.emit('order:subscribe', { orderId }, (ack) => { ... });
 // после реконнекта:

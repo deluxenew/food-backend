@@ -28,7 +28,8 @@ interface AckCallback {
  * Безопасность (P0): комната tenant:{id} здесь ЗАПРЕЩЕНА — гость по одному
  * tenantSlug не получает события чужих заказов. Подписка на заказ возможна
  * только с доказательством владения (orderToken из ответа создания или
- * CUSTOMER-JWT: email пользователя ↔ карточка клиента заказа, L2).
+ * CUSTOMER-JWT: email пользователя ↔ карточка клиента заказа, L2; email-proof
+ * — только для аккаунтов с паролем, claim emailVerified, A3).
  * События — только проекции (whitelist).
  */
 @WebSocketGateway({ namespace: '/client' })
@@ -56,7 +57,14 @@ export class ClientGateway extends RealtimeGatewayBase {
         // Тенант обязан быть ACTIVE (public.tenants).
         const tenant = await this.loadActiveTenantById(payload.tenantId);
         if (!tenant) return null;
-        return { tenantId: tenant.id, role: 'CUSTOMER', userId: payload.sub, email: payload.email ?? null, orderId: null };
+        return {
+          tenantId: tenant.id,
+          role: 'CUSTOMER',
+          userId: payload.sub,
+          email: payload.email ?? null,
+          emailVerified: payload.emailVerified === true, // A3: только парольные аккаунты
+          orderId: null,
+        };
       } catch {
         this.logger.debug('Невалидный JWT в handshake /client');
         return null;
@@ -84,7 +92,7 @@ export class ClientGateway extends RealtimeGatewayBase {
       }
     }
 
-    return { tenantId: tenant.id, role: null, userId: null, email: null, orderId };
+    return { tenantId: tenant.id, role: null, userId: null, email: null, emailVerified: false, orderId };
   }
 
   /**
@@ -119,6 +127,8 @@ export class ClientGateway extends RealtimeGatewayBase {
         const token = typeof input?.token === 'string' ? input.token : '';
         // L2: нужно orderId + ЛИБО гостевой token ЛИБО CUSTOMER-JWT (auth.userId
         // и email приходят из handshake). Ни одного доказательства → FORBIDDEN.
+        // A3: email-proof внутри verifyOrderAccess — только при emailVerified
+        // (парольный аккаунт); passwordless-гость проходит лишь по orderToken.
         if (!orderId || (!token && !auth.userId) || !auth.tenantId) {
           ack?.({ ok: false, code: 'FORBIDDEN' });
           return;
@@ -126,6 +136,7 @@ export class ClientGateway extends RealtimeGatewayBase {
         const ok = await this.orderAccess.verifyOrderAccess(auth.tenantId, orderId, {
           customerUserId: auth.userId ?? undefined,
           customerEmail: auth.email ?? undefined,
+          emailVerified: auth.emailVerified, // A3: email-proof только для парольных аккаунтов
           orderToken: token || undefined,
         });
         if (!ok) {

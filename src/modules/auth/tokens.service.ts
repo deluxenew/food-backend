@@ -14,6 +14,12 @@ export interface AuthUser {
   tenantId: string | null;
   email: string | null;
   name: string;
+  /**
+   * Хеш пароля пользователя (A3): нужен только для claim emailVerified
+   * в access-JWT (парольный аккаунт ≠ passwordless-гость). В payload не
+   * попадает и наружу не отдаётся.
+   */
+  passwordHash: string | null;
 }
 
 export interface TokenMeta {
@@ -41,6 +47,10 @@ export class TokensService {
       role: user.role,
       tenantId: user.tenantId,
       email: user.email,
+      // A3: email-proof владения заказом (realtime) — только для аккаунтов
+      // с паролем. Passwordless-гость (passwordHash NULL) claim'а не получает:
+      // старый токен без claim тоже трактуются как emailVerified=false.
+      emailVerified: user.passwordHash != null,
     });
   }
 

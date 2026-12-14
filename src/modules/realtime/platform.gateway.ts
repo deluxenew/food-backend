@@ -23,7 +23,7 @@ export class PlatformGateway extends RealtimeGatewayBase {
     try {
       const payload = this.jwt.verify<JwtPayloadShape>(auth.token);
       if (payload.role !== 'SUPER_ADMIN') return null;
-      return { tenantId: null, role: payload.role, userId: payload.sub, email: payload.email ?? null, orderId: null };
+      return { tenantId: null, role: payload.role, userId: payload.sub, email: payload.email ?? null, emailVerified: payload.emailVerified === true, orderId: null }; // A3
     } catch {
       return null;
     }

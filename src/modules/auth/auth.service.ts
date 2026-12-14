@@ -68,6 +68,15 @@ export class AuthService {
   /**
    * Гостевой вход клиента (телефон + имя, без пароля).
    * Tenant резолвится по slug из тела (путь /auth не проходит tenant-middleware).
+   *
+   * A1 (P0, захват аккаунта): токен выдаётся ТОЛЬКО новому пользователю.
+   * Выдача JWT по одному знанию телефона — захват чужого аккаунта (пароль
+   * обходился полностью): существующий телефон больше НЕ логинится здесь:
+   *  - парольный аккаунт  → 401 «используйте вход с паролем» (POST /auth/login);
+   *  - гостевой аккаунт   → 409 «войдите с паролем или восстановите доступ».
+   * Карточка клиента и lastLoginAt существующего пользователя НЕ трогаются.
+   * Enumeration не ухудшается: customerRegister уже возвращает «Телефон уже
+   * зарегистрирован» на занятый телефон.
    */
   async customerEntry(tenantSlug: string, dto: CustomerDto, meta: TokenMeta): Promise<TokenPairResponse> {
     const phone = normalizePhone(dto.phone);
@@ -84,26 +93,32 @@ export class AuthService {
       throw new AppError(ErrorCode.FORBIDDEN, 'Тенант приостановлен');
     }
 
-    let user = await this.users.findByPhone(phone);
-    if (user) {
-      if (user.tenantId !== tenant.id) {
+    const existing = await this.users.findByPhone(phone);
+    if (existing) {
+      if (existing.tenantId !== tenant.id) {
         throw new AppError(ErrorCode.CONFLICT, 'Телефон зарегистрирован в другой точке');
       }
-      if (!user.isActive) {
+      if (!existing.isActive) {
         throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь заблокирован');
       }
-    } else {
-      user = await this.users.create({
-        phone,
-        email: dto.email ?? null,
-        passwordHash: null, // гостевой вход — TODO: OTP через SMS-адаптер
-        name: dto.name,
-        role: 'CUSTOMER',
-        tenantId: tenant.id,
-      });
+      // A1: существующий телефон — токена НЕ выдаём, карточку НЕ трогаем.
+      if (existing.passwordHash != null) {
+        throw new AppError(ErrorCode.UNAUTHORIZED, 'Телефон зарегистрирован — используйте вход с паролем');
+      }
+      throw new AppError(ErrorCode.CONFLICT, 'Телефон уже используется — войдите с паролем или восстановите доступ');
     }
 
-    // Карточка клиента в тенантовой схеме (upsert по tenant+phone).
+    const user = await this.users.create({
+      phone,
+      email: dto.email ?? null,
+      passwordHash: null, // гостевой вход — TODO: OTP через SMS-адаптер
+      name: dto.name,
+      role: 'CUSTOMER',
+      tenantId: tenant.id,
+    });
+
+    // Карточка клиента в тенантовой схеме (upsert по tenant+phone; A2:
+    // существующие имя/email карточки НЕ перезаписываются — COALESCE).
     await upsertCustomerCard(tenant.id, { name: dto.name, phone, email: dto.email ?? null });
 
     await this.users.touchLogin(user.id);
@@ -173,5 +188,12 @@ export class AuthService {
 }
 
 function toAuthUser(user: UserRow): AuthUser {
-  return { id: user.id, role: user.role, tenantId: user.tenantId, email: user.email, name: user.name };
+  return {
+    id: user.id,
+    role: user.role,
+    tenantId: user.tenantId,
+    email: user.email,
+    name: user.name,
+    passwordHash: user.passwordHash,
+  };
 }

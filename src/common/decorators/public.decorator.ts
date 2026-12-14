@@ -9,6 +9,12 @@ export interface JwtPayloadShape {
   role: string;
   tenantId: string | null;
   email: string | null;
+  /**
+   * A3: аккаунт с паролем (passwordHash != null при выдаче). Гостевые и
+   * старые токены claim'а не имеют → false; email-proof владения заказом
+   * (realtime /client) срабатывает только при emailVerified === true.
+   */
+  emailVerified?: boolean;
   iat?: number;
   exp?: number;
 }

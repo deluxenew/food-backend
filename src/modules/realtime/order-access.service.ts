@@ -10,6 +10,13 @@ export interface OrderAccessProof {
   customerUserId?: string;
   /** Email из access-JWT (L2): совпадение с email карточки клиента тенанта. */
   customerEmail?: string;
+  /**
+   * A3: claim emailVerified из JWT (аккаунт С паролем). Email-ветка
+   * verifyOrderAccess срабатывает ТОЛЬКО при true: passwordless-гость
+   * (создан по чужому телефону через customerEntry) не доказывает владение
+   * email'ом. Гостевой orderToken-proof не зависит от этого флага.
+   */
+  emailVerified?: boolean;
   orderToken?: string;
 }
 
@@ -23,6 +30,12 @@ export interface OrderAccessProof {
  * (id карточки клиента — отдельная UUID-строка тенанта). Единственное
  * доказательство владения по JWT — email: карточка клиента заводится при
  * customerRegister с тем же email, email платформы уникален.
+ *
+ * A3: email-ветка работает ТОЛЬКО для парольных аккаунтов
+ * (proof.emailVerified === true, claim из access-JWT). Passwordless-гость
+ * (passwordHash NULL) не может подписаться по email: его аккаунт мог быть
+ * создан через customerEntry по чужому телефону. Гостевой orderToken-proof
+ * не изменился.
  */
 @Injectable()
 export class OrderAccessService {
@@ -39,8 +52,12 @@ export class OrderAccessService {
       // CUSTOMER-JWT: заказ принадлежит пользователю (запасная прямая сверка).
       if (proof.customerUserId && row.customerId && row.customerId === proof.customerUserId) return true;
 
-      // CUSTOMER-JWT (L2): email пользователя ↔ карточка клиента заказа.
-      if (proof.customerEmail && row.customerId) {
+      // CUSTOMER-JWT (L2+A3): email пользователя ↔ карточка клиента заказа.
+      // ТОЛЬКО для парольных аккаунтов (emailVerified === true): passwordless-
+      // гость не доказывает владение email'ом (аккаунт мог создан по чужому
+      // телефону). Старые токены без claim → false → ветка выключена до
+      // перелогина (ожидаемое поведение, docs/realtime.md).
+      if (proof.emailVerified === true && proof.customerEmail && row.customerId) {
         const [card] = await tx
           .select({ id: customers.id })
           .from(customers)
