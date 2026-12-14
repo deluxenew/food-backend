@@ -72,9 +72,15 @@ Scope соединения:
 |---|---|---|
 | `order.created` | полный payload | проекция `order:created` |
 | `order.status_changed` | полный payload | проекция `order:status_changed` |
+| `order.cancelled` | полный payload | проекция `order:cancelled { orderId, orderNumber, reason }` |
 | `payment.paid` | полный payload | проекция `payment:paid` |
+| `queue.order_ready` | полный payload | проекция `order:ready { orderId, orderNumber }` |
 | `queue.updated` | полный payload | fan-out по `positions[]` → `order:queue_position { orderId, position, eta }` |
 
+- `queue.order_ready` пишется последним advance'ом очереди (закрытие позиции, заказ → READY)
+  в той же транзакции, что и `order.status_changed(to READY)`; также ставит уведомление
+  (шаблон `order_ready`). customerId в payload нет — `NotificationsService` резолвит его из
+  заказа по `vars.orderId`; гостевой заказ (customer_id NULL) — уведомление пропускается.
 - `queue.updated` НЕ зависит от `orderId` строки (aggregateId — тенант): заказы адресуются
   через `positions[]` из payload.
 - Проецируются только известные типы; неизвестные eventType на `/client` отбрасываются.

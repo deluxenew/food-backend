@@ -24,6 +24,9 @@ const NOTIFICATION_MAP: Record<string, { templateSlug: string; customerFromPaylo
   'order.created': { templateSlug: 'order_created', customerFromPayload: 'customerId' },
   'order.status_changed': { templateSlug: 'order_status_changed', customerFromPayload: 'customerId' },
   'payment.paid': { templateSlug: 'payment_paid', customerFromPayload: 'customerId' },
+  // queue.order_ready: customerId в payload нет — NotificationsService.send
+  // резолвит его из тенантового заказа (vars.orderId → orders.customer_id).
+  'queue.order_ready': { templateSlug: 'order_ready' },
 };
 
 type OutboxRow = typeof outboxEvents.$inferSelect;

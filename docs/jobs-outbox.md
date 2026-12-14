@@ -22,7 +22,10 @@
 2. уведомление по маппингу `NOTIFICATION_MAP`:
    - `order.created` → шаблон `order_created`,
    - `order.status_changed` → `order_status_changed`,
-   - `payment.paid` → `payment_paid`;
+   - `payment.paid` → `payment_paid`,
+   - `queue.order_ready` → `order_ready` (customerId в payload нет —
+     `NotificationsService.send` резолвит его из заказа по `vars.orderId`;
+     гостевой заказ — уведомление пропускается);
    клиент получает notification-job в очередь BullMQ (`notifications`) с jobId `evt-{id}`
    (дедупликация повторного драйна; `:` в jobId BullMQ запрещён — от формат `evt:id`).
 

@@ -172,6 +172,17 @@ export class QueueService {
           tenantId,
           payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to: 'READY' },
         });
+        // Готовность заказа к выдаче — отдельное событие в той же транзакции:
+        // проекция /client order:ready + уведомление (шаблон order_ready;
+        // customerId диспетчер не несёт — NotificationsService резолвит его
+        // из заказа по vars.orderId).
+        await writeOutboxEvent(tx, {
+          eventType: 'queue.order_ready',
+          aggregateType: 'order',
+          aggregateId: order.id,
+          tenantId,
+          payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber },
+        });
       }
 
       return this.recomputeInTx(tx, tenantId);

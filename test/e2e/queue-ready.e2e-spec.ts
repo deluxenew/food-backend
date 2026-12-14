@@ -5,8 +5,11 @@
  *
  * Проверяем:
  *  T1 — advance через все станции переводит заказ COOKING → READY (version+1);
+ *       гость /client получает проекцию order:ready, outbox содержит ровно
+ *       одно queue.order_ready по заказу;
  *  T2 — каждый advance пишет queue.updated (в той же транзакции), а последний
- *       (закрывающий позицию) — ещё и order.status_changed (to READY);
+ *       (закрывающий позицию) — ещё и order.status_changed (to READY) +
+ *       queue.order_ready;
  *  T3 — advance не-COOKING заказа (CONFIRMED) → 409 ORDER_INVALID_TRANSITION,
  *       мутаций нет (позиция и статус не меняются); после COOKING advance работает.
  */
@@ -16,6 +19,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
+import { io, type Socket } from 'socket.io-client';
 import { AppModule } from '../../src/app.module';
 import { db } from '../../src/database/connection';
 import { outboxEvents } from '../../src/database/schema/public/outbox-events';
@@ -34,7 +38,16 @@ interface OrderResponse {
     orderNumber: number;
     version: number;
     status: string;
+    /** Гостевой токен витрины (из ответа создания заказа). */
+    customerAccessToken?: string;
   };
+}
+
+interface OrderReadyPayload {
+  orderId: string;
+  orderNumber: number;
+  /** Курсор resync (sequence строки outbox). */
+  sequence: number;
 }
 
 interface LoginResponse {
@@ -51,9 +64,37 @@ interface ErrorBody {
 
 let app: INestApplication;
 let ownerToken: string;
+let port = 0;
+const sockets: Socket[] = [];
 
 function http(): request.Agent {
   return request(app.getHttpServer());
+}
+
+/** Подключение гостя к /client; резолв на 'connect' (auth проверяется приложением). */
+function connectGuest(auth: Record<string, string>): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = io(`http://127.0.0.1:${port}/client`, {
+      auth,
+      transports: ['websocket'],
+      reconnection: false,
+      timeout: 5000,
+    });
+    sockets.push(socket);
+    socket.on('connect', () => resolve(socket));
+    socket.on('connect_error', (err) => reject(err));
+  });
+}
+
+/** Ожидание одного события (таймаут — дренаж outbox может идти с задержкой). */
+function once<T>(socket: Socket, event: string, timeoutMs = 10_000): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Таймаут ожидания события ${event}`)), timeoutMs);
+    socket.once(event, (data: T) => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+  });
 }
 
 async function createOrder(): Promise<OrderResponse['data']> {
@@ -98,21 +139,25 @@ async function getQueueEntry(orderId: string): Promise<QueueResponse['data'][num
   return (res.body as QueueResponse).data.find((q) => q.orderId === orderId);
 }
 
-/** Счётчики outbox по заказу: status_changed(to READY) и queue.updated с его позицией. */
-async function outboxCounts(orderId: string): Promise<{ statusToReady: number; queueUpdated: number }> {
+/** Счётчики outbox по заказу: status_changed(to READY), queue.order_ready и queue.updated с его позицией. */
+async function outboxCounts(orderId: string): Promise<{ statusToReady: number; orderReady: number; queueUpdated: number }> {
   const rows = await db.select().from(outboxEvents);
   let statusToReady = 0;
+  let orderReady = 0;
   let queueUpdated = 0;
   for (const row of rows) {
-    const payload = (row.payload ?? {}) as { to?: string; positions?: Array<{ orderId?: string }> };
+    const payload = (row.payload ?? {}) as { to?: string; orderId?: string; positions?: Array<{ orderId?: string }> };
     if (row.eventType === 'order.status_changed' && row.aggregateId === orderId && payload.to === 'READY') {
       statusToReady += 1;
+    }
+    if (row.eventType === 'queue.order_ready' && row.aggregateId === orderId && payload.orderId === orderId) {
+      orderReady += 1;
     }
     if (row.eventType === 'queue.updated' && Array.isArray(payload.positions) && payload.positions.some((p) => p?.orderId === orderId)) {
       queueUpdated += 1;
     }
   }
-  return { statusToReady, queueUpdated };
+  return { statusToReady, orderReady, queueUpdated };
 }
 
 describe('очередь → READY после кухни (e2e)', () => {
@@ -131,19 +176,30 @@ describe('очередь → READY после кухни (e2e)', () => {
     );
     await app.init();
     await app.listen(0);
+    const address = app.getHttpServer().address();
+    port = typeof address === 'object' && address ? address.port : 0;
 
     const loginRes = await http().post(`${API}/auth/login`).send({ email: 'owner@demo.local', password: PASSWORD }).expect(201);
     ownerToken = (loginRes.body as LoginResponse).data.accessToken;
   });
 
   afterAll(async () => {
+    for (const socket of sockets) socket.disconnect();
     await app?.close();
   });
 
-  it('T1: advance через все станции — заказ COOKING становится READY', async () => {
+  it('T1: advance через все станции — заказ COOKING становится READY; гость получает order:ready', async () => {
     const order = await createOrder();
     await patchStatus(order.id, 'CONFIRMED', order.version);
     await patchStatus(order.id, 'COOKING', order.version + 1);
+
+    // Гость /client: handshake orderId+orderToken → комната order:{orderId}
+    // при подключении (владение проверено). Подписка до финального advance.
+    const guest = await connectGuest({
+      tenantSlug: SLUG,
+      orderId: order.id,
+      orderToken: order.customerAccessToken ?? '',
+    });
 
     // Станции демо-тенанта: Гриль → Сборка → Упаковка. Первый advance назначает
     // первую станцию, последний закрывает позицию → READY. Ограничитель 10.
@@ -160,9 +216,22 @@ describe('очередь → READY после кухни (e2e)', () => {
     expect(current.status).toBe('READY');
     // CONFIRMED(+1) + COOKING(+1) + READY(+1) = version + 3 от создания.
     expect(current.version).toBe(order.version + 3);
+
+    // Проекция queue.order_ready дошла до гостя (дренаж outbox — до 1 с + бэклог).
+    const ready = await once<OrderReadyPayload>(guest, 'order:ready');
+    expect(ready).toEqual(
+      expect.objectContaining({ orderId: order.id, orderNumber: order.orderNumber }),
+    );
+    expect(typeof ready.sequence).toBe('number');
+
+    // Outbox: ровно одно queue.order_ready по заказу (пишет только финальный
+    // advance, в той же транзакции, что и статус READY).
+    const counts = await outboxCounts(order.id);
+    expect(counts.orderReady).toBe(1);
+    expect(counts.statusToReady).toBe(1);
   });
 
-  it('T2: advance пишет queue.updated в той же транзакции; финальный — ещё status_changed(to READY)', async () => {
+  it('T2: advance пишет queue.updated в той же транзакции; финальный — ещё status_changed(to READY) и queue.order_ready', async () => {
     const order = await createOrder();
     await patchStatus(order.id, 'CONFIRMED', order.version);
     await patchStatus(order.id, 'COOKING', order.version + 1);
@@ -171,8 +240,9 @@ describe('очередь → READY после кухни (e2e)', () => {
     // CONFIRMED создаёт позицию и пишет queue.updated с ней же (база замера —
     // уже после CONFIRMED/COOKING): счётчик по позиции заказа ≥ 1.
     expect(prev.queueUpdated).toBeGreaterThanOrEqual(1);
+    expect(prev.orderReady).toBe(0);
     let current = await getOrder(order.id);
-    const diffs: Array<{ statusToReady: number; queueUpdated: number }> = [];
+    const diffs: Array<{ statusToReady: number; orderReady: number; queueUpdated: number }> = [];
 
     for (let i = 0; i < 10 && current.status !== 'READY'; i++) {
       await http()
@@ -181,18 +251,22 @@ describe('очередь → READY после кухни (e2e)', () => {
         .set('X-Tenant-Slug', SLUG)
         .expect(201);
       const next = await outboxCounts(order.id);
-      diffs.push({ statusToReady: next.statusToReady - prev.statusToReady, queueUpdated: next.queueUpdated - prev.queueUpdated });
+      diffs.push({
+        statusToReady: next.statusToReady - prev.statusToReady,
+        orderReady: next.orderReady - prev.orderReady,
+        queueUpdated: next.queueUpdated - prev.queueUpdated,
+      });
       prev = next;
       current = await getOrder(order.id);
     }
 
     expect(current.status).toBe('READY');
     // Финальный advance закрывает позицию: queue.updated уже БЕЗ позиции заказа,
-    // плюс order.status_changed(to READY) — оба в той же транзакции.
-    expect(diffs[diffs.length - 1]).toEqual({ statusToReady: 1, queueUpdated: 0 });
-    // Промежуточные advance'ы: queue.updated с позицией заказа, без status_changed.
+    // плюс order.status_changed(to READY) и queue.order_ready — оба в той же транзакции.
+    expect(diffs[diffs.length - 1]).toEqual({ statusToReady: 1, orderReady: 1, queueUpdated: 0 });
+    // Промежуточные advance'ы: queue.updated с позицией заказа, без status_changed/order_ready.
     for (const diff of diffs.slice(0, -1)) {
-      expect(diff).toEqual({ statusToReady: 0, queueUpdated: 1 });
+      expect(diff).toEqual({ statusToReady: 0, orderReady: 0, queueUpdated: 1 });
     }
     // Всего advance'ов ≥ 1; позиции заказа мелькали в очереди на всех, кроме финального.
     expect(diffs.length).toBeGreaterThanOrEqual(1);

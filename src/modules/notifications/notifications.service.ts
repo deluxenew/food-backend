@@ -6,6 +6,7 @@ import { notificationLog } from '../../database/schema/public/notification-log';
 import { pushSubscriptions } from '../../database/schema/public/push-subscriptions';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { renderTemplate } from './template-renderer';
+import { resolveOrderCustomerId } from './order-customer';
 import { WebPushChannel } from './channels/webpush.channel';
 import { EmailChannel } from './channels/email.channel';
 import { SmsChannel } from './channels/sms.channel';
@@ -45,15 +46,31 @@ export class NotificationsService {
       return;
     }
 
+    // customerId для адресации каналов. Часть событий (queue.order_ready,
+    // order.status_changed из очереди) не несёт customerId в payload —
+    // резолвим его из тенантового заказа по vars.orderId (арх-правило 5 —
+    // хелпер order-customer.ts, доступ только через withTenantTx).
+    // Заказ гостевой (customer_id NULL) или не найден — получателя нет:
+    // логируем и пропускаем (Push-подписки ключуются по customerId).
+    let customerId = input.customerId ?? null;
+    if (!customerId) {
+      const orderId = typeof input.vars?.orderId === 'string' ? input.vars.orderId : null;
+      if (orderId) customerId = await resolveOrderCustomerId(input.tenantId, orderId);
+      if (!customerId) {
+        this.logger.warn(`Уведомление ${input.templateSlug} пропущено: заказ не найден или гостевой (orderId=${orderId ?? 'нет в payload'})`);
+        return;
+      }
+    }
+
     const vars = input.vars ?? {};
     const title = renderTemplate(template.titleTemplate, vars);
     const body = renderTemplate(template.bodyTemplate, vars);
 
     for (const channel of template.channels) {
-      const logId = await this.logQueued(input.tenantId, input.templateSlug, channel, input);
+      const logId = await this.logQueued(input.tenantId, input.templateSlug, channel, customerId, input.userId ?? null);
       try {
         if (channel === 'PUSH') {
-          await this.webpush.send(input.tenantId, { title, body }, input.customerId ?? null, input.userId ?? null);
+          await this.webpush.send(input.tenantId, { title, body }, customerId, input.userId ?? null);
         } else if (channel === 'EMAIL') {
           if (input.email) await this.email.send({ to: input.email, subject: title, text: body });
         } else if (channel === 'SMS') {
@@ -120,13 +137,13 @@ export class NotificationsService {
       .limit(limit);
   }
 
-  private async logQueued(tenantId: string, slug: string, channel: string, input: SendNotificationInput): Promise<string> {
+  private async logQueued(tenantId: string, slug: string, channel: string, customerId: string | null, userId: string | null): Promise<string> {
     const [row] = await db
       .insert(notificationLog)
       .values({
         tenantId,
-        customerId: input.customerId ?? null,
-        userId: input.userId ?? null,
+        customerId,
+        userId,
         templateSlug: slug,
         channel,
         status: 'QUEUED',
