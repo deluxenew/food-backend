@@ -50,7 +50,8 @@
 
 ## resync: `sync:resume`
 
-Клиент отправляет `{ sequence }` — последний видимый sequence. Сервер отдаёт
+Клиент отправляет `{ sequence }` — последний видимый sequence (из live-пayload'а или последнего
+события `sync:events`). Сервер отдаёт
 `sync:events { events: [{ sequence, eventType, aggregateType, aggregateId, payload, createdAt }] }`
 (лимит 200, ASC по sequence; курсор — повторный запрос с последним sequence).
 
@@ -78,6 +79,9 @@ Scope соединения:
   через `positions[]` из payload.
 - Проецируются только известные типы; неизвестные eventType на `/client` отбрасываются.
 - Глобальные события (`tenantId IS NULL` — `tenant.*`, `subscription.*`) → `/platform`.
+- **Все live-пayload'ы содержат `sequence`** (sequence строки outbox, bigint-курсор, монотонен
+  глобально) — клиент запоминает максимальный полученный `sequence` и использует его как курсор
+  `sync:resume` после реконнекта. Добавка к payload — обратная совместимость не нарушена.
 
 Диспетчер: poll 1 с, батч 100, весь драйн в одной транзакции с
 `pg_try_advisory_xact_lock(420001)` (из инстансов драйнит один); **break-on-error** — остаток

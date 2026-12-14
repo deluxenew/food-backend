@@ -128,8 +128,8 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
     const eventName = row.eventType.replace(/\./g, ':');
 
     if (row.tenantId) {
-      // /staff: полный payload (кухня/менеджер видят всё по точке).
-      this.staffGateway.emitToTenant(row.tenantId, eventName, row.payload);
+      // /staff: полный payload + sequence (курсор resync для фронтенда).
+      this.staffGateway.emitToTenant(row.tenantId, eventName, { ...payload, sequence: row.sequence });
 
       if (row.eventType === 'queue.updated') {
         // Fan-out: на каждый элемент positions[] → order:queue_position.
@@ -141,6 +141,7 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
               orderId: position.orderId,
               position: position.position,
               eta: position.eta,
+              sequence: row.sequence,
             });
           }
         }
@@ -148,12 +149,12 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
         // /client: только проекции, только в комнаты подписанных заказов.
         const projected = projectClientEvent(row.eventType, payload);
         if (projected) {
-          this.clientGateway.emitToOrder(orderId, projected.event, projected.payload);
+          this.clientGateway.emitToOrder(orderId, projected.event, { ...projected.payload, sequence: row.sequence });
         }
       }
     } else {
       // tenant.* / subscription.* и прочие глобальные события → /platform.
-      this.platformGateway.emitToPlatform(eventName, row.payload);
+      this.platformGateway.emitToPlatform(eventName, { ...payload, sequence: row.sequence });
     }
 
     // Задача уведомления (если тип события картирован).

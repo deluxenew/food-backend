@@ -106,15 +106,23 @@ describe('outbox-dispatcher (юнит)', () => {
 
     await drain(buildDispatcher(gateways));
 
-    // /staff — полный payload.
-    expect(gateways.staff.emitToTenant).toHaveBeenCalledWith(TENANT_ID, 'order:created', row.payload);
-    // /client — whitelist-проекция order.created (деньги строкой рублей).
+    // /staff — полный payload + sequence (курсор resync).
+    expect(gateways.staff.emitToTenant).toHaveBeenCalledWith(TENANT_ID, 'order:created', {
+      orderId: 'o1',
+      orderNumber: 5,
+      orderType: 'TAKEAWAY',
+      totalKopecks: 33000,
+      customerId: 'c1',
+      sequence: 1,
+    });
+    // /client — whitelist-проекция order.created (деньги строкой рублей) + sequence.
     expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o1', 'order:created', {
       orderId: 'o1',
       orderNumber: 5,
       orderType: 'TAKEAWAY',
       status: 'CREATED',
       total: kopecksToRubbles(33000),
+      sequence: 1,
     });
     // Маркировка dispatched после успешной обработки.
     expect(dispatchedUpdates).toHaveLength(1);
@@ -155,27 +163,28 @@ describe('outbox-dispatcher (юнит)', () => {
   });
 
   it('queue.updated → fan-out order:queue_position по positions[] (не зависит от orderId строки)', async () => {
+    const queuePayload = {
+      v: 1,
+      tenantId: TENANT_ID,
+      positions: [
+        { orderId: 'o1', position: 1, eta: 10 },
+        { orderId: 'o2', position: 2, eta: 15 },
+      ],
+    };
     const row = makeRow(7, {
       eventType: 'queue.updated',
       aggregateType: 'queue',
       aggregateId: TENANT_ID,
-      payload: {
-        v: 1,
-        tenantId: TENANT_ID,
-        positions: [
-          { orderId: 'o1', position: 1, eta: 10 },
-          { orderId: 'o2', position: 2, eta: 15 },
-        ],
-      },
+      payload: queuePayload,
     });
     selectRows([row]);
     const gateways = makeGateways();
 
     await drain(buildDispatcher(gateways));
 
-    expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o1', 'order:queue_position', { orderId: 'o1', position: 1, eta: 10 });
-    expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o2', 'order:queue_position', { orderId: 'o2', position: 2, eta: 15 });
-    expect(gateways.staff.emitToTenant).toHaveBeenCalledWith(TENANT_ID, 'queue:updated', row.payload);
+    expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o1', 'order:queue_position', { orderId: 'o1', position: 1, eta: 10, sequence: 7 });
+    expect(gateways.client.emitToOrder).toHaveBeenCalledWith('o2', 'order:queue_position', { orderId: 'o2', position: 2, eta: 15, sequence: 7 });
+    expect(gateways.staff.emitToTenant).toHaveBeenCalledWith(TENANT_ID, 'queue:updated', { ...queuePayload, sequence: 7 });
   });
 
   it('глобальное событие (tenantId null) → только /platform, без уведомления', async () => {
@@ -191,7 +200,7 @@ describe('outbox-dispatcher (юнит)', () => {
 
     await drain(buildDispatcher(gateways));
 
-    expect(gateways.platform.emitToPlatform).toHaveBeenCalledWith('tenant:created', row.payload);
+    expect(gateways.platform.emitToPlatform).toHaveBeenCalledWith('tenant:created', { slug: 'demo-shaurma', sequence: 3 });
     expect(gateways.staff.emitToTenant).not.toHaveBeenCalled();
     expect(gateways.client.emitToOrder).not.toHaveBeenCalled();
     expect(mocks.enqueueNotification).not.toHaveBeenCalled();

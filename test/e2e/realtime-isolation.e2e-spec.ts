@@ -64,6 +64,8 @@ interface StatusPayload {
   orderNumber: number;
   from: string;
   to: string;
+  /** Курсор resync (sequence строки outbox) — есть у всех live-пayload'ов. */
+  sequence: number;
 }
 
 let app: INestApplication;
@@ -230,12 +232,16 @@ describe('изоляция realtime (e2e)', () => {
       .expect(200);
 
     const payload = await once<StatusPayload>(guest, 'order:status_changed');
-    expect(payload).toEqual({
-      orderId: demoOrder.id,
-      orderNumber: demoOrder.orderNumber,
-      from: 'CONFIRMED',
-      to: 'COOKING',
-    });
+    expect(payload).toEqual(
+      expect.objectContaining({
+        orderId: demoOrder.id,
+        orderNumber: demoOrder.orderNumber,
+        from: 'CONFIRMED',
+        to: 'COOKING',
+      }),
+    );
+    // Курсор resync: live-пayload несёт sequence (монотонный номер outbox).
+    expect(typeof payload.sequence).toBe('number');
     // Whitelist-проекция: customerId и прочие служебные поля наружу не попали.
     expect(payload).not.toHaveProperty('customerId');
     expect(seen.every((e) => !('customerId' in e.payload))).toBe(true);
