@@ -206,16 +206,19 @@ export class PaymentsService {
 
   /** PAID + outbox payment.paid (вызывается внутри чужой транзакции). */
   private async markPaid(executor: Parameters<typeof writeOutboxEvent>[0], tenantId: string, paymentId: string, providerPaymentId: string): Promise<void> {
-    await executor
+    const [row] = await executor
       .update(payments)
       .set({ status: 'PAID', paidAt: new Date(), providerPaymentId, updatedAt: new Date() })
-      .where(eq(payments.id, paymentId));
+      .where(eq(payments.id, paymentId))
+      .returning();
     await writeOutboxEvent(executor, {
       eventType: 'payment.paid',
       aggregateType: 'payment',
       aggregateId: paymentId,
       tenantId,
-      payload: { v: 1, paymentId, providerPaymentId },
+      // orderId в payload — иначе проекция /client не адресует заказ (гость
+      // не узнает об оплате); payment.failed его уже несёт.
+      payload: { v: 1, paymentId, providerPaymentId, orderId: row?.orderId ?? null },
     });
   }
 }
