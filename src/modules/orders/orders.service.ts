@@ -387,14 +387,20 @@ export class OrdersService {
           .where(eq(deliveryOrders.orderId, order.id));
       }
 
-      // Очередь: CONFIRMED → позиция; COOKING → startedAt.
+      // Очередь: CONFIRMED → позиция; COOKING → startedAt. Любое изменение
+      // активной очереди дополняется outbox queue.updated в той же транзакции
+      // (доска кухни живьём + fan-out позиций гостям — без него доска и
+      // трекинг гостя не обновляются при подтверждении/старте/закрытии).
       if (to === 'CONFIRMED') {
-        await ensureQueueItem(tx, tenantId, order.id);
+        const created = await ensureQueueItem(tx, tenantId, order.id);
+        if (created) await emitQueueUpdated(tx, tenantId);
       } else if (to === 'COOKING') {
-        await tx
+        const started = await tx
           .update(queueItems)
           .set({ startedAt: new Date() })
-          .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.startedAt)));
+          .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.startedAt)))
+          .returning({ id: queueItems.id });
+        if (started.length > 0) await emitQueueUpdated(tx, tenantId);
       }
 
       const patch: Partial<typeof orders.$inferInsert> = {
@@ -406,10 +412,11 @@ export class OrdersService {
       if (tsField) patch[tsField] = new Date();
 
       if (to === 'COMPLETED') {
-        await tx
+        const closed = await tx
           .update(queueItems)
           .set({ completedAt: new Date() })
-          .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)));
+          .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)))
+          .returning({ id: queueItems.id });
         await tx
           .update(deliveryOrders)
           .set({ status: 'DELIVERED', deliveredAt: new Date() })
@@ -419,6 +426,7 @@ export class OrdersService {
           .update(payments)
           .set({ status: 'PAID', paidAt: new Date(), updatedAt: new Date() })
           .where(and(eq(payments.orderId, order.id), eq(payments.method, 'CASH'), eq(payments.status, 'PENDING')));
+        if (closed.length > 0) await emitQueueUpdated(tx, tenantId);
       }
 
       const [updated] = await tx.update(orders).set(patch).where(eq(orders.id, order.id)).returning();
@@ -463,10 +471,11 @@ export class OrdersService {
         .set({ status: 'CANCELLED', cancelledAt: new Date(), cancelReason: dto.reason ?? null, version: order.version + 1, updatedAt: new Date() })
         .where(eq(orders.id, order.id));
 
-      await tx
+      const closedQueue = await tx
         .update(queueItems)
         .set({ completedAt: new Date() })
-        .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)));
+        .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)))
+        .returning({ id: queueItems.id });
 
       await tx
         .update(deliveryOrders)
@@ -485,6 +494,9 @@ export class OrdersService {
         tenantId,
         payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, reason: dto.reason ?? null },
       });
+
+      // Позиция очереди закрыта — доска кухни и трекинг обновляются живьём.
+      if (closedQueue.length > 0) await emitQueueUpdated(tx, tenantId);
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const [updated] = await tx.select().from(orders).where(eq(orders.id, order.id)).limit(1);
@@ -524,9 +536,30 @@ async function nextOrderNumber(tx: TenantTx, tenantId: string): Promise<number> 
   return retry[0]?.lastNumber ?? 1;
 }
 
-async function ensureQueueItem(tx: TenantTx, tenantId: string, orderId: string): Promise<void> {
+/**
+ * Снимок активной очереди → outbox queue.updated (та же транзакция).
+ * Диспетчер: /staff получает queue:updated (доска перерисовывается),
+ * каждому заказу из positions[] — fan-out order:queue_position (/client).
+ */
+async function emitQueueUpdated(tx: TenantTx, tenantId: string): Promise<void> {
+  const rows = await tx
+    .select({ orderId: queueItems.orderId, position: queueItems.position, eta: queueItems.estimatedMinutes })
+    .from(queueItems)
+    .where(and(eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)))
+    .orderBy(asc(queueItems.position));
+  await writeOutboxEvent(tx, {
+    eventType: 'queue.updated',
+    aggregateType: 'queue',
+    aggregateId: tenantId,
+    tenantId,
+    payload: { v: 1, tenantId, positions: rows.map((r) => ({ orderId: r.orderId, position: r.position, eta: r.eta })) },
+  });
+}
+
+/** Создаёт позицию очереди при CONFIRMED; true — если позиция создана. */
+async function ensureQueueItem(tx: TenantTx, tenantId: string, orderId: string): Promise<boolean> {
   const existing = await tx.select({ id: queueItems.id }).from(queueItems).where(eq(queueItems.orderId, orderId)).limit(1);
-  if (existing[0]) return;
+  if (existing[0]) return false;
 
   const depthRows = await tx
     .select({ maxPos: sql<number>`COALESCE(MAX(${queueItems.position}), 0)` })
@@ -535,6 +568,7 @@ async function ensureQueueItem(tx: TenantTx, tenantId: string, orderId: string):
   const nextPosition = (depthRows[0]?.maxPos ?? 0) + 1;
 
   await tx.insert(queueItems).values({ tenantId, orderId, position: nextPosition, estimatedMinutes: 10 });
+  return true;
 }
 
 function estimateDeliveryMinutes(distanceMeters: number | null): number {

@@ -153,6 +153,9 @@ describe('очередь → READY после кухни (e2e)', () => {
     await patchStatus(order.id, 'COOKING', order.version + 1);
 
     let prev = await outboxCounts(order.id);
+    // CONFIRMED создаёт позицию и пишет queue.updated с ней же (база замера —
+    // уже после CONFIRMED/COOKING): счётчик по позиции заказа ≥ 1.
+    expect(prev.queueUpdated).toBeGreaterThanOrEqual(1);
     let current = await getOrder(order.id);
     const diffs: Array<{ statusToReady: number; queueUpdated: number }> = [];
 
