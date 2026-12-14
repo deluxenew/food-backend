@@ -10,6 +10,10 @@
  * Правило 4: файлы src/database/schema/** — ЧИСТЫЕ объявления таблиц; они не
  *   могут импортировать соединения (connection/redis/with-tenant-tx). Схема
  *   не тянет пул: объявления переиспользуются в сервисх без побочных эффектов.
+ * Правило 5: файл, импортирующий таблицы src/database/schema/tenant/**, НЕ может
+ *   импортировать соединение (db/pool) из src/database/connection — тенантовые
+ *   таблицы доступны только через withTenantTx (search_path = схема тенанта).
+ *   Type-импорты считаются. Исключения: with-tenant-tx/seed/migrate и scripts/**.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -45,6 +49,14 @@ const RULE1_ALLOWLIST = new Set(['src/database/seed.ts']);
  * Пустой — исключений нет; потенциальные добавляются только с обоснованием.
  */
 const RULE4_ALLOWLIST = new Set<string>();
+
+/**
+ * Исключения правила 5: файлы, легитимно совмещающие тенант-схему и соединение.
+ * with-tenant-tx — сам шлюз тенантовых транзакций; seed/migrate — bootstrap-скрипты
+ * БД (провижининг/миграции всех схем). scripts/** — CLI-скрипты вне области обхода.
+ * Потенциальные добавления — только с обоснованием.
+ */
+const RULE5_ALLOWLIST = new Set(['src/database/with-tenant-tx.ts', 'src/database/seed.ts', 'src/database/migrate.ts']);
 
 /** Модули соединения, запрещённые для schema/** (имя без расширения). */
 const FORBIDDEN_CONNECTION_MODULES = new Set(['connection', 'redis', 'with-tenant-tx', 'tenant-lock']);
@@ -129,6 +141,28 @@ describe('архитектурные границы', () => {
         if (FORBIDDEN_CONNECTION_MODULES.has(base)) {
           violations.push(`${rel} → ${imp}`);
         }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it('файл с импортами schema/tenant/** не тянет соединение (db/pool)', async () => {
+    const violations: string[] = [];
+    for (const layer of ['src/modules', 'src/common', 'src/database']) {
+      const files = await walkTsFiles(path.join(ROOT, layer));
+      for (const file of files) {
+        const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+        if (RULE5_ALLOWLIST.has(rel) || rel.startsWith('scripts/')) continue;
+        const source = await readFile(file, 'utf8');
+        let hasTenantSchema = false;
+        let hasConnection = false;
+        for (const imp of extractRelativeImports(source)) {
+          // Type-импорты считаются: IMPORT_PATTERN ловит и import type/export от.
+          const resolved = path.relative(ROOT, path.resolve(path.dirname(file), imp)).replace(/\\/g, '/');
+          if (resolved.startsWith('src/database/schema/tenant')) hasTenantSchema = true;
+          if (resolved === 'src/database/connection') hasConnection = true;
+        }
+        if (hasTenantSchema && hasConnection) violations.push(rel);
       }
     }
     expect(violations).toEqual([]);

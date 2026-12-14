@@ -26,7 +26,9 @@ const LOCK_TIMEOUT = '5s';
  * Выполнить функцию в транзакции с `SET LOCAL search_path TO "<schema>", public`.
  * Имя схемы НИКОГДА не берётся из пользовательского ввода: тенант грузится из
  * public.tenants, schema_name проходит regex-валидацию перед интерполяцией.
- * Вне withTenantTx обращаться к тенантовым таблицам запрещено (арх-тест).
+ * Вне withTenantTx обращаться к тенантовым таблицам запрещено: арх-правило 5
+ * (test/architecture/boundaries.spec.ts) — файл с импортами schema/tenant/** не
+ * может тянуть соединение (db/pool) из database/connection.
  *
  * Graceful-деградация: на ошибке ROLLBACK обёрнут в try/catch (соединение могло
  * быть уже убито таймаутом), а release(true) уничтожает соединение вместо

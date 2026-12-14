@@ -1,7 +1,5 @@
 import { eq } from 'drizzle-orm';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
-import { pool } from '../../database/connection';
-import { provisionTenantSchema } from '../../database/tenant-schema.service';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { stations } from '../../database/schema/tenant/stations';
@@ -51,24 +49,6 @@ export async function seedTenantDefaults(tx: TenantTx, tenantId: string): Promis
   }
 
   await tx.insert(orderNumberSeq).values({ tenantId, lastNumber: 0 }).onConflictDoNothing();
-}
-
-/**
- * Провижининг схемы нового тенанта: CREATE SCHEMA + tenant-миграции
- * (одна транзакция соединения). Вызывается после INSERT public.tenants.
- */
-export async function provisionSchema(schemaName: string): Promise<void> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await provisionTenantSchema(client, schemaName);
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
 }
 
 /** Полный цикл: дефолты + outbox tenant.created (в одной транзакции). */

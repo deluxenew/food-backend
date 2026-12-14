@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { PoolClient } from 'pg';
 import { configuration } from '../config/configuration';
 import { Logger } from '@nestjs/common';
+import { pool } from './connection';
 
 const logger = new Logger('tenant-schema');
 
@@ -48,5 +49,25 @@ export async function provisionTenantSchema(client: PoolClient, schemaName: stri
     logger.log(`Схема ${schemaName}: применяю ${file}`);
     await client.query(sql);
     await client.query('INSERT INTO schema_migrations (name) VALUES ($1)', [file]);
+  }
+}
+
+/**
+ * Провижининг схемы нового тенанта: BEGIN + CREATE SCHEMA + tenant-миграции
+ * + COMMIT в одной транзакции соединения. Вызывается после INSERT public.tenants
+ * (tenants.service / scripts/create-tenant). Файл не импортирует тенант-схемы —
+ * правило 5 (boundaries.spec.ts) не нарушается.
+ */
+export async function provisionSchema(schemaName: string): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await provisionTenantSchema(client, schemaName);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
   }
 }

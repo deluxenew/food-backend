@@ -5,10 +5,7 @@ import { orders } from '../../database/schema/tenant/orders';
 import { orderItems } from '../../database/schema/tenant/order-items';
 import { orderStatsDaily } from '../../database/schema/tenant/order-stats-daily';
 import { adStatsDaily } from '../../database/schema/tenant/ad-stats-daily';
-import { db } from '../../database/connection';
-import { tenants } from '../../database/schema/public/tenants';
-import { adImpressions } from '../../database/schema/public/ad-impressions';
-import { adClicks } from '../../database/schema/public/ad-clicks';
+import { fetchAdCampaignDayStats, listAllTenants } from './public-stats';
 import { kopecksToRubbles } from '../../common/money/money';
 
 export interface DailyStats {
@@ -31,6 +28,9 @@ export class AnalyticsService {
     const dayStr = day.toISOString().slice(0, 10);
     const dayStart = new Date(`${dayStr}T00:00:00.000Z`);
     const dayEnd = new Date(`${dayStr}T23:59:59.999Z`);
+
+    // Рекламные данные public-платформы — читаем из платформенной БД вне tx тенанта.
+    const adRows = await fetchAdCampaignDayStats(tenantId, dayStart, dayEnd);
 
     await withTenantTx(tenantId, async (tx) => {
       const [agg] = await tx
@@ -85,45 +85,21 @@ export class AnalyticsService {
             updatedAt: new Date(),
           },
         });
+
+      // ad_stats_daily — тенантовая таблица: запись через withTenantTx
+      // (search_path = схема тенанта). Раньше строки писались через публичный db
+      // без search_path — нарушение арх-правила 5 (и рантайм-ошибка: таблицы в
+      // public-схеме нет).
+      for (const row of adRows) {
+        await tx
+          .insert(adStatsDaily)
+          .values({ tenantId, date: dayStr, campaignId: row.campaignId, impressions: row.impressions, clicks: row.clicks, ctr: row.ctr, updatedAt: new Date() })
+          .onConflictDoUpdate({
+            target: [adStatsDaily.tenantId, adStatsDaily.date, adStatsDaily.campaignId],
+            set: { impressions: row.impressions, clicks: row.clicks, ctr: row.ctr, updatedAt: new Date() },
+          });
+      }
     });
-
-    await this.aggregateAdDay(tenantId, dayStr, dayStart, dayEnd);
-  }
-
-  /** Агрегация рекламных показов/кликов за день (public-таблицы → tenant-строка). */
-  private async aggregateAdDay(tenantId: string, dayStr: string, dayStart: Date, dayEnd: Date): Promise<void> {
-    const campaignRows = await db
-      .select({
-        campaignId: adImpressions.campaignId,
-        impressions: count(),
-      })
-      .from(adImpressions)
-      .where(and(eq(adImpressions.tenantId, tenantId), gte(adImpressions.createdAt, dayStart), lt(adImpressions.createdAt, dayEnd)))
-      .groupBy(adImpressions.campaignId);
-
-    for (const row of campaignRows) {
-      const [clickRow] = await db
-        .select({ clicks: count() })
-        .from(adClicks)
-        .where(
-          and(
-            eq(adClicks.tenantId, tenantId),
-            eq(adClicks.campaignId, row.campaignId),
-            gte(adClicks.createdAt, dayStart),
-            lt(adClicks.createdAt, dayEnd),
-          ),
-        );
-      const clicks = clickRow?.clicks ?? 0;
-      const ctr = row.impressions > 0 ? Number(((clicks / row.impressions) * 100).toFixed(2)) : 0;
-
-      await db
-        .insert(adStatsDaily)
-        .values({ tenantId, date: dayStr, campaignId: row.campaignId, impressions: row.impressions, clicks, ctr, updatedAt: new Date() })
-        .onConflictDoUpdate({
-          target: [adStatsDaily.tenantId, adStatsDaily.date, adStatsDaily.campaignId],
-          set: { impressions: row.impressions, clicks, ctr, updatedAt: new Date() },
-        });
-    }
   }
 
   /** История агрегатов точки (персонал). */
@@ -149,7 +125,7 @@ export class AnalyticsService {
 
   /** Платформа: история по всем тенантам (SUPER_ADMIN). */
   async platformSummary() {
-    const tenantRows = await db.select({ id: tenants.id, slug: tenants.slug }).from(tenants);
+    const tenantRows = await listAllTenants();
     const out: { tenantId: string; slug: string; stats: DailyStats[] }[] = [];
     for (const t of tenantRows) {
       out.push({ tenantId: t.id, slug: t.slug, stats: await this.history(t.id, 7) });

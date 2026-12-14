@@ -1,13 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { eq } from 'drizzle-orm';
 import { db } from '../../database/connection';
-import { withTenantTx } from '../../database/with-tenant-tx';
-import { customers } from '../../database/schema/tenant/customers';
 import { tenants } from '../../database/schema/public/tenants';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { PasswordService } from './password.service';
 import { TokensService, type AuthUser, type TokenMeta } from './tokens.service';
 import { UsersRepository, type UserRow } from './users.repository';
+import { upsertCustomerCard } from './customer-card';
 import { TenantsService } from '../tenants/tenants.service';
 import type { CustomerDto, CustomerRegisterDto, LoginDto, RegisterDto, TokenPairResponse, UserResponse } from './dto/auth.dto';
 
@@ -105,15 +104,7 @@ export class AuthService {
     }
 
     // Карточка клиента в тенантовой схеме (upsert по tenant+phone).
-    await withTenantTx(tenant.id, async (tx) => {
-      await tx
-        .insert(customers)
-        .values({ tenantId: tenant.id, name: dto.name, phone, email: dto.email ?? null })
-        .onConflictDoUpdate({
-          target: [customers.tenantId, customers.phone],
-          set: { name: dto.name, email: dto.email ?? null, updatedAt: new Date() },
-        });
-    });
+    await upsertCustomerCard(tenant.id, { name: dto.name, phone, email: dto.email ?? null });
 
     await this.users.touchLogin(user.id);
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);
@@ -159,15 +150,7 @@ export class AuthService {
     });
 
     // Карточка клиента в тенантовой схеме (upsert по tenant+phone).
-    await withTenantTx(tenant.id, async (tx) => {
-      await tx
-        .insert(customers)
-        .values({ tenantId: tenant.id, name: dto.name, phone, email })
-        .onConflictDoUpdate({
-          target: [customers.tenantId, customers.phone],
-          set: { name: dto.name, email, updatedAt: new Date() },
-        });
-    });
+    await upsertCustomerCard(tenant.id, { name: dto.name, phone, email });
 
     await this.users.touchLogin(user.id);
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);

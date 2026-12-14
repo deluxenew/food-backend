@@ -1,14 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { and, desc, eq } from 'drizzle-orm';
 import { withTenantTx } from '../../database/with-tenant-tx';
-import { db } from '../../database/connection';
-import { tenants } from '../../database/schema/public/tenants';
 import { payments } from '../../database/schema/tenant/payments';
 import { orders } from '../../database/schema/tenant/orders';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { kopecksToRubbles } from '../../common/money/money';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import { configuration } from '../../config/configuration';
+import { listActiveTenantIds } from './public-tenants';
 import { MockPaymentProvider } from './providers/mock.provider';
 import { YooKassaProvider, CloudPaymentsProvider } from './providers/real.providers';
 import type { PaymentProvider } from './providers/payment-provider';
@@ -169,12 +168,12 @@ export class PaymentsService {
    * providerPaymentId уникален по своей природе — коллизия исключена.
    */
   async handleWebhookByProviderId(providerPaymentId: string, status: 'succeeded' | 'failed'): Promise<PaymentResponse> {
-    const tenantRows = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.status, 'ACTIVE'));
-    for (const tenant of tenantRows) {
-      const found = await withTenantTx(tenant.id, async (tx) =>
+    const tenantIds = await listActiveTenantIds();
+    for (const tenantId of tenantIds) {
+      const found = await withTenantTx(tenantId, async (tx) =>
         tx.select({ id: payments.id }).from(payments).where(eq(payments.providerPaymentId, providerPaymentId)).limit(1),
       );
-      if (found[0]) return this.handleWebhook(tenant.id, providerPaymentId, status);
+      if (found[0]) return this.handleWebhook(tenantId, providerPaymentId, status);
     }
     throw new AppError(ErrorCode.NOT_FOUND, 'Платёж не найден');
   }

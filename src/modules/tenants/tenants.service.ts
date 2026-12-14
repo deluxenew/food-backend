@@ -1,9 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { and, count, desc, eq, gte, ne, sum } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { db } from '../../database/connection';
-import { withTenantTx } from '../../database/with-tenant-tx';
-import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
-import { orders } from '../../database/schema/tenant/orders';
+import { provisionSchema } from '../../database/tenant-schema.service';
 import { subscriptions } from '../../database/schema/public/subscriptions';
 import { auditLogs } from '../../database/schema/public/audit-logs';
 import { tenants, users } from '../../database/schema/public/index';
@@ -13,7 +11,14 @@ import { writeOutboxEvent } from '../outbox/outbox.service';
 import { hashPassword } from '../../common/security/password';
 import { randomBytes } from 'node:crypto';
 import { TenantsRepository, mapTenant, type TenantRow } from './tenants.repository';
-import { provisionSchema, finalizeProvisioning, schemaNameForSlug } from './tenant-defaults.service';
+import { finalizeProvisioning, schemaNameForSlug } from './tenant-defaults.service';
+import {
+  ordersStats30d as computeOrdersStats30d,
+  getTenantSettings,
+  updateTenantSettings,
+  type SettingsResponse,
+  type TenantStats30d,
+} from './tenant-data';
 import type { RegisterDto } from '../auth/dto/auth.dto';
 
 /** Тарифы подписок (копейки/месяц). */
@@ -23,26 +28,6 @@ export const PLAN_PRICES: Record<string, number> = {
   BUSINESS: 249_000,
   PREMIUM: 499_000,
 };
-
-export interface SettingsResponse {
-  logoUrl: string | null;
-  colors: Record<string, string>;
-  workingHours: Record<string, unknown>;
-  deliveryZone: unknown;
-  deliveryBaseFeeKopecks: number;
-  deliveryPerKmKopecks: number;
-  minOrderKopecks: number;
-  currency: string;
-  timezone: string;
-  acceptsOrders: boolean;
-}
-
-/** Статистика заказов точки за последние 30 дней (исключая отменённые). */
-export interface TenantStats30d {
-  ordersCount30d: number;
-  /** Сумма рублей в строковом виде ("750.00") — контракт денег. */
-  revenue30d: string;
-}
 
 @Injectable()
 export class TenantsService {
@@ -139,28 +124,9 @@ export class TenantsService {
     // (установленный паттерн кросс-тенантного доступа, см. platformSummary).
     const withStats: (TenantRow & TenantStats30d)[] = [];
     for (const t of items) {
-      withStats.push({ ...t, ...(await this.ordersStats30d(t.id)) });
+      withStats.push({ ...t, ...(await computeOrdersStats30d(t.id)) });
     }
     return { items: withStats, total };
-  }
-
-  /**
-   * Живая агрегация заказов за последние 30 дней (без CANCELLED) по tenant-схеме.
-   * Считается по orders, а не из ночных агрегатов order_stats_daily — данные
-   * актуальны всегда, включая заказы текущего дня.
-   */
-  async ordersStats30d(tenantId: string): Promise<TenantStats30d> {
-    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const [agg] = await withTenantTx(tenantId, async (tx) =>
-      tx
-        .select({ orderCount: count(), revenueKopecks: sum(orders.totalKopecks) })
-        .from(orders)
-        .where(and(eq(orders.tenantId, tenantId), gte(orders.createdAt, since), ne(orders.status, 'CANCELLED'))),
-    );
-    return {
-      ordersCount30d: agg?.orderCount ?? 0,
-      revenue30d: kopecksToRubbles(Number(agg?.revenueKopecks ?? 0)),
-    };
   }
 
   async getById(id: string): Promise<TenantRow> {
@@ -235,45 +201,13 @@ export class TenantsService {
     };
   }
 
+  /** Настройки точки: тенант-схема — доступ в tenant-data.ts (арх-правило 5). */
   async getSettings(tenantId: string): Promise<SettingsResponse> {
-    return withTenantTx(tenantId, async (tx) => {
-      const rows = await tx.select().from(tenantSettings).where(eq(tenantSettings.tenantId, tenantId)).limit(1);
-      const settings = rows[0];
-      if (!settings) {
-        throw new AppError(ErrorCode.NOT_FOUND, 'Настройки тенанта не найдены');
-      }
-      return toSettingsResponse(settings);
-    });
+    return getTenantSettings(tenantId);
   }
 
   async updateSettings(tenantId: string, patch: Partial<SettingsResponse>): Promise<SettingsResponse> {
-    return withTenantTx(tenantId, async (tx) => {
-      const rows = await tx
-        .update(tenantSettings)
-        .set({
-          logoUrl: patch.logoUrl,
-          colors: patch.colors,
-          workingHours: patch.workingHours,
-          deliveryZone: patch.deliveryZone as never,
-          deliveryBaseFeeKopecks: patch.deliveryBaseFeeKopecks,
-          deliveryPerKmKopecks: patch.deliveryPerKmKopecks,
-          minOrderKopecks: patch.minOrderKopecks,
-          acceptsOrders: patch.acceptsOrders,
-          updatedAt: new Date(),
-        })
-        .where(eq(tenantSettings.tenantId, tenantId))
-        .returning();
-      const settings = rows[0];
-      if (!settings) throw new AppError(ErrorCode.NOT_FOUND, 'Настройки тенанта не найдены');
-      await writeOutboxEvent(tx, {
-        eventType: 'tenant.settings_updated',
-        aggregateType: 'tenant',
-        aggregateId: tenantId,
-        tenantId,
-        payload: { v: 1, tenantId },
-      });
-      return toSettingsResponse(settings);
-    });
+    return updateTenantSettings(tenantId, patch);
   }
 
   /** Платформенный журнал аудита (SUPER_ADMIN). */
@@ -345,19 +279,4 @@ export class TenantsService {
       payload,
     });
   }
-}
-
-function toSettingsResponse(settings: typeof tenantSettings.$inferSelect): SettingsResponse {
-  return {
-    logoUrl: settings.logoUrl,
-    colors: (settings.colors ?? {}) as Record<string, string>,
-    workingHours: (settings.workingHours ?? {}) as Record<string, unknown>,
-    deliveryZone: settings.deliveryZone,
-    deliveryBaseFeeKopecks: settings.deliveryBaseFeeKopecks,
-    deliveryPerKmKopecks: settings.deliveryPerKmKopecks,
-    minOrderKopecks: settings.minOrderKopecks,
-    currency: settings.currency,
-    timezone: settings.timezone,
-    acceptsOrders: settings.acceptsOrders,
-  };
 }
