@@ -709,6 +709,19 @@ async function seedPublicData(): Promise<void> {
   }
 
   // Глобальная рекламная кампания "My Home 3D" (tenant_id NULL → всем тенантам).
+  // Креатив ведёт на ВНЕШНИЙ продукт (абсолютный ctaUrl из MY_HOME_3D_URL),
+  // не на /menu. Идемпотентно: повторный seed обновляет creatives кампании
+  // (у adCreatives нет unique на (campaignId,title) — апдейт существующих строк).
+  const creative = {
+    title: 'My Home 3D — спроектируй свой дом в 3D',
+    description: 'Планировка, электрика по ПУЭ/ГОСТ, path tracing визуализация. Бесплатно в браузере.',
+    imageUrl: null,
+    ctaText: 'Открыть 3D-проект',
+    // Пустое/не заданное значение → дефолт (|| покрывает и undefined и ''
+    // из «MY_HOME_3D_URL=» в .env; чистый ?? не покрыл бы пустую строку).
+    ctaUrl: process.env.MY_HOME_3D_URL?.trim() || 'https://myhome3d.ru',
+    sortOrder: 0,
+  };
   const existingCampaign = await db.select({ id: adCampaigns.id }).from(adCampaigns).where(eq(adCampaigns.name, 'My Home 3D')).limit(1);
   if (existingCampaign.length === 0) {
     const [campaign] = await db
@@ -725,15 +738,14 @@ async function seedPublicData(): Promise<void> {
         priority: 10,
       })
       .returning({ id: adCampaigns.id });
-    await db.insert(adCreatives).values({
-      campaignId: campaign!.id,
-      title: 'My Home 3D — домашняя шаурма',
-      description: 'Закажи любимую шаурму домой. Доставка за 30 минут.',
-      imageUrl: 'https://cdn.example.local/ads/my-home-3d.png',
-      ctaText: 'Заказать',
-      ctaUrl: '/menu',
-      sortOrder: 0,
-    });
+    await db.insert(adCreatives).values({ campaignId: campaign!.id, ...creative });
+  } else {
+    // Кампания есть — обновляем креативы под контракт (title/description/CTA).
+    const campaignId = existingCampaign[0]!.id;
+    await db
+      .update(adCreatives)
+      .set(creative)
+      .where(eq(adCreatives.campaignId, campaignId));
   }
 }
 

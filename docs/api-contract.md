@@ -283,6 +283,9 @@ orders/queueItems (deadlock-free порядок локов).
 Платформа (`/platform/ads`, SUPER_ADMIN): `GET /`, `POST /`, `PUT /:id`, `POST /:id/creatives`.
 Тенант (`/tenant/ads`, TENANT_OWNER/MANAGER, фича `ads`): `GET /` — креативы тенанта.
 Кампании хранятся в `public`-схеме; `tenantId = null` — глобальная кампания.
+Глобальная кампания «My Home 3D» ведёт на **внешний продукт** (D): `ctaUrl` —
+абсолютный URL (`MY_HOME_3D_URL`, дефолт `https://myhome3d.ru`), НЕ `/menu`;
+`imageUrl = null`. Креативы кампании идемпотентно обновляются при повторном seed.
 
 ### Платформа — `/platform/tenants` (SUPER_ADMIN)
 
