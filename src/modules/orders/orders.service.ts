@@ -23,6 +23,7 @@ import { writeOutboxEvent } from '../outbox/outbox.service';
 import { assertTransition, timestampFieldFor, type OrderStatus } from './order-state-machine';
 import { calculatePricing } from './pricing.service';
 import { normalizeCustomerPhone, resolveCustomerNameForInsert } from './customer-name';
+import { isWithinWorkingHours, parseWorkingHours } from './working-hours';
 import type { CancelOrderDto, CreateOrderDto, OrderListQuery } from './dto/orders.dto';
 
 type OrderRow = typeof orders.$inferSelect;
@@ -71,6 +72,17 @@ export class OrdersService {
       if (!settings) throw new AppError(ErrorCode.NOT_FOUND, 'Настройки точки не найдены');
       if (!settings.acceptsOrders) {
         throw new AppError(ErrorCode.ORDER_NOT_AVAILABLE, 'Точка временно не принимает заказы');
+      }
+
+      // Рабочие часы (Раздел 5): вне часов точка не принимает заказы.
+      // Часы НЕ в формате массива окон → круглосуточно (сиды — dict-формат,
+      // см. src/modules/orders/working-hours.ts).
+      const hours = parseWorkingHours(settings.workingHours);
+      if (hours && !isWithinWorkingHours(hours, settings.timezone, new Date())) {
+        throw new AppError(ErrorCode.ORDER_NOT_AVAILABLE, 'Точка не принимает заказы вне рабочих часов', {
+          timezone: settings.timezone,
+          workingHours: hours,
+        });
       }
 
       const productIds = [...new Set(dto.items.map((i) => i.productId))];
