@@ -5,8 +5,8 @@
  *
  * Проверяем:
  *  T1 — advance через все станции переводит заказ COOKING → READY (version+1);
- *       гость /client получает проекцию order:ready, outbox содержит ровно
- *       одно queue.order_ready по заказу;
+ *       гость /client получает проекцию order:ready И order:status_changed{to:READY},
+ *       outbox содержит ровно одно queue.order_ready по заказу;
  *  T2 — каждый advance пишет queue.updated (в той же транзакции), а последний
  *       (закрывающий позицию) — ещё и order.status_changed (to READY) +
  *       queue.order_ready;
@@ -47,6 +47,14 @@ interface OrderReadyPayload {
   orderId: string;
   orderNumber: number;
   /** Курсор resync (sequence строки outbox). */
+  sequence: number;
+}
+
+interface StatusChangedPayload {
+  orderId: string;
+  orderNumber: number;
+  from: string;
+  to: string;
   sequence: number;
 }
 
@@ -94,6 +102,26 @@ function once<T>(socket: Socket, event: string, timeoutMs = 10_000): Promise<T> 
       clearTimeout(timer);
       resolve(data);
     });
+  });
+}
+
+/**
+ * Ожидание события с predicate: дренаж outbox может доставить клиенту СТАРЫЕ
+ * события заказа (backlog drained после входа в комнату) — ждём нужное,
+ * пропуская неподходящие.
+ */
+function onceMatching<T>(socket: Socket, event: string, predicate: (payload: T) => boolean, timeoutMs = 10_000): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const handler = (data: T) => {
+      if (!predicate(data)) return;
+      clearTimeout(timer);
+      resolve(data);
+    };
+    const timer = setTimeout(() => {
+      socket.off(event, handler);
+      reject(new Error(`Таймаут ожидания события ${event}`));
+    }, timeoutMs);
+    socket.on(event, handler);
   });
 }
 
@@ -201,6 +229,12 @@ describe('очередь → READY после кухни (e2e)', () => {
       orderToken: order.customerAccessToken ?? '',
     });
 
+    // Слушатели регистрируются ДО advance: дренаж outbox может доставить READY
+    // раньше HTTP-ответа последнего advance. Дренаж же может принести и СТАРЫЕ
+    // status_changed (CONFIRMED/COOKING) — ждём именно то:READY через predicate.
+    const readyPromise = once<OrderReadyPayload>(guest, 'order:ready');
+    const statusPromise = onceMatching<StatusChangedPayload>(guest, 'order:status_changed', (p) => p.to === 'READY');
+
     // Станции демо-тенанта: Гриль → Сборка → Упаковка. Первый advance назначает
     // первую станцию, последний закрывает позицию → READY. Ограничитель 10.
     let current = await getOrder(order.id);
@@ -217,12 +251,16 @@ describe('очередь → READY после кухни (e2e)', () => {
     // CONFIRMED(+1) + COOKING(+1) + READY(+1) = version + 3 от создания.
     expect(current.version).toBe(order.version + 3);
 
-    // Проекция queue.order_ready дошла до гостя (дренаж outbox — до 1 с + бэклог).
-    const ready = await once<OrderReadyPayload>(guest, 'order:ready');
+    // Клиентский сокет получил ОБА события финального advance: проекцию
+    // queue.order_ready (order:ready) и смену статуса (order:status_changed{to:READY}).
+    const [ready, statusChanged] = await Promise.all([readyPromise, statusPromise]);
     expect(ready).toEqual(
       expect.objectContaining({ orderId: order.id, orderNumber: order.orderNumber }),
     );
     expect(typeof ready.sequence).toBe('number');
+    expect(statusChanged).toEqual(
+      expect.objectContaining({ orderId: order.id, from: 'COOKING', to: 'READY' }),
+    );
 
     // Outbox: ровно одно queue.order_ready по заказу (пишет только финальный
     // advance, в той же транзакции, что и статус READY).
