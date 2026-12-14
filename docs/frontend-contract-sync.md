@@ -19,12 +19,12 @@
 | 8 | Рабочие часы точки (422 вне часов) | `api-contract.md` «Заказы»; `working-hours.ts` | — (новый код ошибки) | backend- сторона готова; frontend отображает `ORDER_NOT_AVAILABLE` |
 | 9 | Защита имени клиента (повторный заказ не переписывает имя) | `customer-name.ts` (4.2) | — | backend- сторона; контракта наружу нет (имя в ответе = сохранённое) |
 | 10 | Очередь: `GET /tenant/queue`, продвигание станций; READY после кухни | `api-contract.md` «Очередь»; `queue.service.ts` (P1) | `endpoints/queue.ts` | синхронизировано |
-| 11 | Realtime-события и heartbeat `{seq}`/`{seq}`-ack | `realtime.md` (P0/P3) | socket-клиент | см. раздел «Realtime» ниже |
+| 11 | Realtime-события и heartbeat `{seq}`/`{seq}`-ack | `realtime.md` (P0/P3) | `stores/realtime.ts` + `plugins/realtime.client.ts` | синхронизировано: socket-слой (этап 2), consumers — трекинг заказа, очередь кухни, новые заказы (этап 3) |
 | 12 | Деньги: строки «250.00» (копейки bigint внутри) | `api-contract.md` «Деньги» | money-утилиты frontend | синхронизировано |
 | 13 | Роли и доступ (`STAFF_ROLES`, CUSTOMER, SUPER_ADMIN) | `api-contract.md` «Роли» | RBAC frontend (`docs/rbac.md`) | синхронизировано |
 | 14 | План-фичи: `402 PLAN_FEATURE_REQUIRED` | `api-contract.md` «План-фичи» | гейты frontend | синхронизировано |
-| 15 | Resync после разрыва: `sync:resume` | `realtime.md` | socket-клиент | scope у `/client` — только подписанные заказы (проекция) |
-| 16 | Платформенный список: статистика 30d (`ordersCount30d`, `revenue30d`) | `api-contract.md` «Платформа — /platform/tenants» | `mappers.ts` (`mapTenantSummary`) | backend готов (живая агрегация, только добавление полей); frontend-потребитель — следующий этап (сейчас хардкод 0) |
+| 15 | Resync после разрыва: `sync:resume` | `realtime.md` | курсор sequence в `stores/realtime.ts` (localStorage) | синхронизировано: live-пayload'ы несут `sequence`, resume после реконнекта; scope у `/client` — только подписанные заказы (проекция) |
+| 16 | Платформенный список: статистика 30d (`ordersCount30d`, `revenue30d`) | `api-contract.md` «Платформа — /platform/tenants» | `mappers.ts` (`mapTenantSummary`) | синхронизировано: backend отдаёт живую агрегацию, frontend маппит (revenue — строка рублей → копейки) |
 
 ## Идемпотентность `POST /orders` (P2, точная семантика)
 
