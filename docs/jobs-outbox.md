@@ -9,16 +9,26 @@
 (`withTenantTx`). Никаких «событие отправился, а транзакция откатилась».
 
 **Диспетчер** (`src/modules/outbox/outbox-dispatcher.ts`): `setInterval` каждые 1 с, батч 100,
-`SELECT ... WHERE dispatched_at IS NULL ORDER BY sequence LIMIT 100 FOR UPDATE SKIP LOCKED`.
-На каждое событие:
+`SELECT ... WHERE dispatched_at IS NULL ORDER BY sequence LIMIT 100`. Весь драйн — в **одной
+транзакции** с `pg_try_advisory_xact_lock(420001::bigint)`: из нескольких инстансов приложения
+драйнит только один, инстанс-конкурент пропускает проход без блокировки. На каждое событие:
 
-1. socket-рассылка: имя = `eventType` с `.`→`:` (`order.created` → `order:created`) в комнаты
-   `tenant:{id}` (staff) и `platform` (для платформенных событий);
+1. socket-маршрутизация (таблица получателей — `docs/realtime.md`):
+   - `/staff` (комната `tenant:{id}`) — полный payload;
+   - `/client` (комната `order:{orderId}`) — только проекции whitelist; `queue.updated`
+     раскладывается fan-out'ом по `positions[]` → `order:queue_position` (не зависит от
+     orderId строки: aggregateId queue-события — тенант);
+   - `/platform` (комната `platform`) — глобальные события (`tenantId IS NULL`);
 2. уведомление по маппингу `NOTIFICATION_MAP`:
    - `order.created` → шаблон `order_created`,
    - `order.status_changed` → `order_status_changed`,
    - `payment.paid` → `payment_paid`;
-   клиент получает notification-job в очередь BullMQ (`notifications`).
+   клиент получает notification-job в очередь BullMQ (`notifications`) с jobId `evt-{id}`
+   (дедупликация повторного драйна; `:` в jobId BullMQ запрещён — от формат `evt:id`).
+
+**Break-on-error**: ошибка события прерывает пачку (head-of-line blocking — осознанный
+трейд-офф): остаток ждёт следующего дренажа, гарантия порядка sequence сохраняется
+(N+1 не обрабатывается раньше успешного N).
 
 После обработки `dispatched_at = now()` — минимум одна доставка (at-least-once);
 клиенты с разрывом связи догоняют события через `sync:resume` (см. realtime.md).
@@ -31,11 +41,29 @@
 |---|---|---|
 | `notifications` | отправка web-push/email/sms по шаблону+каналам | 3 попытки, exponential 2s |
 | `aggregation` | ночная агрегация статистики | 2 попытки, fixed 5s |
+| `cleanup` | ночная очистка истёкших технических строк (public-схема) | без retry (идемпотентные DELETE) |
 
-Repeatable-джоба: `aggregation/nightly`, cron `0 3 * * *` (в таймзоне `PLATFORM_TIMEZONE`).
+Repeatable-джобы: `aggregation/nightly`, cron `0 3 * * *`; `cleanup`, cron `30 4 * * *`
+(в таймзоне `PLATFORM_TIMEZONE`). jobId `nightly-cleanup` — повторная регистрация repeat'а
+не дублирует задачу.
 
 **Воркер — отдельный процесс** (`src/worker.ts`, `node dist/worker.js`): JobsModule **не** входит
 в AppModule, чтобы API-процесс не выполнял джобы. В docker-compose это сервис `worker`.
+
+## Cleanup (`src/jobs/cleanup-job.ts`)
+
+Ночная очистка истёкших технических строк (public-схема), cron `30 4 * * *`:
+
+| Таблица | Что удаляется | Retention |
+|---|---|---|
+| `idempotency_keys` | записи с истёкшим `expiresAt` (TTL 24 ч) | 24 ч — сюда же попадают брошенные «в процессе» ключи после TTL |
+| `refresh_tokens` | истёкшие ИЛИ отозванные/ротированные старше 30 дней | 30 дней после истечения/отзыва (окно аудита) |
+| `password_reset_tokens` | использованные ИЛИ истёкшие старше 1 дня | 1 день |
+| `outbox_events` | обработанные (`dispatchedAt IS NOT NULL`) старше 7 дней | 7 дней (окно `sync:resume`) |
+
+Каждый DELETE атомарен; таблицы независимы — общая транзакция не нужна. Результат — счётчики
+по таблицам (`CleanupResult`), логируются процессором. В e2e cleanup не запускается
+(cron не ждём) — поведение проверяется юнит-логикой и TTL-семантикой ключей.
 
 ## Каналы уведомлений
 

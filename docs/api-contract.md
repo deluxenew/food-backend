@@ -41,7 +41,13 @@
 ### Авторизация
 
 - `Authorization: Bearer <accessToken>` — JWT, TTL 15 мин (`JWT_ACCESS_TTL`).
-- Refresh — opaque-токен (sha256-хэш в БД), ротация семьи; повторное использование отозванного → `401 TOKEN_REUSED`.
+- Refresh — opaque-токен (sha256-хэш в БД), ротация семьи. Ротация **атомарная**
+  (claim-ом `UPDATE ... WHERE revokedAt IS NULL RETURNING`), исходы повторного запроса:
+  - токен уже заменён конкурентом (race-проигравший) → `401 TOKEN_INVALID`, семья НЕ гасится
+    (достаточно одного тихого ретрая);
+  - токен погашен и не заменён (reuse/украденный) → `401 TOKEN_REUSED` + отзыв всей семьи;
+  - неактивный/истёкший/отсутствующий → `401 TOKEN_INVALID`.
+- `POST /auth/logout` — отзыв refresh-токена.
 - Гость: `POST /auth/customer-entry` (телефон + имя, тенант через `?tenant=slug`) → access+refresh для роли `CUSTOMER`.
 - Гостевой просмотр заказа: `GET /orders/:id?token=<customerAccessToken>` (токен возвращается при создании заказа).
 
@@ -51,8 +57,18 @@
 
 ### Идемпотентность
 
-Заголовок `Idempotency-Key` (uuid) обязателен для `POST /orders`; опционален для `POST /payments`.
-Повтор с тем же ключом и тем же телом → кэшированный ответ; тело отличается → `409 IDEMPOTENCY_CONFLICT`.
+Заголовок `Idempotency-Key` (≤128 символов, uuid) обязателен для `POST /orders`; опционален для `POST /payments`.
+Ключ связывается с хэшем тела запроса; ответ сохраняется после успешной обработки:
+
+| Сценарий | Ответ |
+|---|---|
+| Первый запрос | 201, ответ сохраняется (`responseStatus`+`responseBody`) |
+| Повтор: тот же ключ + то же тело | replay сохранённого ответа (тот же статус и тело; хендлер не выполняется) |
+| Повтор: тот же ключ + другое тело | `409 IDEMPOTENCY_CONFLICT` |
+| Параллельный дубль (первый в процессе, `responseStatus IS NULL`) | `409 CONFLICT` «уже обрабатывается» |
+| Ошибка хендлера (нелинейный 4xx/5xx) | ключ освобождается: ретрай повторяет исходную ошибку |
+
+TTL ключей — 24 ч; брошенный «в процессе» запрос освобождается ночной cleanup-джобой.
 
 ### Деньги
 
@@ -96,10 +112,15 @@
 |---|---|---|---|
 | POST | `/auth/login` | public | email+пароль → `{accessToken, refreshToken, user}` |
 | POST | `/auth/register` | public | регистрация staff-пользователя тенанта |
-| POST | `/auth/refresh` | public | refresh → новая пара (ротация семьи) |
-| POST | `/auth/logout` | public | отзыв refresh-токена |
+| POST | `/auth/refresh` | public | refresh → новая пара (ротация семьи; исходы — см. «Авторизация») |
+| POST | `/auth/logout` | public | отзыв refresh-токена; тело `{refreshToken}`, ответ — **201 с пустым телом** |
 | GET | `/auth/me` | auth | текущий пользователь |
 | POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов роли CUSTOMER |
+| POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
+| POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
+| POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |
+
+Все POST-маршруты отвечают **201** (дефолт Nest) — включая logout (пустое тело) и refresh.
 
 ### Меню
 
@@ -133,7 +154,18 @@
 | PATCH | `/orders/:id/status` | STAFF_ROLES | переход состояния (машина состояний) |
 | POST | `/orders/:id/cancel` | STAFF_ROLES | отмена с причиной |
 
-Машина состояний: `CREATED → CONFIRMED → COOKING → READY → DELIVERING → COMPLETED`, `CANCELLED` из любого не-terminus. Недопустимый переход → `409 ORDER_INVALID_TRANSITION`.
+Машина состояний: `CREATED → CONFIRMED → COOKING → READY → DELIVERING → COMPLETED`, `CANCELLED` из любого не-terminus. Недопустимый переход → `409 ORDER_INVALID_TRANSITION`; расхождение `version` → `409 ORDER_VERSION_CONFLICT`.
+
+Дополнительные проверки создания (`POST /orders`):
+
+- **Рабочие часы точки**: если `workingHours` задан в формате массива окон
+  (`[{day, open, close}]`, день mon..sun, время 'HH:MM', ночное окно close≤open — переход
+  через полночь), заказ вне часов → `422 ORDER_NOT_AVAILABLE` «Точка не принимает заказы вне
+  рабочих часов». Часы берутся в таймзоне точки (`settings.timezone`), не серверные.
+  Not-array/пустой расписание → круглосуточно (сиды пишут dict-формат — они круглосуточны).
+- **Защита имени клиента**: имя фиксируется только при первой записи клиента по телефону
+  (`ON CONFLICT DO NOTHING`); повторный заказ с тем же телефоном имя НЕ переписывает.
+  Ответ `customerName` — всегда сохранённое (первое) имя.
 
 ### Платежи — `/payments`
 
@@ -181,8 +213,14 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 |---|---|---|
 | GET | `/tenant/queue` | очередь заказов (station-борд) |
 | POST | `/tenant/queue/recompute` | пересчёт позиций очереди |
-| POST | `/tenant/queue/:orderId/advance` | сдвинуть заказ вперёд |
+| POST | `/tenant/queue/:orderId/advance` | продвинуть заказ по станциям |
 | POST | `/tenant/queue/:orderId/complete` | завершить позицию |
+
+Sequencing: заказ входит в очередь на `CONFIRMED`; `COOKING` фиксирует `startedAt`.
+Позиция закрывается после последней станции: если заказ в `COOKING` — авто-переход
+**`COOKING → READY`** (readyAt, version+1, outbox `order.status_changed`); при прочих
+статусах позиция закрывается lenient (статус не меняется). Все мутации очереди и статусов
+берут tenant-лок очереди ПЕРЕД строками orders/queueItems (deadlock-free порядок локов).
 
 ### Настройки тенанта — `/tenant/settings`
 
@@ -191,6 +229,11 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 | GET | `/tenant/info` | **public** | публичная инфа о точке для витрины: имя/статус/план/телефон + настройки (logo, colors, hours, зона, тарифы) |
 | GET | `/tenant/settings` | auth (участник) | настройки точки |
 | PATCH | `/tenant/settings` | TENANT_OWNER, MANAGER | патч настроек (логотип, часы, зона, тарифы) |
+
+`workingHours` — jsonb; контракт чтения/проверки часов — **массив окон**
+`[{ "day": "mon", "open": "10:00", "close": "23:00" }, ...]` (день mon..sun, 'HH:MM',
+несколько окон на день допустимы, close≤open — ночное окно через полночь).
+Не-массив/пустой/все записи невалидны → расписание отсутствует → точка круглосуточна.
 
 ### Аналитика
 

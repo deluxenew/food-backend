@@ -1,61 +1,119 @@
 # Realtime (socket.io)
 
-## Namespaces
+## Namespaces и изоляция (P0)
 
-| Namespace | Кто подключается | Комнаты |
-|---|---|---|
-| `/client` | гости/клиенты | `tenant:{tenantId}`, при входе гостя — личная комната |
-| `/staff` | TENANT_OWNER/MANAGER/STAFF/COURIER | `tenant:{tenantId}` |
-| `/platform` | SUPER_ADMIN | `platform` |
+| Namespace | Кто подключается | Handshake `auth` | Комнаты |
+|---|---|---|---|
+| `/client` | гости и клиенты (роль `CUSTOMER` или гость) | `{ token }` (CUSTOMER-JWT) **или** `{ tenantSlug, orderId?, orderToken? }` | `user:{userId}`, `order:{orderId}` — **`tenant:{id}` ЗАПРЕЩЕНА** |
+| `/staff` | `TENANT_OWNER/MANAGER/STAFF/COURIER` | `{ token }` (staff-JWT) | `tenant:{tenantId}`, `user:{userId}` |
+| `/platform` | `SUPER_ADMIN` | `{ token }` | `platform` |
 
-Аутентификация — тот же JWT (`Authorization: Bearer` при handshake). Невалидный токен →
-`error:auth`, отказ соединения. `platform` принимает только SUPER_ADMIN.
+Правила изоляции:
 
-## Heartbeat (application-level)
+- **`/client` не входит в `tenant:{id}`** — гость по одному `tenantSlug` не получает события
+  чужих заказов. События заказа приходят только в комнаты `order:{orderId}`, а вход в комнату
+  требует доказательства владения: `orderToken` (из ответа создания заказа) либо
+  CUSTOMER-JWT, у которого `customer_id` заказа совпадает.
+- Персональный staff-JWT на `/client` отклоняется (`error:auth` + disconnect) — персонал только `/staff`.
+- Тенант обязан быть `ACTIVE` (проверка в БД при handshake).
+- Невалидный токен/slug → `error:auth` + отказ соединения.
+- События для `/client` — **только проекции** (whitelist-полей; `customerId` и служебные поля
+  наружу не отдаются, `src/modules/realtime/client-event-projector.ts`).
 
-Сервер каждые **15 с** шлёт `hb:ping {t}`; клиент обязан ответить `hb:ack`.
-**2 пропуска подряд** → `error:heartbeat` + принудительный `disconnect(true)`.
-(Не полагаемся на socket.io ping — он не видит зависшие клиенты.)
+## Ready-gate
+
+`order:subscribe`, `sync:resume` и прочие обработчики регистрируются **синхронно** в начале
+`handleConnection` — до первого `await`. Клиентское событие может прийти раньше, чем завершится
+`authenticate`/`joinRooms` (CONNECT-ack сервер шлёт раньше); обработчик ждёт `ready-gate`
+и читает auth-контекст из него. При провале auth сокет отключается, обработчики молча игнорируют.
+
+## Клиентские события (входящие)
+
+| Событие | Payload | Ответ (ack) | Назначение |
+|---|---|---|---|
+| `hb:ack` | `{ seq }` | — | ответ на `hb:ping` (seq обязателен) |
+| `order:subscribe` | `{ orderId, token }` | `{ ok: true }` / `{ ok: false, code: 'FORBIDDEN' }` | подписка гостя на свой заказ (proof владения) |
+| `order:unsubscribe` | `{ orderId }` | — | отписка от заказа |
+| `sync:resume` | `{ sequence }` | — | resync после разрыва (см. ниже) |
+
+## Heartbeat (P3)
+
+Сервер каждые **15 с** шлёт `hb:ping { seq, t }`, где `seq` — монотонный номер пинга соединения
+(1, 2, 3, …). Клиент обязан ответить `hb:ack { seq }` **с тем же seq**.
+
+- Засчитывается только ack с seq **последнего** пинга; запоздавший ack старого seq игнорируется.
+- **2 пропуска подряд** (два пинга без ack) → `error:heartbeat` + принудительный `disconnect(true)`.
+- Состояние соединения (`lastPingAt`, `lastAckAt`, `missedAcks`, `lastPingSeq`) хранится в
+  `ConnectionRegistry` (наблюдаемость, не бизнес-решения).
+- Логика — класс `HeartbeatMonitor` (`src/modules/realtime/heartbeat.ts`), юнит-тесты на fake timers.
+  (Не полагаемся на socket.io ping — он не видит зависшие клиенты.)
 
 ## resync: `sync:resume`
 
-Клиент отправляет `{ sequence }` — последний видимый sequence. Сервер выбирает из
-`public.outbox_events` все события тенанта **после** этого sequence (лимит 200) и отдаёт
-`sync:events { events: [{sequence, eventType, aggregateType, aggregateId, payload, createdAt}] }`.
-Ошибка → `error:sync`. Это покрывает разрывы связи без потери событий.
+Клиент отправляет `{ sequence }` — последний видимый sequence. Сервер отдаёт
+`sync:events { events: [{ sequence, eventType, aggregateType, aggregateId, payload, createdAt }] }`
+(лимит 200, ASC по sequence; курсор — повторный запрос с последним sequence).
 
-## События (исходящие)
+Scope соединения:
 
-Имя события = `eventType` outbox-строки с точкой, заменённой на двоеточие:
+- `/staff`, `/platform`: события тенанта (`eq(tenantId)`) / глобальные (`tenantId IS NULL`), сырой payload;
+- `/client`: **только подписанные заказы** (`aggregateType='order'`, `aggregateId IN (...)`),
+  payload — проекции; пустой scope (нет подписок) → `events: []` **без похода в БД**;
+- Ошибка выборки → `error:sync`.
 
-| eventType (outbox) | socket event | куда |
+## События (исходящие) и маршрутизация
+
+Имя события = `eventType` outbox-строки с точкой, заменённой на двоеточие. Рассылку делает
+**outbox-диспетчер** (не сервисы напрямую) — гарантия at-least-once: событие уже в БД в той же
+транзакции, что и изменение состояния.
+
+| eventType (outbox) | `/staff` (комната `tenant:{id}`) | `/client` (комната `order:{orderId}`) |
 |---|---|---|
-| `order.created` | `order:created` | `/staff` + `/client` |
-| `order.status_changed` | `order:status_changed` | `/staff` + `/client` |
-| `payment.paid` | `payment:paid` | `/staff` + `/client` |
+| `order.created` | полный payload | проекция `order:created` |
+| `order.status_changed` | полный payload | проекция `order:status_changed` |
+| `payment.paid` | полный payload | проекция `payment:paid` |
+| `queue.updated` | полный payload | fan-out по `positions[]` → `order:queue_position { orderId, position, eta }` |
 
-Рассылку делает **outbox-диспетчер** (не сервисы напрямую) — гарантия at-least-once:
-событие уже в БД в той же транзакции, что и изменение состояния.
+- `queue.updated` НЕ зависит от `orderId` строки (aggregateId — тенант): заказы адресуются
+  через `positions[]` из payload.
+- Проецируются только известные типы; неизвестные eventType на `/client` отбрасываются.
+- Глобальные события (`tenantId IS NULL` — `tenant.*`, `subscription.*`) → `/platform`.
+
+Диспетчер: poll 1 с, батч 100, весь драйн в одной транзакции с
+`pg_try_advisory_xact_lock(420001)` (из инстансов драйнит один); **break-on-error** — остаток
+пачки ждёт следующего дренажа (гарантия порядка sequence; head-of-line blocking — осознанный
+трейд-офф). Уведомления — BullMQ с jobId `evt-{id}` (дедупликация; `:` в jobId BullMQ запрещён).
 
 ## ConnectionRegistry
 
-`src/modules/realtime/connection-registry.ts` — in-memory реестр сокетов (id, userId, tenantId,
-namespace). **Не** полагаемся на `socket.connected` для бизнес-решений (например, «курьер онлайн») —
-только на presence-состояния в БД + registry для доставки.
+`src/modules/realtime/connection-registry.ts` — in-memory реестр сокетов (id, namespace, userId,
+tenantId, connectedAt + heartbeat-состояние P3). **Не** полагаемся на `socket.connected` для
+бизнес-решений (например, «курьер онлайн») — только на presence-состояния в БД + registry для метрик.
 
 ## Redis adapter
 
 `@socket.io/redis-adapter` ставится **один раз** в `afterInit` корневого сервера
-(`createAdapter(publisher, subscriber)`). Гейтвеи с namespace получают `Namespace`, а не `Server` —
-код сам находит корень (`typeof server.adapter === 'function' ? server : server.server`),
-чтобы не падать при нескольких namespace. Масштабирование: несколько инстансов API делят
-событийный буфер через Redis.
+(WeakSet по серверу — устойчив к нескольким app-инстансам; e2e поднимает по одному на файл).
+Гейтвеи с namespace получают `Namespace`, а не `Server` — код сам находит корень
+(`typeof server.adapter === 'function' ? server : server.server`). Адаптеру нужен отдельный
+publisher (`redis.duplicate()`). Масштабирование: несколько инстансов API делят событийный буфер через Redis.
 
 ## Клиентский минимум
 
 ```js
-const socket = io('http://host:4000/client', { auth: { token } });
-socket.on('hb:ping', () => socket.emit('hb:ack'));           // обязательно
-socket.emit('sync:resume', { sequence: lastSeenSequence });  // после реконнекта
+// Гость (витрина заказа):
+const socket = io('http://host:4000/client', {
+  auth: { tenantSlug: 'demo-shaurma', orderId, orderToken: customerAccessToken },
+});
+socket.on('hb:ping', ({ seq }) => socket.emit('hb:ack', { seq })); // обязательно, seq из пинга
 socket.on('order:status_changed', render);
+// без orderId в handshake — подписка после получения токена:
+socket.emit('order:subscribe', { orderId, token: customerAccessToken }, (ack) => { ... });
+// после реконнекта:
+socket.emit('sync:resume', { sequence: lastSeenSequence });
+
+// Персонал:
+const staff = io('http://host:4000/staff', { auth: { token: accessToken } });
+staff.on('hb:ping', ({ seq }) => staff.emit('hb:ack', { seq }));
+staff.on('order:created', render);
 ```
