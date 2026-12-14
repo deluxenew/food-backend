@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { MulterError } from 'multer';
 import { AppError } from '../errors/app-error';
 import { requestContext } from '../context/request-context';
 
@@ -29,6 +30,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       code = exception.code;
       message = exception.message;
       details = exception.details;
+    } else if (exception instanceof MulterError && exception.code === 'LIMIT_FILE_SIZE') {
+      // Лимит multipart-загрузки (POST /admin/menu/uploads) → 413 по контракту.
+      status = HttpStatus.PAYLOAD_TOO_LARGE;
+      code = 'FILE_TOO_LARGE';
+      message = 'Файл больше 5 МБ';
     } else if (exception instanceof HttpException) {
       status = exception.getStatus();
       code = codeForStatus(status);

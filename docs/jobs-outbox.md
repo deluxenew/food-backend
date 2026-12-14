@@ -15,6 +15,8 @@
 
 1. socket-маршрутизация (таблица получателей — `docs/realtime.md`):
    - `/staff` (комната `tenant:{id}`) — полный payload;
+   - `menu.updated` (aggregateType `menu`, aggregateId = тенант; payload `{entity, id, action}`)
+     — изменения меню админом; уходит только в `/staff`: orderId нет → проекции на `/client` не будет;
    - `/client` (комната `order:{orderId}`) — только проекции whitelist; `queue.updated`
      раскладывается fan-out'ом по `positions[]` → `order:queue_position` (не зависит от
      orderId строки: aggregateId queue-события — тенант);

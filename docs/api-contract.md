@@ -139,17 +139,27 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| GET | `/admin/menu/categories` | список категорий |
-| POST | `/admin/menu/categories` | создать категорию |
-| PATCH | `/admin/menu/categories/:id` | обновить категорию |
-| GET | `/admin/menu/products` | список товаров |
-| POST | `/admin/menu/products` | создать товар |
-| PATCH | `/admin/menu/products/:id` | обновить товар |
+| GET | `/admin/menu/categories` | список категорий (без удалённых) |
+| POST | `/admin/menu/categories` | создать категорию; дубль slug → `409 CONFLICT` `{slug}` |
+| PATCH | `/admin/menu/categories/:id` | обновить категорию; дубль slug → `409 CONFLICT` `{slug}` |
+| DELETE | `/admin/menu/categories/:id` | soft-delete; есть живые товары → `409 CONFLICT` `{productsCount}`; иначе `200 {data:{id,deleted:true}}` |
+| GET | `/admin/menu/products` | список товаров (без удалённых) |
+| GET | `/admin/menu/products/:id` | сырая строка товара + `modifiers[]` с `options[]` (копейки числом); чужой/удалённый → 404 |
+| POST | `/admin/menu/products` | создать товар; категория должна быть живая (иначе 422); `oldPriceKopecks ≤ priceKopecks` → 422; дубль slug → `409 CONFLICT` `{slug}` |
+| PATCH | `/admin/menu/products/:id` | обновить товар (oldPrice проверяется по эффективным значениям) |
+| DELETE | `/admin/menu/products/:id` | soft-delete (`deletedAt`); история заказов не трогается; `200 {data:{id,deleted:true}}` |
 | PUT | `/admin/menu/products/:id/availability` | вкл/выкл доступность |
 | POST | `/admin/menu/products/:id/modifiers` | добавить модификатор товару |
-| POST | `/admin/menu/modifiers/:id/options` | опции модификатора |
+| PATCH | `/admin/menu/modifiers/:id` | обновить модификатор (имя/обязательность/maxSelect/сортировка) |
+| DELETE | `/admin/menu/modifiers/:id` | hard-delete; опции уходят CASCADE; снапшоты `order_items` живут |
+| POST | `/admin/menu/modifiers/:id/options` | опции модификатора; дефолтных больше `maxSelect` → 422 |
+| PATCH | `/admin/menu/modifiers/:modifierId/options/:optionId` | обновить опцию (цепочка владения option→modifier→tenant; чужая → 404; лимит дефолтов → 422) |
+| DELETE | `/admin/menu/modifiers/:modifierId/options/:optionId` | удалить опцию (цепочка владения; чужая → 404) |
+| POST | `/admin/menu/uploads` | multipart-поле `file` (jpeg/png/webp, ≤5 МБ) → `201 {data:{url}}` абсолютный; >5 МБ → `413 FILE_TOO_LARGE`; иной тип → `415 FILE_TYPE_INVALID` |
 
 > Admin-CRUD принимает `priceKopecks` (целое) и возвращает сырые строки БД с `priceKopecks` числом — см. раздел «Деньги» ниже.
+> Все мутации инвалидируют кэш `menu:{tenantId}` (витрина отражает изменения сразу) и пишут outbox-событие `menu.updated` (aggregateType `menu`, только `/staff`-комната).
+> Загруженные фото отдаются статикой `/uploads/<tenantId>/<uuid>.<ext>` ВНЕ `/api`-префикса, с заголовком `Cross-Origin-Resource-Policy: cross-origin`; базовый URL — `API_PUBLIC_URL` (env).
 
 ### Заказы — `/orders`
 

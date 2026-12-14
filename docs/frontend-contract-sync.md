@@ -25,6 +25,7 @@
 | 14 | План-фичи: `402 PLAN_FEATURE_REQUIRED` | `api-contract.md` «План-фичи» | гейты frontend | синхронизировано |
 | 15 | Resync после разрыва: `sync:resume` | `realtime.md` | курсор sequence в `stores/realtime.ts` (localStorage) | синхронизировано: live-пayload'ы несут `sequence`, resume после реконнекта; scope у `/client` — только подписанные заказы (проекция) |
 | 16 | Платформенный список: статистика 30d (`ordersCount30d`, `revenue30d`) | `api-contract.md` «Платформа — /platform/tenants» | `mappers.ts` (`mapTenantSummary`) | синхронизировано: backend отдаёт живую агрегацию, frontend маппит (revenue — строка рублей → копейки) |
+| 17 | Админ-меню: полный CRUD категорий/товаров/модификаторов/опций + `POST /admin/menu/uploads` (фото) | `api-contract.md` «Админ-меню»; `menu.controller.ts`, `menu-upload.service.ts` | `endpoints/menu.ts` (admin-функции) | синхронизировано: 409 на дубль slug (`details.slug`), 409 на удаление категории с товарами (`details.productsCount`), soft-delete товара/категории `{data:{id,deleted:true}}`, PATCH/DELETE модификаторов и опций, uploads 201/413/415; e2e admin-menu (16 тестов) |
 
 ## Идемпотентность `POST /orders` (P2, точная семантика)
 

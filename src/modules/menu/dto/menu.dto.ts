@@ -48,6 +48,10 @@ export const modifierOptionCreateSchema = z.object({
   sortOrder: z.number().int().min(0).default(0),
 });
 
+export const modifierPatchSchema = modifierCreateSchema.partial();
+
+export const modifierOptionPatchSchema = modifierOptionCreateSchema.partial();
+
 export type CategoryCreateDto = z.infer<typeof categoryCreateSchema>;
 export type CategoryPatchDto = z.infer<typeof categoryPatchSchema>;
 export type ProductCreateDto = z.infer<typeof productCreateSchema>;
@@ -55,3 +59,5 @@ export type ProductPatchDto = z.infer<typeof productPatchSchema>;
 export type AvailabilityDto = z.infer<typeof availabilitySchema>;
 export type ModifierCreateDto = z.infer<typeof modifierCreateSchema>;
 export type ModifierOptionCreateDto = z.infer<typeof modifierOptionCreateSchema>;
+export type ModifierPatchDto = z.infer<typeof modifierPatchSchema>;
+export type ModifierOptionPatchDto = z.infer<typeof modifierOptionPatchSchema>;

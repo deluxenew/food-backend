@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import express from 'express';
 import helmet from 'helmet';
+import path from 'node:path';
 import pino from 'pino';
 import pinoHttp from 'pino-http';
 import { NestFactory } from '@nestjs/core';
@@ -77,6 +78,19 @@ async function bootstrap(): Promise<void> {
 
   // Health вне /api-префикса и версионирования (ops-эндпоинты).
   app.use('/health', healthRouter);
+
+  // Загруженные фото (POST /admin/menu/uploads): статика ВНЕ /api-префикса.
+  // CORP: cross-origin — helmet по умолчанию same-origin, и картинки меню
+  // с другого origin (домен фронтенда) не загрузились бы в браузере.
+  app.use(
+    '/uploads',
+    express.static(path.resolve(env.UPLOAD_DIR), {
+      fallthrough: true,
+      setHeaders: (res) => {
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      },
+    }),
+  );
 
   // Swagger: /api/docs.
   const swaggerConfig = new DocumentBuilder()

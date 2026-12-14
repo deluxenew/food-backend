@@ -1,16 +1,32 @@
-import { Body, Controller, Get, Param, Patch, Post, Put } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Put,
+  UploadedFile,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import multer from 'multer';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { requireTenantId } from '../../common/tenant-required';
 import { zodPipe } from '../../common/pipes/zod-validation.pipe';
 import { MenuService } from './menu.service';
+import { MenuUploadService } from './menu-upload.service';
 import {
   availabilitySchema,
   categoryCreateSchema,
   categoryPatchSchema,
   modifierCreateSchema,
   modifierOptionCreateSchema,
+  modifierOptionPatchSchema,
+  modifierPatchSchema,
   productCreateSchema,
   productPatchSchema,
   type AvailabilityDto,
@@ -18,9 +34,20 @@ import {
   type CategoryPatchDto,
   type ModifierCreateDto,
   type ModifierOptionCreateDto,
+  type ModifierOptionPatchDto,
+  type ModifierPatchDto,
   type ProductCreateDto,
   type ProductPatchDto,
 } from './dto/menu.dto';
+
+/**
+ * Multipart-загрузка фото: memoryStorage (pure JS), лимит 5 МБ.
+ * MulterError LIMIT_FILE_SIZE маппится в 413 FILE_TOO_LARGE в GlobalExceptionFilter.
+ */
+const uploadPhotoInterceptor = FileInterceptor('file', {
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
 
 /** Публичное меню точки (без авторизации; тенант резолвится middleware). */
 @Controller('menu')
@@ -38,7 +65,10 @@ export class PublicMenuController {
 @Controller('admin/menu')
 @Roles('TENANT_OWNER', 'MANAGER')
 export class AdminMenuController {
-  constructor(private readonly menu: MenuService) {}
+  constructor(
+    private readonly menu: MenuService,
+    private readonly uploads: MenuUploadService,
+  ) {}
 
   @Get('categories')
   async listCategories(@CurrentTenant() tenant: { id: string } | undefined) {
@@ -59,6 +89,11 @@ export class AdminMenuController {
     return this.menu.updateCategory(requireId(tenant), id, dto);
   }
 
+  @Delete('categories/:id')
+  async deleteCategory(@CurrentTenant() tenant: { id: string } | undefined, @Param('id') id: string) {
+    return this.menu.deleteCategory(requireId(tenant), id);
+  }
+
   @Get('products')
   async listProducts(@CurrentTenant() tenant: { id: string } | undefined) {
     return this.menu.listProducts(requireId(tenant));
@@ -69,6 +104,11 @@ export class AdminMenuController {
     return this.menu.createProduct(requireId(tenant), dto);
   }
 
+  @Get('products/:id')
+  async getProduct(@CurrentTenant() tenant: { id: string } | undefined, @Param('id') id: string) {
+    return this.menu.getProduct(requireId(tenant), id);
+  }
+
   @Patch('products/:id')
   async updateProduct(
     @CurrentTenant() tenant: { id: string } | undefined,
@@ -76,6 +116,11 @@ export class AdminMenuController {
     @Body(zodPipe({ body: productPatchSchema })) dto: ProductPatchDto,
   ) {
     return this.menu.updateProduct(requireId(tenant), id, dto);
+  }
+
+  @Delete('products/:id')
+  async deleteProduct(@CurrentTenant() tenant: { id: string } | undefined, @Param('id') id: string) {
+    return this.menu.deleteProduct(requireId(tenant), id);
   }
 
   @Put('products/:id/availability')
@@ -96,6 +141,20 @@ export class AdminMenuController {
     return this.menu.createModifier(requireId(tenant), productId, dto);
   }
 
+  @Patch('modifiers/:id')
+  async updateModifier(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: modifierPatchSchema })) dto: ModifierPatchDto,
+  ) {
+    return this.menu.updateModifier(requireId(tenant), id, dto);
+  }
+
+  @Delete('modifiers/:id')
+  async deleteModifier(@CurrentTenant() tenant: { id: string } | undefined, @Param('id') id: string) {
+    return this.menu.deleteModifier(requireId(tenant), id);
+  }
+
   @Post('modifiers/:id/options')
   async createModifierOption(
     @CurrentTenant() tenant: { id: string } | undefined,
@@ -103,6 +162,36 @@ export class AdminMenuController {
     @Body(zodPipe({ body: modifierOptionCreateSchema })) dto: ModifierOptionCreateDto,
   ) {
     return this.menu.createModifierOption(requireId(tenant), modifierId, dto);
+  }
+
+  @Patch('modifiers/:modifierId/options/:optionId')
+  async updateModifierOption(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('modifierId') modifierId: string,
+    @Param('optionId') optionId: string,
+    @Body(zodPipe({ body: modifierOptionPatchSchema })) dto: ModifierOptionPatchDto,
+  ) {
+    return this.menu.updateModifierOption(requireId(tenant), modifierId, optionId, dto);
+  }
+
+  @Delete('modifiers/:modifierId/options/:optionId')
+  async deleteModifierOption(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('modifierId') modifierId: string,
+    @Param('optionId') optionId: string,
+  ) {
+    return this.menu.deleteModifierOption(requireId(tenant), modifierId, optionId);
+  }
+
+  /** Загрузка фото меню: multipart-поле "file", jpeg/png/webp, до 5 МБ. */
+  @Post('uploads')
+  @UseInterceptors(uploadPhotoInterceptor)
+  async uploadPhoto(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @UploadedFile() file: Express.Multer.File | undefined,
+  ) {
+    const url = await this.uploads.saveUpload(requireId(tenant), file);
+    return { url };
   }
 }
 

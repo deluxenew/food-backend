@@ -53,6 +53,8 @@ export const envSchema = z.object({
     .transform((v) => v === 'true'),
 
   UPLOAD_DIR: z.string().default('./uploads'),
+  /** Публичный базовый URL API — из него строятся абсолютные URL загруженных фото. */
+  API_PUBLIC_URL: z.string().default('http://localhost:4000'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   METRICS_ENABLED: z
     .string()
