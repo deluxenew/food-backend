@@ -7,7 +7,7 @@ import {
 import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
 import { createHash } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { Observable, of } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { db } from '../../database/connection';
@@ -22,6 +22,14 @@ const TTL_HOURS = 24;
 /**
  * Idempotency-Key для POST /orders и /payments/create-intent:
  * тот же ключ + то же тело → сохранённый ответ; другое тело → 409 IDEMPOTENCY_CONFLICT.
+ *
+ * Жизненный цикл ключа:
+ *  - ответ сохраняется на res 'finish' (финальный statusCode) — replay
+ *    отдаёт ровно тот же wire-ответ (с envelope, включая пустые тела);
+ *  - ошибка хендлера ОСВОБОЖДАЕТ ключ (удаление строки) — ретрай с тем же
+ *    ключом+телом становится новой попыткой, а не вечным 409;
+ *  - «обрабатывается» (responseStatus IS NULL, ответ ещё не сохранён) → 409 CONFLICT;
+ *  - брошенный запрос (клиент отключился) освободится cleanup-джобом по TTL.
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
@@ -55,9 +63,17 @@ export class IdempotencyInterceptor implements NestInterceptor {
       if (existing[0].requestHash !== requestHash) {
         throw new AppError(ErrorCode.IDEMPOTENCY_CONFLICT, 'Ключ идемпотентности уже использован с другим телом запроса');
       }
-      if (existing[0].responseBody !== null && existing[0].responseStatus !== null) {
-        // Replay: отдаём сохранённый ответ, хендлер не выполняется.
-        res.status(existing[0].responseStatus).json(existing[0].responseBody);
+      // Маркер завершённости — responseStatus IS NOT NULL (в процессе — null).
+      // Пустой ответ (void-хендлер) хранится как responseBody null — replay
+      // всё равно отдаёт сохранённый статус без тела.
+      if (existing[0].responseStatus !== null) {
+        res.status(existing[0].responseStatus);
+        const saved = existing[0].responseBody;
+        if (saved === null || saved === undefined) {
+          res.send();
+        } else {
+          res.json(saved);
+        }
         return of(undefined);
       }
       throw new AppError(ErrorCode.CONFLICT, 'Запрос с этим ключом уже обрабатывается');
@@ -72,20 +88,68 @@ export class IdempotencyInterceptor implements NestInterceptor {
         expiresAt: new Date(Date.now() + TTL_HOURS * 3600_000),
       });
     } catch (err) {
+      // Нарушение уникальности (SQLSTATE 23505): запрос с этим ключом уже
+      // обрабатывается. Drizzle может оборачивать pg-ошибку — проверяем code
+      // и цепочку cause (помимо собственного message).
+      const cause = err instanceof Error ? err.cause : undefined;
+      const code = (err as { code?: unknown } | null)?.code;
+      const causeCode = cause instanceof Error ? (cause as { code?: unknown }).code : undefined;
+      const causeMessage = cause instanceof Error ? cause.message : '';
       const message = err instanceof Error ? err.message : '';
-      if (message.includes('duplicate key') || message.includes('unique')) {
+      if (
+        code === '23505' ||
+        causeCode === '23505' ||
+        message.includes('duplicate key') ||
+        message.includes('unique') ||
+        causeMessage.includes('duplicate key')
+      ) {
         throw new AppError(ErrorCode.CONFLICT, 'Запрос с этим ключом уже обрабатывается');
       }
       throw err;
     }
 
+    // Сохраняем ответ на res 'finish': statusCode к этому моменту финальный
+    // (в tap() статус мог ещё не установлен). Guard'ы: только наша строка
+    // (key+requestHash) и только незавершённая (responseStatus IS NULL).
+    let completedBody: unknown;
+    let failed = false;
+    res.once('finish', () => {
+      if (failed) return;
+      void db
+        .update(idempotencyKeys)
+        .set({ responseStatus: res.statusCode, responseBody: completedBody ?? null })
+        .where(
+          and(
+            eq(idempotencyKeys.key, compositeKey),
+            eq(idempotencyKeys.requestHash, requestHash),
+            isNull(idempotencyKeys.responseStatus),
+          ),
+        )
+        .catch(() => undefined);
+    });
+
     return next.handle().pipe(
-      tap((body) => {
-        void db
-          .update(idempotencyKeys)
-          .set({ responseStatus: res.statusCode, responseBody: body ?? null })
-          .where(and(eq(idempotencyKeys.key, compositeKey), eq(idempotencyKeys.requestHash, requestHash)))
-          .catch(() => undefined);
+      tap({
+        next: (body) => {
+          completedBody = body;
+        },
+        error: () => {
+          // Ошибка хендлера: ключ освобождается — запрос не привёл к результату,
+          // ретрай с тем же ключом+телом будет новой попыткой (не 409).
+          // Если бы persist уже прошёл (responseStatus не null) — guard ниже
+          // не удалит завершённую строку.
+          failed = true;
+          void db
+            .delete(idempotencyKeys)
+            .where(
+              and(
+                eq(idempotencyKeys.key, compositeKey),
+                eq(idempotencyKeys.requestHash, requestHash),
+                isNull(idempotencyKeys.responseStatus),
+              ),
+            )
+            .catch(() => undefined);
+        },
       }),
     );
   }

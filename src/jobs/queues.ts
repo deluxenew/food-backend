@@ -3,6 +3,7 @@ import { configuration } from '../config/configuration';
 
 export const NOTIFICATIONS_QUEUE = 'notifications';
 export const AGGREGATION_QUEUE = 'aggregation';
+export const CLEANUP_QUEUE = 'cleanup';
 
 const connection = { url: configuration().REDIS_URL };
 
@@ -38,6 +39,22 @@ export async function scheduleNightlyAggregation(): Promise<void> {
   );
 }
 
+/** Очередь ночной очистки истёкших технических строк (idempotency/refresh/outbox). */
+export const cleanupQueue = new Queue(CLEANUP_QUEUE, {
+  connection,
+  defaultJobOptions: {
+    attempts: 2,
+    backoff: { type: 'fixed', delay: 10000 },
+    removeOnComplete: 30,
+    removeOnFail: 30,
+  },
+});
+
+/** Repeatable-джоба очистки: 04:30 ежедневно (после агрегации 03:00). */
+export async function scheduleCleanup(): Promise<void> {
+  await cleanupQueue.add('cleanup', {}, { repeat: { pattern: '30 4 * * *' }, jobId: 'nightly-cleanup' });
+}
+
 export async function closeQueues(): Promise<void> {
-  await Promise.allSettled([notificationsQueue.close(), aggregationQueue.close()]);
+  await Promise.allSettled([notificationsQueue.close(), aggregationQueue.close(), cleanupQueue.close()]);
 }

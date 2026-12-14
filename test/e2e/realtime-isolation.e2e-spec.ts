@@ -18,7 +18,7 @@ import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { io, type Socket } from 'socket.io-client';
-import { isNull } from 'drizzle-orm';
+import { isNull, sql } from 'drizzle-orm';
 import { AppModule } from '../../src/app.module';
 import { db } from '../../src/database/connection';
 import { outboxEvents } from '../../src/database/schema/public/outbox-events';
@@ -136,6 +136,8 @@ describe('изоляция realtime (e2e)', () => {
   let costromaOrder: OrderResponse['data'];
   let staffDemo: Socket;
   let staffSeen: Array<{ event: string; payload: Record<string, unknown> }>;
+  /** Курсор staff-resume: максимальный sequence на момент старта тестов. */
+  let resumeCursor = 0;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -172,6 +174,16 @@ describe('изоляция realtime (e2e)', () => {
       if (pending.length === 0) break;
       await sleep(200);
     }
+
+    // Курсор для staff-resume: события пишутся только нашими тестами после
+    // этого момента — старый бэклог не вытеснит окно RESUME_LIMIT (200).
+    // ВАЖНО: MAX(bigint) через raw SQL прилетает строкой (node-pg); Number()
+    // обязателен — иначе гейтвей (typeof === 'number') подставит 0 и resume
+    // вернёт первый 200 старых событий бэклога, а не наши.
+    const [maxRow] = await db
+      .select({ seq: sql<number>`COALESCE(MAX(${outboxEvents.sequence}), 0)` })
+      .from(outboxEvents);
+    resumeCursor = Number(maxRow?.seq ?? 0);
   });
 
   afterAll(async () => {
@@ -323,8 +335,9 @@ describe('изоляция realtime (e2e)', () => {
     const empty = await once<ResumeResponse>(idle, 'sync:events');
     expect(empty.events).toHaveLength(0);
 
-    // Персонал demo: resume по всему тенанту (сырые события).
-    staffDemo.emit('sync:resume', { sequence: 0 });
+    // Персонал demo: resume по всему тенанту (сырые события). Курсор — от
+    // момента старта тестов: RESUME_LIMIT (200, ASC) не вытеснит свежие события.
+    staffDemo.emit('sync:resume', { sequence: resumeCursor });
     const staffResumed = await once<ResumeResponse>(staffDemo, 'sync:events');
     expect(staffResumed.events.some((e) => e.aggregateId === demoOrder.id)).toBe(true);
     // Чужой тенант в scope персонала demo не попал.

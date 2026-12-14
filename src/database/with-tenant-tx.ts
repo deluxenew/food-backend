@@ -13,10 +13,24 @@ export type TenantTx = Database;
 const SCHEMA_NAME_PATTERN = /^tenant_[a-z0-9_]{1,48}$/;
 
 /**
+ * Таймауты транзакции (SET LOCAL — живут только внутри транзакции):
+ *  - statement_timeout 15s — защита пула от зависших запросов;
+ *  - lock_timeout 5s — ожидание row/advisory-локов ограничено (deadlock-free
+ *    порядок локов см. tenant-lock.ts; если порядок нарушен — быстрая ошибка).
+ * Значения — константы (не интерполяция пользовательского ввода).
+ */
+const STATEMENT_TIMEOUT = '15s';
+const LOCK_TIMEOUT = '5s';
+
+/**
  * Выполнить функцию в транзакции с `SET LOCAL search_path TO "<schema>", public`.
  * Имя схемы НИКОГДА не берётся из пользовательского ввода: тенант грузится из
  * public.tenants, schema_name проходит regex-валидацию перед интерполяцией.
  * Вне withTenantTx обращаться к тенантовым таблицам запрещено (арх-тест).
+ *
+ * Graceful-деградация: на ошибке ROLLBACK обёрнут в try/catch (соединение могло
+ * быть уже убито таймаутом), а release(true) уничтожает соединение вместо
+ * возврата в пул — «битый» коннект не переиспользуется.
  */
 export async function withTenantTx<T>(tenantId: string, fn: (tx: TenantTx) => Promise<T>): Promise<T> {
   const [tenant] = await db
@@ -33,17 +47,30 @@ export async function withTenantTx<T>(tenantId: string, fn: (tx: TenantTx) => Pr
   }
 
   const client = await pool.connect();
+  let failed = false;
   try {
     await client.query('BEGIN');
+    await client.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
+    await client.query(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`);
     await client.query(`SET LOCAL search_path TO "${tenant.schemaName}", public`);
     const tx = drizzle(client as NodePgClient) as TenantTx;
     const result = await fn(tx);
     await client.query('COMMIT');
     return result;
   } catch (error) {
-    await client.query('ROLLBACK');
+    failed = true;
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Соединение могло быть уже разорвано (statement_timeout убивает
+      // транзакцию и сессию) — роллбек не обязателен: ниже соединение
+      // уничтожается через release(true).
+    }
     throw error;
   } finally {
-    client.release();
+    // Ошибка → release(true): соединение удаляется из пула (pg-pool
+    // разрушает его вместо возврата в idle). Успех → обычный возврат.
+    // Вызов единственный (повторный release бросает в pg-pool).
+    client.release(failed ? true : undefined);
   }
 }

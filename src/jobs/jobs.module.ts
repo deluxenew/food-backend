@@ -6,10 +6,11 @@ import { AnalyticsModule } from '../modules/analytics/analytics.module';
 import { AnalyticsService } from '../modules/analytics/analytics.service';
 import { createNotificationsWorker } from './processors/notifications.processor';
 import { createAggregationWorker } from './processors/aggregation.processor';
-import { scheduleNightlyAggregation, closeQueues } from './queues';
+import { createCleanupWorker } from './processors/cleanup.processor';
+import { scheduleNightlyAggregation, scheduleCleanup, closeQueues } from './queues';
 
 /**
- * JobsModule: воркеры BullMQ + repeatable-джоба ночной агрегации.
+ * JobsModule: воркеры BullMQ + repeatable-джобы (агрегация 03:00, очистка 04:30).
  * Используется и в API-процессе (worker.ts), и в едином процессе.
  */
 @Module({
@@ -26,7 +27,9 @@ export class JobsModule implements OnApplicationBootstrap {
   async onApplicationBootstrap(): Promise<void> {
     this.workers.push(createNotificationsWorker(this.notifications));
     this.workers.push(createAggregationWorker(this.analytics));
+    this.workers.push(createCleanupWorker());
     await scheduleNightlyAggregation();
+    await scheduleCleanup();
   }
 
   async onApplicationShutdown(): Promise<void> {
