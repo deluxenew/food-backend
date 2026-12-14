@@ -1,14 +1,19 @@
 /**
- * Heartbeat-монитор одного realtime-соединения (P3).
+ * Heartbeat-монитор одного realtime-соединения (P3 + L1: per-ping дедлайн ack).
  *
  * Протокол: сервер каждые intervalMs шлёт hb:ping { seq, t }; клиент обязан
  * ответить hb:ack { seq } с тем же seq. Свойства:
  *  - seq монотонен в рамках соединения (1, 2, 3, ...) — ack со старым seq
- *    (запоздавший ответ на прошлый пинг) игнорируется: пропуск считается;
- *  - каждый пинг имеет свой «счётчик ожидания»: пинг отправлен, ack не пришёл
- *    до следующего тика → missedAcks++;
- *  - missedAcks >= maxMissedAcks подряд → onKicked (принудительное отключение);
- *  - ack с текущим seq обнуляет missedAcks и фиксирует lastAckAt.
+ *    (запоздавший ответ на прошлый пинг) игнорируется;
+ *  - после каждого пинга ставится таймер дедлайна ackTimeoutMs: ack не пришёл
+ *    за дедлайн → missedAcks++; ack с текущим seq в пределах дедлайна →
+ *    таймер сбрасывается, missedAcks = 0;
+ *  - missedAcks >= maxMissedAcks → onKicked (принудительное отключение);
+ *  - тик НЕ считает пропуски (только отправляет следующий пинг и новый
+ *    дедлайн) — счёт идёт исключительно по дедлайнам, двойного счёта нет.
+ *
+ * Детект мёртвого клиента: maxMissedAcks × дедлайн после первого пропущенного
+ * пинга (при 5 с / 2 пропуска — ~10 с после пинга, ~20 с от подключения).
  *
  * Класс не зависит от socket.io (колбэки emitPing/onKicked/onStateChange) —
  * юнит-тесты гоняют его на fake timers.
@@ -18,7 +23,7 @@
 export interface HeartbeatState {
   /** Номер последнего отправленного пинга (0 — пингов ещё не было). */
   lastPingSeq: number;
-  /** Подряд пропущенных пингов (без ack) до текущего момента. */
+  /** Подряд пропущенных пингов (дедлайн истёк без ack) до текущего момента. */
   missedAcks: number;
   lastPingAt: Date | null;
   lastAckAt: Date | null;
@@ -26,6 +31,8 @@ export interface HeartbeatState {
 
 export interface HeartbeatMonitorOptions {
   intervalMs: number;
+  /** Дедлайн ответа на пинг: нет ack за это время → пропуск (L1). */
+  ackTimeoutMs: number;
   maxMissedAcks: number;
 }
 
@@ -34,7 +41,7 @@ export interface HeartbeatCallbacks {
   emitPing: (payload: { seq: number; t: number }) => void;
   /** Лимит пропусков исчерпан — сервер отключает соединение. */
   onKicked: () => void;
-  /** Состояние изменилось (пинг/ack) — обновить реестр. */
+  /** Состояние изменилось (пинг/ack/пропуск) — обновить реестр. */
   onStateChange: (state: HeartbeatState) => void;
 }
 
@@ -43,9 +50,11 @@ export class HeartbeatMonitor {
   private missedAcks = 0;
   private lastPingAt: Date | null = null;
   private lastAckAt: Date | null = null;
-  /** Пинг отправлен и ждёт ack (до следующего тика). */
+  /** Пинг отправлен и ждёт ack (до дедлайна). */
   private awaitingAck = false;
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** Таймер дедлайна ack текущего пинга. */
+  private ackTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly options: HeartbeatMonitorOptions,
@@ -58,21 +67,24 @@ export class HeartbeatMonitor {
     this.timer = setInterval(() => this.tick(), this.options.intervalMs);
   }
 
-  /** Остановить таймер (disconnect соединения). Повторный stop() безопасен. */
+  /** Остановить таймеры (disconnect соединения). Повторный stop() безопасен. */
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.clearAckTimer();
   }
 
   /**
    * Обработать hb:ack. Засчитывается только ack с seq ПОСЛЕДНЕГО пинга:
-   * запоздавший ack старого пинга игнорируется (пропуск текущего не лечится).
+   * запоздавший ack старого пинга игнорируется (дедлайн текущего не лечится).
+   * Ack в пределах дедлайна сбрасывает таймер и обнуляет счётчик пропусков.
    */
   onAck(seq: unknown): void {
     if (typeof seq !== 'number' || seq !== this.seq || !this.awaitingAck) return;
     this.awaitingAck = false;
+    this.clearAckTimer();
     this.missedAcks = 0;
     this.lastAckAt = new Date();
     this.callbacks.onStateChange(this.getState());
@@ -87,22 +99,38 @@ export class HeartbeatMonitor {
     };
   }
 
-  /** Тик интервала: проверить пропуск прошлого пинга, затем отправить новый. */
+  /** Тик интервала: отправить следующий пинг и поставить дедлайн ack. */
   private tick(): void {
-    if (this.awaitingAck) {
-      // Аck на прошлый пинг не пришёл — один пропуск подряд.
-      this.missedAcks += 1;
-      if (this.missedAcks >= this.options.maxMissedAcks) {
-        this.stop();
-        this.callbacks.onStateChange(this.getState());
-        this.callbacks.onKicked();
-        return;
-      }
-    }
+    // Дедлайн прошлого пинга (если ещё жив) заменяется новым: пропуски
+    // считает ТОЛЬКО дедлайн, тик их не суммирует — иначе двойной счёт.
+    this.clearAckTimer();
     this.awaitingAck = true;
     this.seq += 1;
     this.lastPingAt = new Date();
     this.callbacks.emitPing({ seq: this.seq, t: this.lastPingAt.getTime() });
     this.callbacks.onStateChange(this.getState());
+    this.ackTimer = setTimeout(() => this.onAckDeadline(), this.options.ackTimeoutMs);
+  }
+
+  /** Дедлайн пинга истёк без ack: пропуск; лимит подряд → кик. */
+  private onAckDeadline(): void {
+    this.ackTimer = null;
+    if (!this.awaitingAck) return; // ack пришёл в срок — нечего считать
+    this.awaitingAck = false;
+    this.missedAcks += 1;
+    if (this.missedAcks >= this.options.maxMissedAcks) {
+      this.stop();
+      this.callbacks.onStateChange(this.getState());
+      this.callbacks.onKicked();
+      return;
+    }
+    this.callbacks.onStateChange(this.getState());
+  }
+
+  private clearAckTimer(): void {
+    if (this.ackTimer) {
+      clearTimeout(this.ackTimer);
+      this.ackTimer = null;
+    }
   }
 }

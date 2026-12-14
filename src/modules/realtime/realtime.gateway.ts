@@ -11,8 +11,9 @@ import { outboxEvents } from '../../database/schema/public/outbox-events';
 import { ConnectionRegistry } from './connection-registry';
 import { HeartbeatMonitor } from './heartbeat';
 
-/** Интервал heartbeat-пинга и лимит пропущенных ack до отключения. */
+/** Интервал heartbeat-пинга, дедлайн ack на пинг (L1) и лимит пропусков. */
 const HEARTBEAT_INTERVAL_MS = 15_000;
+const HEARTBEAT_ACK_TIMEOUT_MS = 5_000;
 const MAX_MISSED_ACKS = 2;
 
 /** Лимит событий при sync:resume. */
@@ -54,8 +55,9 @@ interface ReadyGate {
 }
 
 /**
- * Базовый gateway: heartbeat (hb:ping/hb:ack, 2 пропуска → disconnect)
- * и sync:resume по sequence из outbox. Аутентификация, комнаты и scope
+ * Базовый gateway: heartbeat (hb:ping/hb:ack, дедлайн ack на пинг,
+ * 2 пропуска дедлайна → disconnect) и sync:resume по sequence из outbox.
+ * Аутентификация, комнаты и scope
  * resume определяются в гейтвеях-наследниках через хуки.
  */
 export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit {
@@ -192,14 +194,15 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
   }
 
   /**
-   * Heartbeat (P3): сервер шлёт hb:ping { seq, t }, клиент отвечает hb:ack { seq }.
-   * Счётчик пропусков и seq живут в HeartbeatMonitor (юнит-тесты на fake
-   * timers); состояние (lastPingAt/lastAckAt/missedAcks) — в реестре.
-   * MAX_MISSED_ACKS подряд без ack → error:heartbeat + принудительный disconnect.
+   * Heartbeat (P3 + L1): сервер шлёт hb:ping { seq, t}; на каждый пинг —
+   * дедлайн ack (HEARTBEAT_ACK_TIMEOUT_MS). Счётчик пропусков и seq живут в
+   * HeartbeatMonitor (юнит-тесты на fake timers); состояние
+   * (lastPingAt/lastAckAt/missedAcks) — в реестре.
+   * MAX_MISSED_ACKS дедлайнов подряд без ack → error:heartbeat + disconnect.
    */
   private startHeartbeat(socket: Socket): void {
     const monitor = new HeartbeatMonitor(
-      { intervalMs: HEARTBEAT_INTERVAL_MS, maxMissedAcks: MAX_MISSED_ACKS },
+      { intervalMs: HEARTBEAT_INTERVAL_MS, ackTimeoutMs: HEARTBEAT_ACK_TIMEOUT_MS, maxMissedAcks: MAX_MISSED_ACKS },
       {
         emitPing: (payload) => socket.emit('hb:ping', payload),
         onKicked: () => {
