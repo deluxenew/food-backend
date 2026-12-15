@@ -23,6 +23,29 @@ const ALLOWED_TYPES: ReadonlyMap<string, string> = new Map([
 ]);
 
 /**
+ * Проверка сигнатур (magic bytes) без зависимостей: содержимое должно
+ * соответствовать заявленному mimetype, иначе подделка формата проходит
+ * whitelist по заголовку multipart.
+ */
+function matchesMagicBytes(buffer: Buffer, mimetype: string): boolean {
+  if (mimetype === 'image/png') {
+    const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    return buffer.length >= signature.length && buffer.subarray(0, signature.length).equals(signature);
+  }
+  if (mimetype === 'image/jpeg') {
+    return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimetype === 'image/webp') {
+    return (
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString('latin1') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('latin1') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+/**
  * Сохранение фото меню: memoryStorage multer → диск UPLOAD_DIR/<tenantId>/<uuid>.<ext>.
  * Имя файла — только uuid (имя пользователя не используется). Без native-модулей
  * (sharp запрещён): исходный буфер пишется как есть.
@@ -39,6 +62,9 @@ export class MenuUploadService {
     const ext = ALLOWED_TYPES.get(file.mimetype);
     if (!ext) {
       throw new AppError(ErrorCode.FILE_TYPE_INVALID, 'Допустимые форматы фото: JPEG, PNG, WebP');
+    }
+    if (!matchesMagicBytes(file.buffer, file.mimetype)) {
+      throw new AppError(ErrorCode.FILE_TYPE_INVALID, 'Содержимое файла не соответствует заявленному формату');
     }
 
     const dir = path.resolve(configuration().UPLOAD_DIR, tenantId);

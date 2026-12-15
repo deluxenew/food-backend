@@ -224,7 +224,7 @@ export class MenuService {
       await tx
         .update(categories)
         .set({ deletedAt: new Date(), updatedAt: new Date() })
-        .where(eq(categories.id, id));
+        .where(and(eq(categories.id, id), eq(categories.tenantId, tenantId)));
       await emitMenuUpdated(tx, tenantId, 'category', id, 'deleted');
       await this.invalidateMenu(tenantId);
       return { id, deleted: true };
@@ -386,13 +386,32 @@ export class MenuService {
       const [row] = await tx.insert(productModifiers).values({ ...dto, tenantId, productId }).returning();
       await emitMenuUpdated(tx, tenantId, 'modifier', row!.id, 'created');
       await this.invalidateMenu(tenantId);
-      return row!;
+      // Единый контракт: агрегат модификатора (у нового групп опций ещё нет).
+      return { ...row!, options: [] };
     });
   }
 
-  /** Partial-обновление модификатора (имя/обязательность/maxSelect/сортировка). */
+  /**
+   * Partial-обновление модификатора (имя/обязательность/maxSelect/сортировка).
+   * Инвариант: дефолтных опций не может быть больше нового maxSelect → 422
+   * (иначе инвариант обходился бы через PATCH, в отличие от create/update опции).
+   */
   async updateModifier(tenantId: string, id: string, dto: ModifierPatchDto) {
     return withTenantTx(tenantId, async (tx) => {
+      if (dto.maxSelect !== undefined) {
+        const [{ value: defaultsCount }] = await tx
+          .select({ value: count() })
+          .from(modifierOptions)
+          .where(and(eq(modifierOptions.modifierId, id), eq(modifierOptions.isDefault, true)));
+        if (defaultsCount > dto.maxSelect) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Дефолтных опций ${defaultsCount} — не может быть больше maxSelect (${dto.maxSelect})`,
+            { modifierId: id, maxSelect: dto.maxSelect, defaults: defaultsCount },
+          );
+        }
+      }
+
       const rows = await tx
         .update(productModifiers)
         .set({ ...dto, updatedAt: new Date() })
@@ -401,7 +420,7 @@ export class MenuService {
       if (!rows[0]) throw new AppError(ErrorCode.NOT_FOUND, 'Модификатор не найден');
       await emitMenuUpdated(tx, tenantId, 'modifier', id, 'updated');
       await this.invalidateMenu(tenantId);
-      return rows[0];
+      return await this.modifierAggregate(tx, tenantId, id);
     });
   }
 
@@ -445,7 +464,8 @@ export class MenuService {
       const [row] = await tx.insert(modifierOptions).values({ ...dto, tenantId, modifierId }).returning();
       await emitMenuUpdated(tx, tenantId, 'modifier_option', row!.id, 'created');
       await this.invalidateMenu(tenantId);
-      return row!;
+      // Единый контракт: агрегат модификатора с актуальными опциями.
+      return await this.modifierAggregate(tx, tenantId, modifierId);
     });
   }
 
@@ -487,7 +507,8 @@ export class MenuService {
       if (!rows[0]) throw new AppError(ErrorCode.NOT_FOUND, 'Опция не найдена');
       await emitMenuUpdated(tx, tenantId, 'modifier_option', optionId, 'updated');
       await this.invalidateMenu(tenantId);
-      return rows[0];
+      // Единый контракт: агрегат модификатора с актуальными опциями.
+      return await this.modifierAggregate(tx, tenantId, modifierId);
     });
   }
 
@@ -503,6 +524,26 @@ export class MenuService {
       await this.invalidateMenu(tenantId);
       return { id: optionId, deleted: true };
     });
+  }
+
+  /**
+   * Агрегат модификатора: полная строка + опции по sortOrder (B1 — единый
+   * контракт ответов всех мутаций модификаторов/опций; копейки числом).
+   * Вызывается после мутаций внутри транзакции; модификатор уже проверен.
+   */
+  private async modifierAggregate(tx: TenantTx, tenantId: string, modifierId: string) {
+    const [modifier] = await tx
+      .select()
+      .from(productModifiers)
+      .where(and(eq(productModifiers.id, modifierId), eq(productModifiers.tenantId, tenantId)))
+      .limit(1);
+    if (!modifier) throw new AppError(ErrorCode.NOT_FOUND, 'Модификатор не найден');
+    const options = await tx
+      .select()
+      .from(modifierOptions)
+      .where(and(eq(modifierOptions.modifierId, modifierId), eq(modifierOptions.tenantId, tenantId)))
+      .orderBy(asc(modifierOptions.sortOrder));
+    return { ...modifier, options };
   }
 }
 

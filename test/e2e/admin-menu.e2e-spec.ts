@@ -255,13 +255,19 @@ describe('админ-меню (e2e)', () => {
       .set('Authorization', `Bearer ${ownerToken}`)
       .send({ name: 'Допры', maxSelect: 1, isRequired: false })
       .expect(201);
-    const modifierId = (modRes.body as { data: { id: string } }).data.id;
+    // B1: агрегат модификатора; у нового групп опций нет.
+    const modAgg = (modRes.body as { data: { id: string; options: unknown[] } }).data;
+    expect(modAgg.options).toEqual([]);
+    const modifierId = modAgg.id;
 
-    await demoAdmin()
+    const opt1 = await demoAdmin()
       .post(`${API}/admin/menu/modifiers/${modifierId}/options`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .send({ name: 'Сыр', priceDeltaKopecks: 5000, isDefault: true })
       .expect(201);
+    // B1: ответ опции — агрегат модификатора с options[].
+    expect((opt1.body as { data: { options: unknown[] } }).data.options).toHaveLength(1);
+
     await demoAdmin()
       .post(`${API}/admin/menu/modifiers/${modifierId}/options`)
       .set('Authorization', `Bearer ${ownerToken}`)
@@ -289,13 +295,72 @@ describe('админ-меню (e2e)', () => {
       .send({ name: 'Ещё дефолт', isDefault: true });
     expect(tooMany.status).toBe(422);
 
-    // PATCH опции (цена), затем hard-delete модификатора (опции уходят CASCADE).
+    // PATCH опции (цена): ответ — агрегат с обновлённой опцией (B1).
     const bekonId = product.modifiers[0]!.options.find((o) => o.name === 'Бекон')!.id;
-    await demoAdmin()
+    const patched = await demoAdmin()
       .patch(`${API}/admin/menu/modifiers/${modifierId}/options/${bekonId}`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .send({ priceDeltaKopecks: 8000 })
       .expect(200);
+    const patchedAgg = (patched.body as { data: { options: Array<{ id: string; priceDeltaKopecks: number }> } }).data;
+    expect(patchedAgg.options).toHaveLength(2);
+    expect(patchedAgg.options.find((o) => o.id === bekonId)!.priceDeltaKopecks).toBe(8000);
+
+    // PATCH модификатора: ответ — агрегат С опциями, не голая строка (B1).
+    const modPatched = await demoAdmin()
+      .patch(`${API}/admin/menu/modifiers/${modifierId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Допры+', maxSelect: 1 })
+      .expect(200);
+    const modPatchedAgg = (modPatched.body as { data: { name: string; options: unknown[] } }).data;
+    expect(modPatchedAgg.name).toBe('Допры+');
+    expect(modPatchedAgg.options).toHaveLength(2);
+
+    // hard-delete модификатора (опции уходят CASCADE).
+    await demoAdmin()
+      .delete(`${API}/admin/menu/modifiers/${modifierId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .expect(200);
+  });
+
+  it('B2: PATCH maxSelect ниже числа дефолтных опций → 422 с details', async () => {
+    // Группа с maxSelect=2 и двумя дефолтами.
+    const modRes = await demoAdmin()
+      .post(`${API}/admin/menu/products/${productId}/modifiers`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Соус-инвариант', maxSelect: 2 })
+      .expect(201);
+    const modifierId = (modRes.body as { data: { id: string } }).data.id;
+    await demoAdmin()
+      .post(`${API}/admin/menu/modifiers/${modifierId}/options`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Кетчуп', isDefault: true })
+      .expect(201);
+    await demoAdmin()
+      .post(`${API}/admin/menu/modifiers/${modifierId}/options`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Горчица', isDefault: true })
+      .expect(201);
+
+    const res = await demoAdmin()
+      .patch(`${API}/admin/menu/modifiers/${modifierId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ maxSelect: 1 });
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(res.body.error.details).toMatchObject({ modifierId, maxSelect: 1, defaults: 2 });
+
+    // Состояние не изменилось: maxSelect остался 2, опции на месте.
+    const product = await demoAdmin()
+      .get(`${API}/admin/menu/products/${productId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .expect(200);
+    const group = (product.body as {
+      data: { modifiers: Array<{ id: string; maxSelect: number; options: unknown[] }> };
+    }).data.modifiers.find((m) => m.id === modifierId);
+    expect(group!.maxSelect).toBe(2);
+    expect(group!.options).toHaveLength(2);
+
     await demoAdmin()
       .delete(`${API}/admin/menu/modifiers/${modifierId}`)
       .set('Authorization', `Bearer ${ownerToken}`)
@@ -401,6 +466,14 @@ describe('админ-меню (e2e)', () => {
       .attach('file', Buffer.from('не картинка'), 'note.txt');
     expect(badType.status).toBe(415);
     expect(badType.body.error.code).toBe('FILE_TYPE_INVALID');
+
+    // B4: PNG-байты с заявленным mimetype image/jpeg → magic-bytes не совпадают → 415.
+    const fakeJpeg = await demoAdmin()
+      .post(`${API}/admin/menu/uploads`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .attach('file', TINY_PNG, { filename: 'fake.jpg', contentType: 'image/jpeg' });
+    expect(fakeJpeg.status).toBe(415);
+    expect(fakeJpeg.body.error.code).toBe('FILE_TYPE_INVALID');
 
     const tooBig = await demoAdmin()
       .post(`${API}/admin/menu/uploads`)

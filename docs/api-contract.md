@@ -149,13 +149,18 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | PATCH | `/admin/menu/products/:id` | обновить товар (oldPrice проверяется по эффективным значениям) |
 | DELETE | `/admin/menu/products/:id` | soft-delete (`deletedAt`); история заказов не трогается; `200 {data:{id,deleted:true}}` |
 | PUT | `/admin/menu/products/:id/availability` | вкл/выкл доступность |
-| POST | `/admin/menu/products/:id/modifiers` | добавить модификатор товару |
-| PATCH | `/admin/menu/modifiers/:id` | обновить модификатор (имя/обязательность/maxSelect/сортировка) |
-| DELETE | `/admin/menu/modifiers/:id` | hard-delete; опции уходят CASCADE; снапшоты `order_items` живут |
-| POST | `/admin/menu/modifiers/:id/options` | опции модификатора; дефолтных больше `maxSelect` → 422 |
-| PATCH | `/admin/menu/modifiers/:modifierId/options/:optionId` | обновить опцию (цепочка владения option→modifier→tenant; чужая → 404; лимит дефолтов → 422) |
-| DELETE | `/admin/menu/modifiers/:modifierId/options/:optionId` | удалить опцию (цепочка владения; чужая → 404) |
-| POST | `/admin/menu/uploads` | multipart-поле `file` (jpeg/png/webp, ≤5 МБ) → `201 {data:{url}}` абсолютный; >5 МБ → `413 FILE_TOO_LARGE`; иной тип → `415 FILE_TYPE_INVALID` |
+| POST | `/admin/menu/products/:id/modifiers` | добавить модификатор товару → **агрегат** `{...modifier, options: []}` |
+| PATCH | `/admin/menu/modifiers/:id` | обновить модификатор (имя/обязательность/maxSelect/сортировка) → агрегат `{...modifier, options: [...]}`; `maxSelect` ниже числа дефолтных опций → `422 VALIDATION_ERROR` `{modifierId, maxSelect, defaults}` |
+| DELETE | `/admin/menu/modifiers/:id` | hard-delete; опции уходят CASCADE; снапшоты `order_items` живут; `{data:{id,deleted:true}}` |
+| POST | `/admin/menu/modifiers/:id/options` | создать опцию; дефолтных больше `maxSelect` → 422; ответ — агрегат `{...modifier, options: [...]}` (включая новую) |
+| PATCH | `/admin/menu/modifiers/:modifierId/options/:optionId` | обновить опцию (цепочка владения option→modifier→tenant; чужая → 404; лимит дефолтов → 422); ответ — агрегат `{...modifier, options: [...]}` |
+| DELETE | `/admin/menu/modifiers/:modifierId/options/:optionId` | удалить опцию (цепочка владения; чужая → 404); `{data:{id,deleted:true}}` |
+| POST | `/admin/menu/uploads` | multipart-поле `file` (jpeg/png/webp, ≤5 МБ) → `201 {data:{url}}` абсолютный; >5 МБ → `413 FILE_TOO_LARGE`; иной тип → `415 FILE_TYPE_INVALID`; magic-bytes не совпадают с заявленным mimetype → `415 FILE_TYPE_INVALID` |
+
+> **Единый контракт мутаций модификаторов/опций**: все четыре мутации (POST/PATCH
+> модификатора, POST/PATCH опции) возвращают **агрегат** — полную строку модификатора
+> (копейки числом) + `options[]`, отсортированные по `sortOrder`. DELETE-маршруты
+> возвращают `{id, deleted: true}` без агрегата.
 
 > Admin-CRUD принимает `priceKopecks` (целое) и возвращает сырые строки БД с `priceKopecks` числом — см. раздел «Деньги» ниже.
 > Все мутации инвалидируют кэш `menu:{tenantId}` (витрина отражает изменения сразу) и пишут outbox-событие `menu.updated` (aggregateType `menu`, только `/staff`-комната).

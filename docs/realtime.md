@@ -90,6 +90,12 @@ Scope соединения:
 | `payment.paid` | полный payload | проекция `payment:paid` |
 | `queue.order_ready` | полный payload | проекция `order:ready { orderId, orderNumber }` |
 | `queue.updated` | полный payload | fan-out по `positions[]` → `order:queue_position { orderId, position, eta }` |
+| `menu.updated` | полный payload `{ entity, id, action }` (aggregateType `menu`, orderId null) | **не попадает** (нет orderId → не проектируется на `/client`) |
+
+- `menu.updated` пишется в той же транзакции, что и любая admin-мутация меню
+  (категория/товар/модификатор/опция): payload `{ entity: 'category'|'product'|'modifier'|'modifier_option', id, action: 'created'|'updated'|'deleted' }`.
+  Диспетчер маршрутизирует его только в `/staff`-комнату `tenant:{id}` — витрина гостей
+  событие не получает (frontend обновляет меню своим кэш-инвалидом после мутации).
 
 - `queue.order_ready` пишется последним advance'ом очереди (закрытие позиции, заказ → READY)
   в той же транзакции, что и `order.status_changed(to READY)`; также ставит уведомление
