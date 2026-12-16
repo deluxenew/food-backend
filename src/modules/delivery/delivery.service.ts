@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
@@ -10,7 +10,7 @@ import { kopecksToRubbles, roundUpToRubbles } from '../../common/money/money';
 import { distanceMeters, roundMeters, type GeoPoint } from '../../common/geo/haversine';
 import { isInsideDeliveryZone } from '../../common/geo/zone';
 import { writeOutboxEvent } from '../outbox/outbox.service';
-import { assertTransition, timestampFieldFor } from '../orders/order-state-machine';
+import { ORDER_TRANSITIONS, timestampFieldFor } from '../orders/order-state-machine';
 
 export interface DeliveryResponse {
   id: string;
@@ -40,6 +40,8 @@ export const DELIVERY_TRANSITIONS: Record<string, readonly string[]> = {
 
 @Injectable()
 export class DeliveryService {
+  private readonly logger = new Logger(DeliveryService.name);
+
   /** Задания доставки (WAITING/ASSIGNED/DELIVERING) — для курьеров и планшета. */
   async listDeliveries(tenantId: string, filter?: { courierId?: string }): Promise<DeliveryResponse[]> {
     return withTenantTx(tenantId, async (tx) => {
@@ -215,23 +217,32 @@ export class DeliveryService {
         const order = orderRows[0];
         if (order) {
           const target = to === 'DELIVERING' ? 'DELIVERING' : 'COMPLETED';
-          assertTransition(order.status, target);
-          const orderPatch: Record<string, unknown> = {
-            status: target,
-            version: order.version + 1,
-            updatedAt: new Date(),
-          };
-          const tsField = timestampFieldFor(target);
-          if (tsField) orderPatch[tsField] = new Date();
-          await tx.update(orders).set(orderPatch).where(eq(orders.id, order.id));
+          // Best-effort синхронизация: если заказ ещё в кухонном потоке
+          // (CREATED/CONFIRMED/COOKING), переход к DELIVERING/COMPLETED невалиден —
+          // доставка идёт независимо, заказ не блокируем и не роняем мутацию (409).
+          if (ORDER_TRANSITIONS[order.status].includes(target)) {
+            const orderPatch: Record<string, unknown> = {
+              status: target,
+              version: order.version + 1,
+              updatedAt: new Date(),
+            };
+            const tsField = timestampFieldFor(target);
+            if (tsField) orderPatch[tsField] = new Date();
+            await tx.update(orders).set(orderPatch).where(eq(orders.id, order.id));
 
-          await writeOutboxEvent(tx, {
-            eventType: 'order.status_changed',
-            aggregateType: 'order',
-            aggregateId: order.id,
-            tenantId,
-            payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to: target },
-          });
+            await writeOutboxEvent(tx, {
+              eventType: 'order.status_changed',
+              aggregateType: 'order',
+              aggregateId: order.id,
+              tenantId,
+              payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to: target },
+            });
+          } else {
+            this.logger.warn(
+              `Синхронизация заказа пропущена: доставка ${delivery.id} → ${to}, ` +
+                `заказ №${order.orderNumber} ${order.status} → ${target} (недопустимый переход)`,
+            );
+          }
         }
       }
 
