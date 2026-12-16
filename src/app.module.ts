@@ -34,8 +34,11 @@ import { OutboxModule } from './modules/outbox/outbox.module';
 @Module({
   imports: [
     ThrottlerModule.forRoot({
-      // Дефолт: 100 запросов в минуту на IP; строгие роуты переопределяют @Throttle.
-      throttlers: [{ ttl: 60, limit: 100 }],
+      // Дефолт: 300 запросов в минуту на IP. Админ-SPA делает fan-out reload'ов
+      // (N деталей товаров на каждую мутацию меню) — 100/мин обрывали CRUD
+      // 429-ками при плотной работе; 300/мин покрывает ~25 мутаций/мин.
+      // Контроллеры могут переопределять лимит через @Throttle (сейчас нет).
+      throttlers: [{ ttl: 60, limit: 300 }],
       storage: new RedisThrottlerStorage(),
     }),
     AuthModule,

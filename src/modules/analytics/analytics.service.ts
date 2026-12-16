@@ -47,11 +47,13 @@ export class AnalyticsService {
       const revenue = Number(agg?.revenueKopecks ?? 0);
       const avgCheck = total > 0 ? Math.round(revenue / total) : 0;
 
-      // Топ-3 продукта дня по Quantity.
+      // Топ-3 продукта дня по Quantity + выручка по price-снапшоту строк
+      // (без выручки фронт показывал в «Топ товаров» нули).
       const topRows = await tx
         .select({
           name: orderItems.productNameSnapshot,
           qty: sql<number>`SUM(${orderItems.quantity})::int`,
+          revenueKopecks: sql<number>`SUM(${orderItems.quantity} * ${orderItems.unitPriceKopecksSnapshot})::bigint`,
         })
         .from(orderItems)
         .innerJoin(orders, eq(orders.id, orderItems.orderId))
@@ -70,7 +72,7 @@ export class AnalyticsService {
           avgCheckKopecks: avgCheck,
           cancelledCount: agg?.cancelledCount ?? 0,
           avgCookingMinutes: agg?.avgCookingMinutes ?? 0,
-          topProducts: topRows.map((r) => ({ name: r.name, quantity: r.qty })),
+          topProducts: topRows.map((r) => ({ name: r.name, quantity: r.qty, revenueKopecks: Number(r.revenueKopecks ?? 0) })),
           updatedAt: new Date(),
         })
         .onConflictDoUpdate({
@@ -81,7 +83,7 @@ export class AnalyticsService {
             avgCheckKopecks: avgCheck,
             cancelledCount: agg?.cancelledCount ?? 0,
             avgCookingMinutes: agg?.avgCookingMinutes ?? 0,
-            topProducts: topRows.map((r) => ({ name: r.name, quantity: r.qty })),
+            topProducts: topRows.map((r) => ({ name: r.name, quantity: r.qty, revenueKopecks: Number(r.revenueKopecks ?? 0) })),
             updatedAt: new Date(),
           },
         });
