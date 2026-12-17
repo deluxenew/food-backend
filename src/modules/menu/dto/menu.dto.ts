@@ -1,11 +1,23 @@
 import { z } from 'zod';
 
+/**
+ * Иконка в формате "set:name" (iconify: fluent-emoji:burrito и т.п.).
+ * Семантика patch: отсутствует — не менять; null — очистить; строка — установить.
+ */
+export const iconSchema = z
+  .string()
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*:[a-z0-9]+(?:-[a-z0-9]+)*$/)
+  .max(64)
+  .nullable()
+  .optional();
+
 export const categoryCreateSchema = z.object({
   name: z.string().min(1).max(200),
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,98}[a-z0-9]$/),
   description: z.string().max(1000).optional(),
   sortOrder: z.number().int().min(0).default(0),
   isActive: z.boolean().default(true),
+  icon: iconSchema,
 });
 
 export const categoryPatchSchema = categoryCreateSchema.partial();
@@ -24,6 +36,7 @@ export const productCreateSchema = z.object({
   calories: z.number().int().positive().nullable().optional(),
   tags: z.array(z.string().max(50)).max(20).default([]),
   sortOrder: z.number().int().min(0).default(0),
+  icon: iconSchema,
 });
 
 export const productPatchSchema = productCreateSchema.partial().extend({

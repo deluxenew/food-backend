@@ -11,7 +11,7 @@
  * Деньги везде в копейках (bigint). Пароль всех демо-пользователей ChangeMe123!.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { Logger } from '@nestjs/common';
 import { pool, db, closeDatabase } from './connection';
 import { provisionTenantSchema } from './tenant-schema.service';
@@ -55,6 +55,33 @@ const DEFAULT_COLORS = { primary: '#c2703d', secondary: '#f5e6d3', accent: '#e8b
  * НОВЫМ тенантам при провижининге — см. tenant-defaults.service.ts.
  */
 const DEMO_WORKING_HOURS: Array<{ day: string; open: string; close: string }> = [];
+
+/**
+ * Демо-иконки категорий/товаров — формат "fluent-emoji:<name>" (iconify).
+ * Имена сверены по коллекции fluent-emoji (api.iconify.design). Идемпотентная
+ * раздача: заполняется только icon IS NULL — вручную заданные иконки не затираются.
+ */
+const CATEGORY_ICONS: Record<string, string> = {
+  shawarma: 'fluent-emoji:burrito',
+  drinks: 'fluent-emoji:cup-with-straw',
+  sauces: 'fluent-emoji:jar',
+  combo: 'fluent-emoji:bento-box',
+};
+
+const PRODUCT_ICONS: Record<string, string> = {
+  'shaurma-chicken': 'fluent-emoji:burrito',
+  'shaurma-beef': 'fluent-emoji:taco',
+  'shaurma-vegetarian': 'fluent-emoji:falafel',
+  'shaurma-spicy': 'fluent-emoji:hot-pepper',
+  'roll-teriyaki': 'fluent-emoji:dumpling',
+  'cola-05': 'fluent-emoji:canned-food',
+  'tea-04': 'fluent-emoji:teacup-without-handle',
+  'sauce-garlic': 'fluent-emoji:garlic',
+  'sauce-cheese': 'fluent-emoji:cheese-wedge',
+  'combo-1': 'fluent-emoji:sandwich',
+  'combo-2': 'fluent-emoji:beverage-box',
+  'set-company': 'fluent-emoji:party-popper',
+};
 
 /** Зона доставки — квадрат вокруг центра Москвы (GeoJSON Polygon). */
 const DEMO_DELIVERY_ZONE = {
@@ -778,6 +805,28 @@ function order_readyBody(): string {
 // Тенанты
 // ---------------------------------------------------------------------------
 
+/**
+ * Идемпотентная раздача демо-иконок категориям/товарам по slug.
+ * Заполняет ТОЛЬКО пустые icon — вручную заданные значения не затираются.
+ * Вызывается для новых и существующих демо-тенантов (повторный seed безопасен).
+ */
+async function assignDemoIcons(tenantId: string): Promise<void> {
+  await withTenantTx(tenantId, async (tx) => {
+    for (const [slug, icon] of Object.entries(CATEGORY_ICONS)) {
+      await tx
+        .update(categories)
+        .set({ icon })
+        .where(and(eq(categories.tenantId, tenantId), eq(categories.slug, slug), isNull(categories.icon)));
+    }
+    for (const [slug, icon] of Object.entries(PRODUCT_ICONS)) {
+      await tx
+        .update(products)
+        .set({ icon })
+        .where(and(eq(products.tenantId, tenantId), eq(products.slug, slug), isNull(products.icon)));
+    }
+  });
+}
+
 async function seedTenant(spec: TenantSpec): Promise<void> {
   const schemaName = schemaNameForSlug(spec.slug);
 
@@ -794,6 +843,8 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
         .set({ workingHours: DEMO_WORKING_HOURS, updatedAt: new Date() })
         .where(eq(tenantSettings.tenantId, tenantId));
     });
+    // Демо-иконки добираются и на существующих тенантах (идемпотентно).
+    await assignDemoIcons(tenantId);
     return;
   }
 
@@ -845,6 +896,9 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
 
   // 4. Демо-данные тенанта.
   await seedTenantDemoData(tenantId);
+
+  // 4.5. Демо-иконки категорий/товаров (идемпотентно: только пустые icon).
+  await assignDemoIcons(tenantId);
 
   // 5. Демо-агрегаты статистики (иначе nightly-джоба ещё не отработала → дашборды пустые).
   await seedStatsForTenant(tenantId);

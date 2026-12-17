@@ -14,6 +14,7 @@ import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
 import { resetConfiguration } from '../../src/config/configuration';
+import { pool } from '../../src/database/connection';
 
 const API = '/api/v1';
 const PASSWORD = 'ChangeMe123!';
@@ -481,5 +482,122 @@ describe('админ-меню (e2e)', () => {
       .attach('file', Buffer.alloc(5 * 1024 * 1024 + 1, 1), 'big.png');
     expect(tooBig.status).toBe(413);
     expect(tooBig.body.error.code).toBe('FILE_TOO_LARGE');
+  });
+});
+
+describe('icon категорий и товаров (e2e, задача A2)', () => {
+  let ownerToken: string;
+  let iconCategoryId: string;
+  let iconProductId: string;
+
+  it('seed: демо-категории/товары получили demo-иконки fluent-emoji', async () => {
+    const res = await http().get(`${API}/menu`).set('X-Tenant-Slug', 'demo-shaurma').expect(200);
+    const cats = (res.body as { data: Array<{ slug: string; icon: string | null; products: Array<{ slug: string; icon: string | null }> }> }).data;
+    const shawarma = cats.find((c) => c.slug === 'shawarma');
+    expect(shawarma).toBeDefined();
+    expect(shawarma!.icon).toBe('fluent-emoji:burrito');
+    const cola = cats.flatMap((c) => c.products).find((p) => p.slug === 'cola-05');
+    expect(cola).toBeDefined();
+    expect(cola!.icon).toBe('fluent-emoji:canned-food');
+  });
+
+  it('создание категории с icon → 201; публичный /menu отражает (кэш menu:{tenantId} инвалидируется)', async () => {
+    ownerToken = await login('owner@demo.local');
+    // прогрев кэша: до мутации меню уже закэшировано — новый символ появляется
+    // в ответе только если мутация его инвалидировала (TTL 60с не истёк).
+    await http().get(`${API}/menu`).set('X-Tenant-Slug', 'demo-shaurma').expect(200);
+
+    const res = await demoAdmin()
+      .post(`${API}/admin/menu/categories`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Е2E-Иконки', slug: `e2e-icon-cat-${randomUUID().slice(0, 8)}`, icon: 'fluent-emoji:burrito' })
+      .expect(201);
+    const cat = (res.body as { data: { id: string; icon: string | null } }).data;
+    iconCategoryId = cat.id;
+    expect(cat.icon).toBe('fluent-emoji:burrito');
+
+    const menu = await http().get(`${API}/menu`).set('X-Tenant-Slug', 'demo-shaurma').expect(200);
+    const cats = (menu.body as { data: Array<{ id: string; icon: string | null }> }).data;
+    expect(cats.find((c) => c.id === iconCategoryId)?.icon).toBe('fluent-emoji:burrito');
+  });
+
+  it('создание товара с icon → 201; icon в публичном /menu; битый icon → 422', async () => {
+    const res = await demoAdmin()
+      .post(`${API}/admin/menu/products`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({
+        categoryId: iconCategoryId,
+        name: 'Е2E-Товар-иконка',
+        slug: `e2e-icon-prod-${randomUUID().slice(0, 8)}`,
+        priceKopecks: 15000,
+        icon: 'fluent-emoji:hot-pepper',
+      })
+      .expect(201);
+    iconProductId = (res.body as { data: { id: string; icon: string | null } }).data.id;
+    expect((res.body as { data: { icon: string | null } }).data.icon).toBe('fluent-emoji:hot-pepper');
+
+    const menu = await http().get(`${API}/menu`).set('X-Tenant-Slug', 'demo-shaurma').expect(200);
+    const cats = (menu.body as { data: Array<{ products: Array<{ id: string; icon: string | null }> }> }).data;
+    expect(cats.flatMap((c) => c.products).find((p) => p.id === iconProductId)?.icon).toBe('fluent-emoji:hot-pepper');
+
+    const bad = await demoAdmin()
+      .post(`${API}/admin/menu/categories`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Е2E-битый-icon', slug: `e2e-icon-bad-${randomUUID().slice(0, 8)}`, icon: 'Bad Icon' });
+    expect(bad.status).toBe(422);
+    expect(bad.body.error.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('PATCH icon: отсутствует — не менять; строка — установить; null — очистить', async () => {
+    // Без icon — значение не меняется.
+    const noIcon = await demoAdmin()
+      .patch(`${API}/admin/menu/categories/${iconCategoryId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Е2E-Иконки-2' })
+      .expect(200);
+    expect((noIcon.body as { data: { icon: string | null } }).data.icon).toBe('fluent-emoji:burrito');
+
+    // Строка — установить.
+    const setIcon = await demoAdmin()
+      .patch(`${API}/admin/menu/categories/${iconCategoryId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ icon: 'fluent-emoji:taco' })
+      .expect(200);
+    expect((setIcon.body as { data: { icon: string | null } }).data.icon).toBe('fluent-emoji:taco');
+
+    // null — очистить.
+    const clearIcon = await demoAdmin()
+      .patch(`${API}/admin/menu/categories/${iconCategoryId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ icon: null })
+      .expect(200);
+    expect((clearIcon.body as { data: { icon: string | null } }).data.icon).toBeNull();
+
+    // Публичное меню отражает очистку (кэш снова инвалидирован).
+    const menu = await http().get(`${API}/menu`).set('X-Tenant-Slug', 'demo-shaurma').expect(200);
+    const cats = (menu.body as { data: Array<{ id: string; icon: string | null }> }).data;
+    expect(cats.find((c) => c.id === iconCategoryId)?.icon).toBeNull();
+
+    // Очистка e2e-сущностей (товар → категория).
+    await demoAdmin().delete(`${API}/admin/menu/products/${iconProductId}`).set('Authorization', `Bearer ${ownerToken}`).expect(200);
+    await demoAdmin().delete(`${API}/admin/menu/categories/${iconCategoryId}`).set('Authorization', `Bearer ${ownerToken}`).expect(200);
+  });
+
+  it('menu.updated пишется в outbox после мутации icon (transactional outbox)', async () => {
+    const res = await demoAdmin()
+      .post(`${API}/admin/menu/categories`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Е2E-outbox-icon', slug: `e2e-icon-outbox-${randomUUID().slice(0, 8)}`, icon: 'fluent-emoji:jar' })
+      .expect(201);
+    const catId = (res.body as { data: { id: string } }).data.id;
+
+    const events = await pool.query(
+      "SELECT payload FROM public.outbox_events WHERE event_type = 'menu.updated' AND payload->>'id' = $1 AND payload->>'entity' = 'category' ORDER BY id DESC LIMIT 1",
+      [catId],
+    );
+    expect(events.rows).toHaveLength(1);
+    expect(events.rows[0]!.payload).toMatchObject({ entity: 'category', id: catId, action: 'created' });
+
+    await demoAdmin().delete(`${API}/admin/menu/categories/${catId}`).set('Authorization', `Bearer ${ownerToken}`).expect(200);
   });
 });

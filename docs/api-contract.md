@@ -133,20 +133,26 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
-| GET | `/menu` | public | витрина: категории+товары+модификаторы, цены строкой |
+| GET | `/menu` | public | витрина: категории+товары+модификаторы, цены строкой; у категорий и товаров поле `icon: string \| null` |
+
+> **`icon`** (задача A2): строка формата `set:name` (iconify, например
+> `fluent-emoji:burrito`) — строчные буквы/цифры/дефисы внутри каждой части, длина ≤ 64.
+> В публичном меню и в сырых строках админ-меню — `string | null`.
+> Semantics в create/patch: **поле отсутствует — не менять; `null` — очистить; строка — установить**;
+> невалидный формат → `422 VALIDATION_ERROR`.
 
 ### Админ-меню — `/admin/menu` (TENANT_OWNER, MANAGER)
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| GET | `/admin/menu/categories` | список категорий (без удалённых) |
-| POST | `/admin/menu/categories` | создать категорию; дубль slug → `409 CONFLICT` `{slug}` |
-| PATCH | `/admin/menu/categories/:id` | обновить категорию; дубль slug → `409 CONFLICT` `{slug}` |
+| GET | `/admin/menu/categories` | список категорий (без удалённых); сырые строки содержат `icon: string \| null` |
+| POST | `/admin/menu/categories` | создать категорию; дубль slug → `409 CONFLICT` `{slug}`; `icon` — `set:name` ≤64, `null`/отсутствует допустимы |
+| PATCH | `/admin/menu/categories/:id` | обновить категорию; дубль slug → `409 CONFLICT` `{slug}`; `icon`: отсутствует — не менять, `null` — очистить |
 | DELETE | `/admin/menu/categories/:id` | soft-delete; есть живые товары → `409 CONFLICT` `{productsCount}`; иначе `200 {data:{id,deleted:true}}` |
 | GET | `/admin/menu/products` | список товаров (без удалённых) |
 | GET | `/admin/menu/products/:id` | сырая строка товара + `modifiers[]` с `options[]` (копейки числом); чужой/удалённый → 404 |
-| POST | `/admin/menu/products` | создать товар; категория должна быть живая (иначе 422); `oldPriceKopecks ≤ priceKopecks` → 422; дубль slug → `409 CONFLICT` `{slug}` |
-| PATCH | `/admin/menu/products/:id` | обновить товар (oldPrice проверяется по эффективным значениям) |
+| POST | `/admin/menu/products` | создать товар; категория должна быть живая (иначе 422); `oldPriceKopecks ≤ priceKopecks` → 422; дубль slug → `409 CONFLICT` `{slug}`; `icon` — `set:name` ≤64, `null`/отсутствует допустимы |
+| PATCH | `/admin/menu/products/:id` | обновить товар (oldPrice проверяется по эффективным значениям); `icon`: отсутствует — не менять, `null` — очистить |
 | DELETE | `/admin/menu/products/:id` | soft-delete (`deletedAt`); история заказов не трогается; `200 {data:{id,deleted:true}}` |
 | PUT | `/admin/menu/products/:id/availability` | вкл/выкл доступность |
 | POST | `/admin/menu/products/:id/modifiers` | добавить модификатор товару → **агрегат** `{...modifier, options: []}` |

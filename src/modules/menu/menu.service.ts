@@ -73,6 +73,7 @@ export interface PublicMenuProduct {
   name: string;
   slug: string;
   description: string | null;
+  icon: string | null;
   price: string;
   oldPrice: string | null;
   imageUrl: string | null;
@@ -96,6 +97,7 @@ export interface PublicMenuCategory {
   name: string;
   slug: string;
   description: string | null;
+  icon: string | null;
   sortOrder: number;
   products: PublicMenuProduct[];
 }
@@ -137,6 +139,7 @@ export class MenuService {
         name: cat.name,
         slug: cat.slug,
         description: cat.description,
+        icon: cat.icon,
         sortOrder: cat.sortOrder,
         products: prods
           .filter((p) => p.categoryId === cat.id)
@@ -573,6 +576,7 @@ function toPublicProduct(
     name: product.name,
     slug: product.slug,
     description: product.description,
+    icon: product.icon,
     price: kopecksToRubbles(product.priceKopecks),
     oldPrice: product.oldPriceKopecks === null ? null : kopecksToRubbles(product.oldPriceKopecks),
     imageUrl: product.imageUrl,
