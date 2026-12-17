@@ -3,12 +3,22 @@ import { eq } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { tenants } from '../../database/schema/public/tenants';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
+import { recordAudit } from '../../common/interceptors/audit.interceptor';
+import { requestContext } from '../../common/context/request-context';
 import { PasswordService } from './password.service';
 import { TokensService, type AuthUser, type TokenMeta } from './tokens.service';
 import { UsersRepository, type UserRow } from './users.repository';
 import { upsertCustomerCard } from './customer-card';
 import { TenantsService } from '../tenants/tenants.service';
-import type { CustomerDto, CustomerRegisterDto, LoginDto, RegisterDto, TokenPairResponse, UserResponse } from './dto/auth.dto';
+import type {
+  CustomerDto,
+  CustomerRegisterDto,
+  LoginDto,
+  ProfileUpdateDto,
+  RegisterDto,
+  TokenPairResponse,
+  UserResponse,
+} from './dto/auth.dto';
 
 function normalizePhone(phone: string): string {
   return phone.replace(/[\s()-]/g, '');
@@ -172,6 +182,69 @@ export class AuthService {
     return { ...pair, user: await this.toUserResponse(user) };
   }
 
+  /**
+   * Обновление собственного профиля (B1, PATCH /auth/me — любая роль, включая
+   * CUSTOMER). Правила:
+   *  - белый список: принимаются ТОЛЬКО name/email/phone; role/tenantId/
+   *    passwordHash/isActive не принимаются вовсе (payload собирается именованными полями);
+   *  - email trim'ится, phone нормализуется тем же normalizePhone, что и при входе;
+   *  - уникальность email/phone глобальна (public.users): занятость чужим id
+   *    → 409 CONFLICT с details.field = 'email' | 'phone';
+   *  - ГЕЙТ ПАРОЛЯ (security.md): у аккаунта С паролем смена email/phone требует
+   *    currentPassword (verify через PasswordService); неверный/отсутствующий → 401.
+   *    Passwordless-гость меняет поля без пароля; смена только name — без пароля у всех.
+   * Аудит: событие profile.updated (audit_logs, before/after без хеша/пароля).
+   * Карточку customers (тенантовую) НЕ трогаем — это задача B2.
+   */
+  async updateProfile(userId: string, dto: ProfileUpdateDto): Promise<{ user: UserResponse }> {
+    const user = await this.users.findById(userId);
+    if (!user || !user.isActive) {
+      throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь не найден');
+    }
+
+    const name = dto.name;
+    const email = dto.email !== undefined ? dto.email.trim() : undefined;
+    const phone = dto.phone !== undefined ? normalizePhone(dto.phone) : undefined;
+
+    // «Меняется» = поле передано И значение отличается от текущего.
+    const emailChanged = email !== undefined && email !== user.email;
+    const phoneChanged = phone !== undefined && phone !== user.phone;
+
+    // Гейт пароля: смена email/phone у аккаунта С паролем — только с currentPassword.
+    if (user.passwordHash != null && (emailChanged || phoneChanged)) {
+      if (!dto.currentPassword) {
+        throw new AppError(ErrorCode.UNAUTHORIZED, 'Для смены email/phone требуется текущий пароль');
+      }
+      const ok = await this.password.verify(dto.currentPassword, user.passwordHash!);
+      if (!ok) {
+        throw new AppError(ErrorCode.UNAUTHORIZED, 'Неверный текущий пароль');
+      }
+    }
+
+    // Уникальность email/phone по public.users (глобальная): чужой id → 409.
+    if (emailChanged) {
+      const taken = await this.users.findByEmail(email!);
+      if (taken && taken.id !== userId) {
+        throw new AppError(ErrorCode.CONFLICT, 'Email уже используется', { field: 'email' });
+      }
+    }
+    if (phoneChanged) {
+      const taken = await this.users.findByPhone(phone!);
+      if (taken && taken.id !== userId) {
+        throw new AppError(ErrorCode.CONFLICT, 'Телефон уже используется', { field: 'phone' });
+      }
+    }
+
+    const updated = await this.users.updateProfile(userId, {
+      ...(name !== undefined ? { name } : {}),
+      ...(emailChanged ? { email } : {}),
+      ...(phoneChanged ? { phone } : {}),
+    });
+
+    await this.recordProfileAudit(user, updated);
+    return { user: await this.toUserResponse(updated) };
+  }
+
   /** UserResponse с slug точки: фронтенд использует его для X-Tenant-Slug. */
   private async toUserResponse(user: UserRow): Promise<UserResponse> {
     const tenantSlug = user.tenantId ? await this.users.getTenantSlug(user.tenantId) : null;
@@ -183,7 +256,31 @@ export class AuthService {
       role: user.role,
       tenantId: user.tenantId,
       tenantSlug,
+      hasPassword: user.passwordHash != null,
     };
+  }
+
+  /**
+   * Аудит profile.updated в public.audit_logs (существующая таблица журнала —
+   * см. AuditInterceptor / platform/audit). Before/after — только изменяемые
+   * поля профиля; хеш/пароль в журнал НЕ попадают. Ошибка аудита не роняет
+   * ответ (образец AuditInterceptor).
+   */
+  private async recordProfileAudit(before: UserRow, after: UserRow): Promise<void> {
+    try {
+      await recordAudit({
+        tenantId: after.tenantId,
+        userId: after.id,
+        action: 'profile.updated',
+        entityType: 'user',
+        entityId: after.id,
+        before: { name: before.name, email: before.email, phone: before.phone },
+        after: { name: after.name, email: after.email, phone: after.phone },
+        requestId: requestContext.requestId() ?? null,
+      });
+    } catch {
+      // Аудит не должен ронять ответ.
+    }
   }
 }
 

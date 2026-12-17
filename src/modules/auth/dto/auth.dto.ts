@@ -56,6 +56,21 @@ export const passwordResetSchema = z.object({
   password: z.string().min(8, 'Пароль минимум 8 символов').max(200),
 });
 
+/**
+ * Обновление собственного профиля (PATCH /auth/me, B1): белый список
+ * name/email/phone (unknown-поля zodPipe strip'ит — role/tenantId не проходят).
+ * currentPassword — гейт: обязателен при смене email/phone у аккаунта С паролем
+ * (проверка в AuthService.updateProfile, не здесь). Минимум одно поле — иначе 422.
+ */
+export const profileUpdateSchema = z
+  .object({
+    name: z.string().min(1).max(200).optional(),
+    email: z.string().email().max(200).optional(),
+    phone: z.string().regex(/^\+?[0-9]{10,15}$/).optional(),
+    currentPassword: z.string().min(1).max(200).optional(),
+  })
+  .refine((v) => v.name || v.email || v.phone, { message: 'Нечего обновлять' });
+
 export type LoginDto = z.infer<typeof loginSchema>;
 export type RegisterDto = z.infer<typeof registerSchema>;
 export type RefreshDto = z.infer<typeof refreshSchema>;
@@ -63,6 +78,7 @@ export type CustomerDto = z.infer<typeof customerSchema>;
 export type CustomerRegisterDto = z.infer<typeof customerRegisterSchema>;
 export type PasswordRequestDto = z.infer<typeof passwordRequestSchema>;
 export type PasswordResetDto = z.infer<typeof passwordResetSchema>;
+export type ProfileUpdateDto = z.infer<typeof profileUpdateSchema>;
 
 export interface UserResponse {
   id: string;
@@ -73,6 +89,12 @@ export interface UserResponse {
   tenantId: string | null;
   /** Слаг точки пользователя — фронтенд резолвит X-Tenant-Slug по нему. */
   tenantSlug: string | null;
+  /**
+   * У аккаунта есть пароль (B1). Хеш НЕ отдаётся; флаг нужен клиенту,
+   * чтобы знать про гейт currentPassword при смене email/phone
+   * и показывать форму сброса пароля passwordless-гостям.
+   */
+  hasPassword: boolean;
 }
 
 export interface TokenPairResponse {

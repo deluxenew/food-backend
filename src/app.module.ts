@@ -37,7 +37,8 @@ import { OutboxModule } from './modules/outbox/outbox.module';
       // Дефолт: 300 запросов в минуту на IP. Админ-SPA делает fan-out reload'ов
       // (N деталей товаров на каждую мутацию меню) — 100/мин обрывали CRUD
       // 429-ками при плотной работе; 300/мин покрывает ~25 мутаций/мин.
-      // Контроллеры могут переопределять лимит через @Throttle (сейчас нет).
+      // Контроллеры могут переопределять лимит через @Throttle
+      // (пример: PATCH /auth/me — 10/мин, B1).
       throttlers: [{ ttl: 60, limit: 300 }],
       storage: new RedisThrottlerStorage(),
     }),

@@ -49,6 +49,19 @@ export class UsersRepository {
     await db.update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, id));
   }
 
+  /**
+   * Обновление профиля (B1): белый список полей задаётся вызывающей стороной
+   * (AuthService собирает payload из name/email/phone), updatedAt всегда свежий.
+   */
+  async updateProfile(id: string, values: { name?: string; email?: string; phone?: string }): Promise<UserRow> {
+    const rows = await db
+      .update(users)
+      .set({ ...values, updatedAt: new Date() })
+      .where(eq(users.id, id))
+      .returning();
+    return rows[0]!;
+  }
+
   /** Установка/смена хеша пароля (регистрация с паролем, сброс пароля). */
   async setPassword(id: string, passwordHash: string): Promise<void> {
     await db

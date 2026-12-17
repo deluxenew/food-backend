@@ -122,12 +122,35 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | POST | `/auth/refresh` | public | refresh → новая пара (ротация семьи; исходы — см. «Авторизация») |
 | POST | `/auth/logout` | public | отзыв refresh-токена; тело `{refreshToken}`, ответ — **201 с пустым телом** |
 | GET | `/auth/me` | auth | текущий пользователь |
+| PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
 | POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов CUSTOMER; занятый телефон → 401/409, токенов нет (A1) |
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
 | POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |
 
-Все POST-маршруты отвечают **201** (дефолт Nest) — включая logout (пустое тело) и refresh.
+Все POST-маршруты отвечают **201** (дефолт Nest) — включая logout (пустое тело) и refresh. `PATCH /auth/me` — **200**.
+
+### Профиль — `PATCH /auth/me` (B1)
+
+Тело (`profileUpdateSchema`, unknown-поля strip'ятся):
+
+| Поле | Формат | Примечание |
+|---|---|---|
+| `name` | строка 1–200 | меняется без пароля (у всех ролей) |
+| `email` | email ≤200 (trim) | смена требует `currentPassword` для аккаунта С паролем |
+| `phone` | `^\+?[0-9]{10,15}$` (нормализация: пробелы/скобки/дефисы убраны) | как `email` |
+| `currentPassword` | строка 1–200 | только как гейт; не сохраняется как поле профиля |
+
+Правила:
+
+- **Белый список**: принимаются только `name`/`email`/`phone`; `role`/`tenantId`/`passwordHash`/`isActive` не принимаются вовсе (strip на входе + payload собирается именованными полями).
+- **Минимум одно поле** из name/email/phone; пустое тело (или только `currentPassword`) → `422 VALIDATION_ERROR` («Нечего обновлять»).
+- **Уникальность email/phone глобальна** (public.users): значение занято другим аккаунтом → `409 CONFLICT`, `error.details.field = 'email' | 'phone'`.
+- **Гейт пароля**: у аккаунта С паролем (`hasPassword = true`) смена email/phone требует верный `currentPassword`; отсутствует/неверный → `401 UNAUTHORIZED`. Passwordless-гость меняет поля без пароля; смена только name — без пароля у всех. «Смена» = поле передано и значение отличается от текущего.
+- Ответ: `200 {data:{user}}` — UserResponse c `hasPassword: boolean` (хеш не отдаётся).
+- Throttle: **10 запросов/мин** на IP (строже глобального 300/мин).
+- Аудит: событие `profile.updated` в `public.audit_logs` (before/after — только name/email/phone, без хеша/пароля).
+- Карточку клиента (`customers`, тенантовая схема) НЕ обновляет — отдельная задача B2.
 
 ### Меню
 

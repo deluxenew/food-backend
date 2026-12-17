@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, Patch, Post, Req } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { Public } from '../../common/decorators/public.decorator';
@@ -10,6 +11,7 @@ import {
   loginSchema,
   passwordRequestSchema,
   passwordResetSchema,
+  profileUpdateSchema,
   refreshSchema,
   registerSchema,
   type CustomerDto,
@@ -17,6 +19,7 @@ import {
   type LoginDto,
   type PasswordRequestDto,
   type PasswordResetDto,
+  type ProfileUpdateDto,
   type RefreshDto,
   type RegisterDto,
 } from './dto/auth.dto';
@@ -70,6 +73,20 @@ export class AuthController {
   @Get('me')
   async me(@CurrentUser() user: { id: string }) {
     return this.auth.me(user.id);
+  }
+
+  /**
+   * Обновление собственного профиля (B1) — любая роль, включая CUSTOMER.
+   * Белый список: name/email/phone (+ currentPassword как гейт при смене
+   * email/phone у аккаунта С паролем — правила в AuthService.updateProfile).
+   * Ответ: { user: UserResponse } (envelope → { data: { user } }), PATCH → 200.
+   * Throttler строже глобального лимита: мутация профиля — редкое действие;
+   * перебор currentPassword здесь упирается в 401, лимит страхует от флуда.
+   */
+  @Patch('me')
+  @Throttle({ default: { limit: 10, ttl: 60 } })
+  async updateMe(@CurrentUser() user: { id: string }, @Body(zodPipe({ body: profileUpdateSchema })) dto: ProfileUpdateDto) {
+    return this.auth.updateProfile(user.id, dto);
   }
 
   /**
