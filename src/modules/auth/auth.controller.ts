@@ -11,16 +11,20 @@ import {
   customerRegisterSchema,
   customerSchema,
   loginSchema,
+  passwordChangeSchema,
   passwordRequestSchema,
   passwordResetSchema,
+  passwordSetSchema,
   profileUpdateSchema,
   refreshSchema,
   registerSchema,
   type CustomerDto,
   type CustomerRegisterDto,
   type LoginDto,
+  type PasswordChangeDto,
   type PasswordRequestDto,
   type PasswordResetDto,
+  type PasswordSetDto,
   type ProfileUpdateDto,
   type RefreshDto,
   type RegisterDto,
@@ -149,5 +153,33 @@ export class AuthController {
   @Post('password-reset')
   async passwordReset(@Body(zodPipe({ body: passwordResetSchema })) dto: PasswordResetDto) {
     return this.passwordResetService.resetPassword(dto.token, dto.password);
+  }
+
+  /**
+   * O2: смена пароля парольного аккаунта — { currentPassword, newPassword }
+   * (min 8). Неверный текущий/гость → 401/422. Чужие refresh-семьи гасятся,
+   * текущая (familyId из access-JWT) сохраняется. Ответ: 201 { data: { user } }.
+   */
+  @Post('password-change')
+  @Throttle({ default: { limit: 10, ttl: 60 } })
+  async changePassword(
+    @CurrentUser() user: { id: string; familyId?: string },
+    @Body(zodPipe({ body: passwordChangeSchema })) dto: PasswordChangeDto,
+  ) {
+    return this.auth.changePassword(user.id, dto, user.familyId);
+  }
+
+  /**
+   * O2: установка пароля passwordless-гостем — { newPassword } (min 8).
+   * Только passwordHash == null; у парольного аккаунта → 422. Апгрейд меняет
+   * hasPassword на true; чужие семьи гасятся, текущая сохраняется.
+   */
+  @Post('password-set')
+  @Throttle({ default: { limit: 10, ttl: 60 } })
+  async setPassword(
+    @CurrentUser() user: { id: string; familyId?: string },
+    @Body(zodPipe({ body: passwordSetSchema })) dto: PasswordSetDto,
+  ) {
+    return this.auth.setPassword(user.id, dto, user.familyId);
   }
 }

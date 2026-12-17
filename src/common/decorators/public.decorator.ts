@@ -15,6 +15,12 @@ export interface JwtPayloadShape {
    * (realtime /client) срабатывает только при emailVerified === true.
    */
   emailVerified?: boolean;
+  /**
+   * O2: id refresh-семьи текущей сессии. Нужен, чтобы при смене/установке
+   * пароля гасить ЧУЖИЕ семьи, сохраняя текущую. Старые токены без claim'а
+   * обрабатываются безопасным фолбэком (отзыв всех сессий).
+   */
+  familyId?: string;
   iat?: number;
   exp?: number;
 }

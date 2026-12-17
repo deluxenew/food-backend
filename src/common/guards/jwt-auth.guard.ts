@@ -41,6 +41,8 @@ export class JwtAuthGuard {
       role: payload.role,
       tenantId: payload.tenantId,
       email: payload.email,
+      // O2: семья текущей сессии — для гашения чужих семей при смене пароля.
+      familyId: payload.familyId,
     });
     return true;
   }

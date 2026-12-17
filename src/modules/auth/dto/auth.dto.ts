@@ -57,6 +57,20 @@ export const passwordResetSchema = z.object({
 });
 
 /**
+ * O2: смена пароля парольного аккаунта (сверка текущего scrypt-хеша) и
+ * установка пароля passwordless-гостем (только passwordHash == null).
+ * Минимальная длина — 8 символов (как при регистрации/сбросе).
+ */
+export const passwordChangeSchema = z.object({
+  currentPassword: z.string().min(1, 'Укажите текущий пароль').max(200),
+  newPassword: z.string().min(8, 'Пароль минимум 8 символов').max(200),
+});
+
+export const passwordSetSchema = z.object({
+  newPassword: z.string().min(8, 'Пароль минимум 8 символов').max(200),
+});
+
+/**
  * Обновление собственного профиля (PATCH /auth/me, B1): белый список
  * name/email/phone (unknown-поля zodPipe strip'ит — role/tenantId не проходят).
  * currentPassword — гейт: обязателен при смене email/phone у аккаунта С паролем
@@ -79,6 +93,8 @@ export type CustomerRegisterDto = z.infer<typeof customerRegisterSchema>;
 export type PasswordRequestDto = z.infer<typeof passwordRequestSchema>;
 export type PasswordResetDto = z.infer<typeof passwordResetSchema>;
 export type ProfileUpdateDto = z.infer<typeof profileUpdateSchema>;
+export type PasswordChangeDto = z.infer<typeof passwordChangeSchema>;
+export type PasswordSetDto = z.infer<typeof passwordSetSchema>;
 
 export interface UserResponse {
   id: string;

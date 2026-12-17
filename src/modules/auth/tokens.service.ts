@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, ne } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { refreshTokens } from '../../database/schema/public/refresh-tokens';
 import { users } from '../../database/schema/public/users';
@@ -41,7 +41,8 @@ export interface IssuedPair {
 export class TokensService {
   constructor(private readonly jwt: JwtService) {}
 
-  signAccess(user: AuthUser): string {
+  /** O2: familyId — сессия, из которой пришла мутация пароля (see revokeOtherFamilies). */
+  signAccess(user: AuthUser, familyId?: string): string {
     return this.jwt.sign({
       sub: user.id,
       role: user.role,
@@ -51,6 +52,7 @@ export class TokensService {
       // с паролем. Passwordless-гость (passwordHash NULL) claim'а не получает:
       // старый токен без claim тоже трактуются как emailVerified=false.
       emailVerified: user.passwordHash != null,
+      ...(familyId ? { familyId } : {}),
     });
   }
 
@@ -65,7 +67,7 @@ export class TokensService {
       userAgent: meta.userAgent ?? null,
       ip: meta.ip ?? null,
     });
-    return { accessToken: this.signAccess(user), refreshToken };
+    return { accessToken: this.signAccess(user, familyId), refreshToken };
   }
 
   /**
@@ -134,7 +136,7 @@ export class TokensService {
         .returning({ id: refreshTokens.id });
       await tx.update(refreshTokens).set({ replacedBy: newRow?.id ?? null }).where(eq(refreshTokens.id, row.id));
 
-      return { status: 'ok' as const, pair: { accessToken: this.signAccess(user), refreshToken: newToken } };
+      return { status: 'ok' as const, pair: { accessToken: this.signAccess(user, row.familyId), refreshToken: newToken } };
     });
 
     switch (outcome.status) {
@@ -176,6 +178,30 @@ export class TokensService {
       .update(refreshTokens)
       .set({ revokedAt: new Date() })
       .where(and(eq(refreshTokens.userId, userId), isNull(refreshTokens.revokedAt)));
+  }
+
+  /**
+   * O2: смена/установка пароля — гасим ВСЕ активные refresh-семьи пользователя,
+   * КРОМЕ текущей (по familyId из access-JWT). Текущая сессия продолжает
+   * работать; остальные устройства/браузеры должны войти заново. Ротация внутри
+   * текущей семьи сохраняет тот же familyId — смена пароля её не затрагивает.
+   * Старые access-токены без claim'а → безопасный фолбэк (все сессии гасим).
+   */
+  async revokeOtherFamilies(userId: string, currentFamilyId?: string): Promise<void> {
+    if (!currentFamilyId) {
+      await this.revokeAllForUser(userId);
+      return;
+    }
+    await db
+      .update(refreshTokens)
+      .set({ revokedAt: new Date() })
+      .where(
+        and(
+          eq(refreshTokens.userId, userId),
+          ne(refreshTokens.familyId, currentFamilyId),
+          isNull(refreshTokens.revokedAt),
+        ),
+      );
   }
 
   hashToken(token: string): string {

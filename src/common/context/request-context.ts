@@ -16,6 +16,8 @@ export interface RequestContextData {
     role: string;
     tenantId: string | null;
     email: string | null;
+    /** O2: refresh-семья текущей сессии (из access-JWT, может отсутствовать). */
+    familyId?: string;
   };
 }
 

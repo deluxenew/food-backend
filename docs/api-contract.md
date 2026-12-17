@@ -128,6 +128,8 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
 | POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |
+| POST | `/auth/password-change` | auth (парольный аккаунт, любая роль) | `{currentPassword, newPassword}` (min 8) → **201** `{data:{user}}`; смена пароля, чужие refresh-семьи гасятся |
+| POST | `/auth/password-set` | auth (только passwordless-гость) | `{newPassword}` (min 8) → **201** `{data:{user}}`; апгрейд до парольного аккаунта (`hasPassword=true`) |
 
 Все POST-маршруты отвечают **201** (дефолт Nest) — включая logout (пустое тело) и refresh. `PATCH /auth/me` — **200**.
 
@@ -178,6 +180,25 @@ Multipart-загрузка собственного аватара — **люб�
   `avatarUrl` присутствует во всех auth-ответах (login/register/me/patch/avatar).
 - Throttle: **10 запросов/мин** на IP (как у `PATCH /auth/me`).
 - Аудит: событие `avatar.updated` в `public.audit_logs` (before/after — только `avatarUrl`).
+
+### Пароли — `POST /auth/password-change` и `/auth/password-set` (O2)
+
+Оба маршрута требуют авторизацию (любая роль, включая CUSTOMER) и работают только с СОБСТВЕННЫМ аккаунтом.
+
+| Маршрут | Тело | Условие | Ответ |
+|---|---|---|---|
+| `POST /auth/password-change` | `{ currentPassword, newPassword }` | только `passwordHash != null` (парольный аккаунт) | `201 {data:{user}}` (`hasPassword=true`) |
+| `POST /auth/password-set` | `{ newPassword }` | только `passwordHash == null` (passwordless-гость) | `201 {data:{user}}` (`hasPassword` false → true) |
+
+Правила:
+
+- `newPassword`: строка 8–200 символов (как при регистрации/сбросе); короче → `422 VALIDATION_ERROR`. `currentPassword`: nonempty string, сверяется scrypt-verify; неверный → `401 UNAUTHORIZED`.
+- Неподходящий тип аккаунта → `422 VALIDATION_ERROR` (гость на change: «установите пароль через /auth/password-set»; парольный на set: «используйте /auth/password-change»).
+- Новый хеш — тот же scrypt (`node:crypto`), что и при регистрации; открытый пароль не попадает ни в ответ, ни в аудит, ни в хеш-поле ответа.
+- **Сессии**: после успеха `TokensService.revokeOtherFamilies(userId, familyId)` гасит все активные refresh-семьи пользователя, КРОМЕ текущей (familyId из claim access-JWT). Текущая сессия продолжает работать; остальные устройства должны войти заново. Access-токены старого образца без claim `familyId` → безопасный фолбэк (гасим все сессии).
+- `hasPassword` в UserResponse обновляется (set: false → true); фронтенд дополнительно вызывает `GET /auth/me` (`refreshUser`) после успеха.
+- Throttle: **10 запросов/мин** на IP на каждый из маршрутов.
+- Аудит: `password.changed` / `password.set` в `public.audit_logs`; before/after содержат только `hasPassword` (без хеша/пароля).
 
 ### Меню
 

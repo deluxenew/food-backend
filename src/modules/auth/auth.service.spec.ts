@@ -11,11 +11,14 @@
  * конфликт карточки → 409 без мутаций (атомарность), STAFF карточку не трогает.
  * O1: updateAvatar (POST /auth/avatar) — avatarUrl в ответе, previousUrl
  * передаётся saveAvatar, аудит avatar.updated (before/after — только URL).
+ * O2: changePassword/setPassword — scrypt, смена/установка только для
+ * соответствующих аккаунтов, гашение чужих refresh-семей (текущая остаётся),
+ * аудит password.changed/password.set (только hasPassword, без хешей).
  * Все внешние зависимости замоканы — инфраструктура не нужна.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service';
-import { profileUpdateSchema } from './dto/auth.dto';
+import { profileUpdateSchema, passwordChangeSchema, passwordSetSchema } from './dto/auth.dto';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 
 const mocks = vi.hoisted(() => ({
@@ -44,6 +47,10 @@ const mocks = vi.hoisted(() => ({
   avatarUrlResult: null as string | null,
   /** O1: вызовы UsersRepository.setAvatar. */
   setAvatarCalls: [] as Array<{ id: string; avatarUrl: string }>,
+  /** O2: вызовы UsersRepository.setPassword. */
+  setPasswordCalls: [] as Array<{ id: string; passwordHash: string }>,
+  /** O2: вызовы TokensService.revokeOtherFamilies. */
+  revokeCalls: [] as Array<{ userId: string; familyId?: string }>,
 }));
 
 vi.mock('../../database/connection', () => ({ db: {}, pool: { end: async () => {} } }));
@@ -113,6 +120,9 @@ function makeService(): AuthService {
       mocks.setAvatarCalls.push({ id, avatarUrl });
       return userRow({ avatarUrl });
     },
+    setPassword: async (id: string, passwordHash: string) => {
+      mocks.setPasswordCalls.push({ id, passwordHash });
+    },
     getTenantSlug: async () => mocks.tenantSlug,
     getTenantPlan: async () => null,
   };
@@ -129,7 +139,12 @@ function makeService(): AuthService {
       return mocks.avatarUrlResult ?? `/uploads/avatars/${userId}.png`;
     },
   };
-  return new AuthService(users as never, password as never, {} as never, {} as never, avatars as never);
+  const tokens = {
+    revokeOtherFamilies: async (userId: string, familyId?: string) => {
+      mocks.revokeCalls.push({ userId, familyId });
+    },
+  };
+  return new AuthService(users as never, password as never, tokens as never, {} as never, avatars as never);
 }
 
 /** Ожидание AppError с возвратом ошибки для проверки code/httpStatus/details. */
@@ -158,6 +173,8 @@ beforeEach(() => {
   mocks.avatarSaveCalls = [];
   mocks.avatarUrlResult = null;
   mocks.setAvatarCalls = [];
+  mocks.setPasswordCalls = [];
+  mocks.revokeCalls = [];
 });
 
 describe('profileUpdateSchema', () => {
@@ -435,5 +452,124 @@ describe('AuthService.updateAvatar (O1, POST /auth/avatar)', () => {
 
     expect(mocks.avatarSaveCalls).toHaveLength(0);
     expect(mocks.setAvatarCalls).toHaveLength(0);
+  });
+});
+
+describe('схемы пароля (O2)', () => {
+  it('passwordChangeSchema: currentPassword обязателен, новый — min 8', () => {
+    expect(passwordChangeSchema.safeParse({ currentPassword: 'old', newPassword: 'short' }).success).toBe(false);
+    expect(passwordChangeSchema.safeParse({ newPassword: 'NewSecret123!' }).success).toBe(false);
+    const ok = passwordChangeSchema.safeParse({ currentPassword: 'old', newPassword: 'NewSecret123!', role: 'ADMIN' });
+    expect(ok.success).toBe(true);
+    expect(ok.success && ok.data).toEqual({ currentPassword: 'old', newPassword: 'NewSecret123!' });
+  });
+
+  it('passwordSetSchema: min 8, unknown-поля strip-ятся', () => {
+    expect(passwordSetSchema.safeParse({ newPassword: 'short' }).success).toBe(false);
+    const ok = passwordSetSchema.safeParse({ newPassword: 'NewSecret123!', passwordHash: 'hack' });
+    expect(ok.success).toBe(true);
+    expect(ok.success && ok.data).toEqual({ newPassword: 'NewSecret123!' });
+  });
+});
+
+describe('AuthService.changePassword / setPassword (O2)', () => {
+  const change = { currentPassword: 'OldSecret123!', newPassword: 'NewSecret123!' };
+  const set = { newPassword: 'NewSecret123!' };
+
+  it('смена: verify текущего → scrypt-hash нового → setPassword → гашение чужих семей', async () => {
+    mocks.userRow = userRow();
+
+    const res = await makeService().changePassword('user-1', change, 'family-A');
+
+    expect(mocks.verifyCalls).toEqual([{ password: 'OldSecret123!', hash: 'scrypt$32768$8$1$salt$hash' }]);
+    expect(mocks.setPasswordCalls).toEqual([{ id: 'user-1', passwordHash: 'hashed:NewSecret123!' }]);
+    expect(mocks.revokeCalls).toEqual([{ userId: 'user-1', familyId: 'family-A' }]);
+    expect(res.user.hasPassword).toBe(true);
+    expect(res.user.email).toBe('ivan@example.com');
+    // Ни хеш, ни пароль в ответ не попадают.
+    expect(JSON.stringify(res.user)).not.toContain('scrypt');
+    expect(JSON.stringify(res.user)).not.toContain('NewSecret123!');
+  });
+
+  it('смена: неверный currentPassword → 401; nothing мутирует', async () => {
+    mocks.userRow = userRow();
+    mocks.verifyResult = false;
+
+    const err = await expectAppError(makeService().changePassword('user-1', change, 'family-A'));
+    expect(err.code).toBe(ErrorCode.UNAUTHORIZED);
+    expect(mocks.setPasswordCalls).toHaveLength(0);
+    expect(mocks.revokeCalls).toHaveLength(0);
+    expect(mocks.auditEntries).toHaveLength(0);
+  });
+
+  it('смена: гость без пароля → 422; гейт не вызывается', async () => {
+    mocks.userRow = userRow({ passwordHash: null });
+
+    const err = await expectAppError(makeService().changePassword('user-1', change, 'family-A'));
+    expect(err.code).toBe(ErrorCode.VALIDATION_ERROR);
+    expect(mocks.verifyCalls).toHaveLength(0);
+    expect(mocks.setPasswordCalls).toHaveLength(0);
+    expect(mocks.revokeCalls).toHaveLength(0);
+  });
+
+  it('смена/установка: нет пользователя или неактивен → 401', async () => {
+    const err1 = await expectAppError(makeService().changePassword('missing', change));
+    expect(err1.code).toBe(ErrorCode.UNAUTHORIZED);
+
+    mocks.userRow = userRow({ isActive: false });
+    const err2 = await expectAppError(makeService().setPassword('user-1', set));
+    expect(err2.code).toBe(ErrorCode.UNAUTHORIZED);
+    expect(mocks.setPasswordCalls).toHaveLength(0);
+  });
+
+  it('смена: старый access-токен без familyId → ревок получает undefined (фолбэк)', async () => {
+    mocks.userRow = userRow();
+    await makeService().changePassword('user-1', change);
+    expect(mocks.revokeCalls).toEqual([{ userId: 'user-1', familyId: undefined }]);
+  });
+
+  it('установка: гость → scrypt-hash, hasPassword=true в ответе, чужие семьи гасятся', async () => {
+    mocks.userRow = userRow({ passwordHash: null });
+
+    const res = await makeService().setPassword('user-1', set, 'family-B');
+
+    expect(mocks.verifyCalls).toHaveLength(0);
+    expect(mocks.setPasswordCalls).toEqual([{ id: 'user-1', passwordHash: 'hashed:NewSecret123!' }]);
+    expect(mocks.revokeCalls).toEqual([{ userId: 'user-1', familyId: 'family-B' }]);
+    expect(res.user.hasPassword).toBe(true);
+    expect(JSON.stringify(res.user)).not.toContain('scrypt');
+  });
+
+  it('установка: парольный аккаунт → 422, мутаций нет', async () => {
+    mocks.userRow = userRow();
+    const err = await expectAppError(makeService().setPassword('user-1', set, 'family-B'));
+    expect(err.code).toBe(ErrorCode.VALIDATION_ERROR);
+    expect(mocks.setPasswordCalls).toHaveLength(0);
+    expect(mocks.revokeCalls).toHaveLength(0);
+    expect(mocks.auditEntries).toHaveLength(0);
+  });
+
+  it('аудит: password.changed / password.set — только hasPassword, без хеша', async () => {
+    mocks.userRow = userRow();
+    await makeService().changePassword('user-1', change, 'family-A');
+    mocks.userRow = userRow({ passwordHash: null });
+    await makeService().setPassword('user-1', set, 'family-B');
+
+    expect(mocks.auditEntries).toHaveLength(2);
+    expect(mocks.auditEntries[0]).toMatchObject({
+      action: 'password.changed',
+      entityType: 'user',
+      entityId: 'user-1',
+      before: { hasPassword: true },
+      after: { hasPassword: true },
+      requestId: 'req-1',
+    });
+    expect(mocks.auditEntries[1]).toMatchObject({
+      action: 'password.set',
+      before: { hasPassword: false },
+      after: { hasPassword: true },
+    });
+    expect(JSON.stringify(mocks.auditEntries)).not.toContain('scrypt');
+    expect(JSON.stringify(mocks.auditEntries)).not.toContain('NewSecret123!');
   });
 });

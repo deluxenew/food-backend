@@ -17,6 +17,8 @@ import type {
   CustomerDto,
   CustomerRegisterDto,
   LoginDto,
+  PasswordChangeDto,
+  PasswordSetDto,
   ProfileUpdateDto,
   RegisterDto,
   TokenPairResponse,
@@ -299,6 +301,55 @@ export class AuthService {
     return { user: await this.toUserResponse(updated) };
   }
 
+  /**
+   * O2: смена пароля (POST /auth/password-change) — только аккаунт С паролем.
+   * Текущий пароль сверяется scrypt-verify (константное время); новый хешируется
+   * тем же scrypt (min 8 — на уровне zod-схемы). После успеха чужие refresh-семьи
+   * гасятся (TokensService.revokeOtherFamilies), текущая (familyId из JWT) жива.
+   * Аудит password.changed — без хешей/паролей.
+   */
+  async changePassword(userId: string, dto: PasswordChangeDto, familyId?: string): Promise<{ user: UserResponse }> {
+    const user = await this.users.findById(userId);
+    if (!user || !user.isActive) {
+      throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь не найден');
+    }
+    if (!user.passwordHash) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, 'У аккаунта нет пароля — установите его через /auth/password-set');
+    }
+    const ok = await this.password.verify(dto.currentPassword, user.passwordHash);
+    if (!ok) {
+      throw new AppError(ErrorCode.UNAUTHORIZED, 'Неверный текущий пароль');
+    }
+    const hash = await this.password.hash(dto.newPassword);
+    await this.users.setPassword(userId, hash);
+    await this.tokens.revokeOtherFamilies(userId, familyId);
+    await this.recordPasswordAudit(user, 'password.changed');
+    // Хеш наружу не отдаётся — only hasPassword в UserResponse.
+    return { user: await this.toUserResponse({ ...user, passwordHash: hash }) };
+  }
+
+  /**
+   * O2: установка пароля (POST /auth/password-set) — только passwordless-гость
+   * (passwordHash == null). Апгрейд до парольного аккаунта: hasPassword → true.
+   * Парольный аккаунт сюда не пускаем (422 — используй password-change).
+   * Чужие refresh-семьи гасятся так же, как при смене; текущая сохраняется.
+   * Аудит password.set — без хешей/паролей.
+   */
+  async setPassword(userId: string, dto: PasswordSetDto, familyId?: string): Promise<{ user: UserResponse }> {
+    const user = await this.users.findById(userId);
+    if (!user || !user.isActive) {
+      throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь не найден');
+    }
+    if (user.passwordHash != null) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, 'У аккаунта уже есть пароль — используйте /auth/password-change');
+    }
+    const hash = await this.password.hash(dto.newPassword);
+    await this.users.setPassword(userId, hash);
+    await this.tokens.revokeOtherFamilies(userId, familyId);
+    await this.recordPasswordAudit(user, 'password.set');
+    return { user: await this.toUserResponse({ ...user, passwordHash: hash }) };
+  }
+
   /** UserResponse с slug точки: фронтенд использует его для X-Tenant-Slug. */
   private async toUserResponse(user: UserRow): Promise<UserResponse> {
     const tenantSlug = user.tenantId ? await this.users.getTenantSlug(user.tenantId) : null;
@@ -349,6 +400,27 @@ export class AuthService {
         entityId: after.id,
         before: { avatarUrl: before.avatarUrl },
         after: { avatarUrl: after.avatarUrl },
+        requestId: requestContext.requestId() ?? null,
+      });
+    } catch {
+      // Аудит не должен ронять ответ.
+    }
+  }
+
+  /**
+   * Аудит O2: password.changed / password.set — before/after содержат только
+   * hasPassword. Хеш пароля в журнал НЕ попадает (ни в логах, ни в ответе).
+   */
+  private async recordPasswordAudit(before: UserRow, action: 'password.changed' | 'password.set'): Promise<void> {
+    try {
+      await recordAudit({
+        tenantId: before.tenantId,
+        userId: before.id,
+        action,
+        entityType: 'user',
+        entityId: before.id,
+        before: { hasPassword: before.passwordHash != null },
+        after: { hasPassword: true },
         requestId: requestContext.requestId() ?? null,
       });
     } catch {
