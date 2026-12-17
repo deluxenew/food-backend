@@ -11,6 +11,7 @@ export * from './stations';
 export * from './queue-items';
 export * from './couriers';
 export * from './delivery-orders';
+export * from './courier-ratings';
 export * from './order-stats-daily';
 export * from './ad-stats-daily';
 export * from './order-number-seq';

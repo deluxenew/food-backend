@@ -11,7 +11,7 @@
  * Деньги везде в копейках (bigint). Пароль всех демо-пользователей ChangeMe123!.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { Logger } from '@nestjs/common';
 import { pool, db, closeDatabase } from './connection';
 import { provisionTenantSchema } from './tenant-schema.service';
@@ -32,6 +32,7 @@ import { products } from './schema/tenant/products';
 import { productModifiers } from './schema/tenant/product-modifiers';
 import { modifierOptions } from './schema/tenant/modifier-options';
 import { couriers } from './schema/tenant/couriers';
+import { courierRatings } from './schema/tenant/courier-ratings';
 import { customers } from './schema/tenant/customers';
 import { orders } from './schema/tenant/orders';
 import { orderItems } from './schema/tenant/order-items';
@@ -434,6 +435,26 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
         { tenantId, name: 'Иван Курьер', phone: '+79000000010', status: 'AVAILABLE' },
         { tenantId, name: 'Пётр Курьер', phone: '+79000000011', status: 'OFFLINE' },
       ]);
+    }
+
+    // --- Демо-оценки курьеров (идемпотентно: UNIQUE delivery_id) ---
+    const deliveredWithCourier = await tx
+      .select({ id: deliveryOrders.id })
+      .from(deliveryOrders)
+      .where(
+        and(
+          eq(deliveryOrders.tenantId, tenantId),
+          eq(deliveryOrders.status, 'DELIVERED'),
+          sql`${deliveryOrders.courierId} IS NOT NULL`,
+        ),
+      )
+      .limit(10);
+    if (deliveredWithCourier.length > 0) {
+      const starsCycle = [5, 4, 5, 5, 4];
+      await tx
+        .insert(courierRatings)
+        .values(deliveredWithCourier.map((d, i) => ({ tenantId, deliveryId: d.id, stars: starsCycle[i % starsCycle.length]! })))
+        .onConflictDoNothing({ target: courierRatings.deliveryId });
     }
 
     // --- Клиенты ---

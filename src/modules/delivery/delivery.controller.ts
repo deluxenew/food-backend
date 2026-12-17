@@ -11,7 +11,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { DeliveryService } from './delivery.service';
-import { courierAssignSchema, deliveryStatusUpdateSchema, feeCalcSchema, type CourierAssignDto, type DeliveryStatusUpdateDto, type FeeCalcDto } from './dto/delivery.dto';
+import { courierAssignSchema, courierRatingOverrideSchema, deliveryStatusUpdateSchema, feeCalcSchema, orderRatingSchema, type CourierAssignDto, type CourierRatingOverrideDto, type DeliveryStatusUpdateDto, type FeeCalcDto, type OrderRatingDto } from './dto/delivery.dto';
 
 /** Публичный расчёт доставки для витрины ( зона + тариф ). */
 @Controller('tenant/delivery')
@@ -61,6 +61,39 @@ export class CourierDirectoryController {
   @Get()
   async list(@CurrentTenant() tenant: { id: string } | undefined) {
     return this.delivery.listCouriers(requireTenantId(tenant));
+  }
+
+  /** Ручная коррекция рейтинга — только владелец точки. */
+  @Patch(':id/rating')
+  @Roles('TENANT_OWNER')
+  async setRating(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: courierRatingOverrideSchema })) dto: CourierRatingOverrideDto,
+  ) {
+    return this.delivery.setCourierRatingOverride(requireTenantId(tenant), id, dto.ratingHundredths);
+  }
+}
+
+/** Публичные оценки доставленных заказов (витрина): GET/POST без JWT. */
+@Controller('tenant/orders')
+export class OrderRatingController {
+  constructor(private readonly delivery: DeliveryService) {}
+
+  @Public()
+  @Get(':orderId/rating')
+  async getRating(@CurrentTenant() tenant: { id: string } | undefined, @Param('orderId') orderId: string) {
+    return this.delivery.getOrderRating(requireTenantId(tenant), orderId);
+  }
+
+  @Public()
+  @Post(':orderId/rating')
+  async rate(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('orderId') orderId: string,
+    @Body(zodPipe({ body: orderRatingSchema })) dto: OrderRatingDto,
+  ) {
+    return this.delivery.rateOrder(requireTenantId(tenant), orderId, dto.stars, dto.customerPhone);
   }
 }
 

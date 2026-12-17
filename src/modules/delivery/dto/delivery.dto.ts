@@ -13,6 +13,23 @@ export const courierAssignSchema = z.object({
   courierId: z.string().uuid(),
 });
 
+/** Публичная оценка доставленного заказа (витрина): звёзды 1–5. */
+export const orderRatingSchema = z.object({
+  stars: z.number().int().min(1).max(5),
+  /** Сверка с телефоном заказа; обязателен, если телефон у заказа есть. */
+  customerPhone: z
+    .string()
+    .regex(/^\+?[0-9]{10,15}$/)
+    .optional(),
+});
+
+/** Ручная коррекция рейтинга курьера владельцем: сотые 0–500 или null (сброс). */
+export const courierRatingOverrideSchema = z.object({
+  ratingHundredths: z.number().int().min(0).max(500).nullable(),
+});
+
 export type DeliveryStatusUpdateDto = z.infer<typeof deliveryStatusUpdateSchema>;
 export type FeeCalcDto = z.infer<typeof feeCalcSchema>;
 export type CourierAssignDto = z.infer<typeof courierAssignSchema>;
+export type OrderRatingDto = z.infer<typeof orderRatingSchema>;
+export type CourierRatingOverrideDto = z.infer<typeof courierRatingOverrideSchema>;

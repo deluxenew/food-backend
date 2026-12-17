@@ -1,8 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
-import { withTenantTx } from '../../database/with-tenant-tx';
+import { and, avg, count, desc, eq, isNull, sql } from 'drizzle-orm';
+import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
 import { couriers } from '../../database/schema/tenant/couriers';
+import { courierRatings } from '../../database/schema/tenant/courier-ratings';
+import { customers } from '../../database/schema/tenant/customers';
 import { orders } from '../../database/schema/tenant/orders';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
@@ -37,6 +39,54 @@ export const DELIVERY_TRANSITIONS: Record<string, readonly string[]> = {
   DELIVERED: [],
   CANCELLED: [],
 };
+
+/** Рейтинг курьера для API: отображаемый (override или AVG оценок) + счётчик. */
+export interface CourierRatingSummary {
+  ratingHundredths: number | null;
+  ratingCount: number;
+  ratingOverrideHundredths: number | null;
+}
+
+export interface CourierListItem {
+  id: string;
+  name: string;
+  phone: string;
+  status: string;
+  currentOrderId: string | null;
+  ratingHundredths: number | null;
+  ratingCount: number;
+  ratingOverrideHundredths: number | null;
+}
+
+/** AVG оценок клиентов по курьеру (оценки привязаны к доставкам с курьером). */
+async function fetchRatingAggregates(tx: TenantTx, tenantId: string): Promise<Map<string, { avgStars: number; count: number }>> {
+  const rows = await tx
+    .select({
+      courierId: deliveryOrders.courierId,
+      avgStars: avg(courierRatings.stars),
+      cnt: count(courierRatings.id),
+    })
+    .from(courierRatings)
+    .innerJoin(deliveryOrders, eq(courierRatings.deliveryId, deliveryOrders.id))
+    .where(and(eq(courierRatings.tenantId, tenantId), sql`${deliveryOrders.courierId} IS NOT NULL`))
+    .groupBy(deliveryOrders.courierId);
+  return new Map(rows.filter((r) => r.courierId !== null).map((r) => [r.courierId!, { avgStars: Number(r.avgStars ?? 0), count: Number(r.cnt ?? 0) }]));
+}
+
+function toCourierListItem(row: typeof couriers.$inferSelect, aggregates: Map<string, { avgStars: number; count: number }>): CourierListItem {
+  const agg = aggregates.get(row.id);
+  const autoHundredths = agg && agg.count > 0 ? Math.round(agg.avgStars * 100) : null;
+  return {
+    id: row.id,
+    name: row.name,
+    phone: row.phone,
+    status: row.status,
+    currentOrderId: row.currentOrderId,
+    ratingHundredths: row.ratingOverrideHundredths ?? autoHundredths,
+    ratingCount: agg?.count ?? 0,
+    ratingOverrideHundredths: row.ratingOverrideHundredths,
+  };
+}
 
 @Injectable()
 export class DeliveryService {
@@ -77,21 +127,81 @@ export class DeliveryService {
     });
   }
 
-  /** Справочник курьеров точки (для админ-панели). */
-  async listCouriers(tenantId: string): Promise<Array<{ id: string; name: string; phone: string; status: string; currentOrderId: string | null }>> {
+  /** Справочник курьеров точки (для админ-панели), с рейтингом. */
+  async listCouriers(tenantId: string): Promise<CourierListItem[]> {
     return withTenantTx(tenantId, async (tx) => {
       const rows = await tx
         .select()
         .from(couriers)
         .where(and(eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
         .orderBy(desc(couriers.createdAt));
-      return rows.map((c) => ({
-        id: c.id,
-        name: c.name,
-        phone: c.phone,
-        status: c.status,
-        currentOrderId: c.currentOrderId,
-      }));
+      const aggregates = await fetchRatingAggregates(tx, tenantId);
+      return rows.map((c) => toCourierListItem(c, aggregates));
+    });
+  }
+
+  /**
+   * Ручная коррекция рейтинга курьера владельцем.
+   * value = сотые 0–500; null — сбросить коррекцию (рейтинг снова авто по оценкам).
+   */
+  async setCourierRatingOverride(tenantId: string, courierId: string, value: number | null): Promise<CourierListItem> {
+    return withTenantTx(tenantId, async (tx) => {
+      const [courier] = await tx
+        .select()
+        .from(couriers)
+        .where(and(eq(couriers.id, courierId), eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+        .limit(1);
+      if (!courier) throw new AppError(ErrorCode.NOT_FOUND, 'Курьер не найден');
+
+      await tx.update(couriers).set({ ratingOverrideHundredths: value }).where(eq(couriers.id, courierId));
+
+      const aggregates = await fetchRatingAggregates(tx, tenantId);
+      const updated = { ...courier, ratingOverrideHundredths: value };
+      return toCourierListItem(updated, aggregates);
+    });
+  }
+
+  /** Оценка заказа клиентом (витрина): публичный POST по доставленному заказу. */
+  async rateOrder(tenantId: string, orderId: string, stars: number, customerPhone?: string | undefined): Promise<{ orderId: string; deliveryId: string; stars: number }> {
+    return withTenantTx(tenantId, async (tx) => {
+      const [order] = await tx.select({ id: orders.id, customerId: orders.customerId }).from(orders).where(eq(orders.id, orderId)).limit(1);
+      if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+
+      const [delivery] = await tx.select({ id: deliveryOrders.id, status: deliveryOrders.status }).from(deliveryOrders).where(eq(deliveryOrders.orderId, orderId)).limit(1);
+      if (!delivery) throw new AppError(ErrorCode.VALIDATION_ERROR, 'Заказ не является доставкой');
+      if (delivery.status !== 'DELIVERED') {
+        throw new AppError(ErrorCode.VALIDATION_ERROR, 'Заказ ещё не доставлен — оценка недоступна');
+      }
+
+      // Сверка телефона: если у заказа есть клиент с телефоном — он обязателен и должен совпадать.
+      if (order.customerId) {
+        const [customer] = await tx.select({ phone: customers.phone }).from(customers).where(eq(customers.id, order.customerId)).limit(1);
+        if (customer) {
+          if (!customerPhone) throw new AppError(ErrorCode.FORBIDDEN, 'Укажите телефон заказа для оценки');
+          if (customerPhone.replace(/\s+/g, '') !== customer.phone.replace(/\s+/g, '')) {
+            throw new AppError(ErrorCode.FORBIDDEN, 'Телефон не совпадает с телефоном заказа');
+          }
+        }
+      }
+
+      const existing = await tx.select({ id: courierRatings.id }).from(courierRatings).where(eq(courierRatings.deliveryId, delivery.id)).limit(1);
+      if (existing.length > 0) throw new AppError(ErrorCode.CONFLICT, 'Оценка этого заказа уже оставлена');
+
+      await tx.insert(courierRatings).values({ tenantId, deliveryId: delivery.id, stars, customerPhone: customerPhone ?? null });
+      return { orderId, deliveryId: delivery.id, stars };
+    });
+  }
+
+  /** Уже оставленная оценка заказа (null — не оценён). */
+  async getOrderRating(tenantId: string, orderId: string): Promise<{ stars: number | null }> {
+    return withTenantTx(tenantId, async (tx) => {
+      const rows = await tx
+        .select({ stars: courierRatings.stars })
+        .from(courierRatings)
+        .innerJoin(deliveryOrders, eq(courierRatings.deliveryId, deliveryOrders.id))
+        .where(and(eq(courierRatings.tenantId, tenantId), eq(deliveryOrders.orderId, orderId)))
+        .limit(1);
+      return { stars: rows[0]?.stars ?? null };
     });
   }
 
