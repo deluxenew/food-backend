@@ -6,6 +6,7 @@ export const categories = pgTable('categories', {
   name: varchar('name', { length: 200 }).notNull(),
   slug: varchar('slug', { length: 100 }).notNull(),
   description: text('description'),
+  icon: varchar('icon', { length: 64 }),
   sortOrder: integer('sort_order').notNull().default(0),
   isActive: boolean('is_active').notNull().default(true),
   parentId: uuid('parent_id'),

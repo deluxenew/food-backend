@@ -13,6 +13,7 @@ export const products = pgTable(
     priceKopecks: bigint('price_kopecks', { mode: 'number' }).notNull(),
     oldPriceKopecks: bigint('old_price_kopecks', { mode: 'number' }),
     imageUrl: varchar('image_url', { length: 500 }),
+    icon: varchar('icon', { length: 64 }),
     isAvailable: boolean('is_available').notNull().default(true),
     preparationTimeMin: integer('preparation_time_min').notNull().default(10),
     weightGrams: integer('weight_grams'),
