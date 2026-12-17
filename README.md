@@ -106,3 +106,12 @@ docs/          документация (см. выше)
   OTP не реализован: это единственные разрешённые «не-доделанные» места.
 - Admin-CRUD меню возвращает сырые копейки числом (`priceKopecks`) — осознанное отклонение
   от «везде строки» ради точности редактирования (см. api-contract.md).
+- Иконки меню (A2): у категорий и товаров поле `icon` (`set:name` ≤64, iconify) в публичном
+  `/menu` и в сырых admin-строках; seed идемпотентно раздаёт демо-иконки `fluent-emoji:*`
+  (заполняет только пустые `icon`). Frontend рендерит их из offline-подмножества
+  (`npm run icons:subset`), запросов к api.iconify.design нет.
+- Профиль (B1/B2): `PATCH /auth/me` — белый список name/email/phone, гейт `currentPassword`
+  при смене email/phone у аккаунта С паролем (401), глобальная уникальность (409
+  `details.field`), пустое тело 422, throttle 10/мин; для CUSTOMER карточка `customers`
+  синхронизируется в той же транзакции. `UserResponse` несёт `hasPassword`/`phone`
+  (login/register/me/patch).
