@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Patch, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, Patch, Post, Req, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
+import multer from 'multer';
 import type { Request } from 'express';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { Public } from '../../common/decorators/public.decorator';
@@ -29,6 +31,15 @@ import { PasswordResetService } from './password-reset.service';
 function tokenMeta(req: Request): { userAgent?: string; ip?: string } {
   return { userAgent: req.headers['user-agent'], ip: req.ip };
 }
+
+/**
+ * Multipart-загрузка аватара: memoryStorage (pure JS), лимит 5 МБ.
+ * MulterError LIMIT_FILE_SIZE маппится в 413 FILE_TOO_LARGE в GlobalExceptionFilter.
+ */
+const uploadAvatarInterceptor = FileInterceptor('file', {
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
 
 /** Tenant-слаг витрины из query (?tenant=slug); /auth не проходит tenant-middleware. */
 function requireTenantSlug(req: Request): string {
@@ -87,6 +98,20 @@ export class AuthController {
   @Throttle({ default: { limit: 10, ttl: 60 } })
   async updateMe(@CurrentUser() user: { id: string }, @Body(zodPipe({ body: profileUpdateSchema })) dto: ProfileUpdateDto) {
     return this.auth.updateProfile(user.id, dto);
+  }
+
+  /**
+   * Загрузка аватара (O1) — любая роль, включая CUSTOMER. Multipart-поле
+   * "file", jpeg/png/webp ≤5 МБ + magic bytes (та же валидация, что у фото
+   * меню — src/common/uploads/image-file). Хранение /uploads/avatars/<userId>.<ext>,
+   * статика вне /api с CORP-заголовком (main.ts). Ответ: { user: UserResponse }
+   * с обновлённым avatarUrl. Throttle как у PATCH /auth/me: мутация редкая.
+   */
+  @Post('avatar')
+  @Throttle({ default: { limit: 10, ttl: 60 } })
+  @UseInterceptors(uploadAvatarInterceptor)
+  async uploadAvatar(@CurrentUser() user: { id: string }, @UploadedFile() file: Express.Multer.File | undefined) {
+    return this.auth.updateAvatar(user.id, file);
   }
 
   /**

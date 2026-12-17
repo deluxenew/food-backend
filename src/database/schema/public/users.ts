@@ -20,6 +20,8 @@ export const users = publicSchema.table(
     phone: varchar('phone', { length: 32 }).unique(),
     // CUSTOMER может быть без пароля (гостевой вход).
     passwordHash: varchar('password_hash', { length: 200 }),
+    // URL аватара (O1): /uploads/avatars/<userId>.<ext>; NULL — не загружен.
+    avatarUrl: varchar('avatar_url', { length: 500 }),
     name: varchar('name', { length: 200 }).notNull(),
     role: userRoleEnum('role').notNull(),
     // NULL только для SUPER_ADMIN (проверяется CHECK в миграции).

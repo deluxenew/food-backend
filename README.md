@@ -115,3 +115,6 @@ docs/          документация (см. выше)
   `details.field`), пустое тело 422, throttle 10/мин; для CUSTOMER карточка `customers`
   синхронизируется в той же транзакции. `UserResponse` несёт `hasPassword`/`phone`
   (login/register/me/patch).
+- Аватар (O1): `POST /auth/avatar` (любая роль) — multipart `file`, валидация как у фото
+  меню (jpeg/png/webp ≤5 МБ, magic bytes), хранение `/uploads/avatars/<userId>.<ext>`
+  (статика вне `/api`, CORP), `avatarUrl` во всех auth-ответах, аудит `avatar.updated`.

@@ -9,6 +9,8 @@
  * B2: синхронизация карточки customers — name-only/смена phone вызывают
  * syncCustomerCardInTx в той же транзакции (старый phone — ключ поиска),
  * конфликт карточки → 409 без мутаций (атомарность), STAFF карточку не трогает.
+ * O1: updateAvatar (POST /auth/avatar) — avatarUrl в ответе, previousUrl
+ * передаётся saveAvatar, аудит avatar.updated (before/after — только URL).
  * Все внешние зависимости замоканы — инфраструктура не нужна.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,6 +38,12 @@ const mocks = vi.hoisted(() => ({
   cardConflict: false,
   /** B2: вызовы syncCustomerCardInTx (payload без tx). */
   syncCalls: [] as Array<{ tenantId: string; data: Record<string, unknown> }>,
+  /** O1: вызовы AvatarUploadService.saveAvatar. */
+  avatarSaveCalls: [] as Array<{ userId: string; previousUrl: string | null | undefined }>,
+  /** O1: результат saveAvatar (URL аватара). */
+  avatarUrlResult: null as string | null,
+  /** O1: вызовы UsersRepository.setAvatar. */
+  setAvatarCalls: [] as Array<{ id: string; avatarUrl: string }>,
 }));
 
 vi.mock('../../database/connection', () => ({ db: {}, pool: { end: async () => {} } }));
@@ -83,6 +91,7 @@ function userRow(overrides: Record<string, unknown> = {}): Record<string, unknow
     email: 'ivan@example.com',
     phone: '+79001234567',
     passwordHash: 'scrypt$32768$8$1$salt$hash',
+    avatarUrl: null,
     name: 'Иван',
     role: 'CUSTOMER',
     tenantId: 'tenant-1',
@@ -100,6 +109,10 @@ function makeService(): AuthService {
       mocks.updateCalls.push({ id, values });
       return mocks.updatedRow;
     },
+    setAvatar: async (id: string, avatarUrl: string) => {
+      mocks.setAvatarCalls.push({ id, avatarUrl });
+      return userRow({ avatarUrl });
+    },
     getTenantSlug: async () => mocks.tenantSlug,
     getTenantPlan: async () => null,
   };
@@ -110,7 +123,13 @@ function makeService(): AuthService {
       return mocks.verifyResult;
     },
   };
-  return new AuthService(users as never, password as never, {} as never, {} as never);
+  const avatars = {
+    saveAvatar: async (userId: string, _file: unknown, previousUrl: string | null | undefined) => {
+      mocks.avatarSaveCalls.push({ userId, previousUrl });
+      return mocks.avatarUrlResult ?? `/uploads/avatars/${userId}.png`;
+    },
+  };
+  return new AuthService(users as never, password as never, {} as never, {} as never, avatars as never);
 }
 
 /** Ожидание AppError с возвратом ошибки для проверки code/httpStatus/details. */
@@ -136,6 +155,9 @@ beforeEach(() => {
   mocks.txCalls = [];
   mocks.cardConflict = false;
   mocks.syncCalls = [];
+  mocks.avatarSaveCalls = [];
+  mocks.avatarUrlResult = null;
+  mocks.setAvatarCalls = [];
 });
 
 describe('profileUpdateSchema', () => {
@@ -361,5 +383,57 @@ describe('AuthService.updateProfile — синхронизация карточ�
     expect(mocks.txCalls).toHaveLength(0);
     expect(mocks.syncCalls).toHaveLength(0);
     expect(mocks.updateCalls).toEqual([{ id: 'user-1', values: { name: 'Новое имя' } }]);
+  });
+});
+
+describe('AuthService.updateAvatar (O1, POST /auth/avatar)', () => {
+  const fakeFile = { buffer: Buffer.from('pixels'), mimetype: 'image/png', size: 6 };
+
+  it('успех: saveAvatar(предыдущий URL) → setAvatar → user.avatarUrl в ответе', async () => {
+    mocks.userRow = userRow();
+    mocks.avatarUrlResult = '/uploads/avatars/user-1.png';
+
+    const res = await makeService().updateAvatar('user-1', fakeFile as never);
+
+    expect(mocks.avatarSaveCalls).toEqual([{ userId: 'user-1', previousUrl: null }]);
+    expect(mocks.setAvatarCalls).toEqual([{ id: 'user-1', avatarUrl: '/uploads/avatars/user-1.png' }]);
+    expect(res.user.avatarUrl).toBe('/uploads/avatars/user-1.png');
+  });
+
+  it('предыдущий avatarUrl передаётся saveAvatar (смена расширения — удаление старого)', async () => {
+    mocks.userRow = userRow({ avatarUrl: '/uploads/avatars/user-1.jpg' });
+    mocks.avatarUrlResult = '/uploads/avatars/user-1.webp';
+
+    const res = await makeService().updateAvatar('user-1', fakeFile as never);
+
+    expect(mocks.avatarSaveCalls).toEqual([{ userId: 'user-1', previousUrl: '/uploads/avatars/user-1.jpg' }]);
+    expect(res.user.avatarUrl).toBe('/uploads/avatars/user-1.webp');
+  });
+
+  it('аудит: avatar.updated с before/after — только avatarUrl', async () => {
+    mocks.userRow = userRow();
+    mocks.avatarUrlResult = '/uploads/avatars/user-1.png';
+
+    await makeService().updateAvatar('user-1', fakeFile as never);
+
+    expect(mocks.auditEntries).toHaveLength(1);
+    const entry = mocks.auditEntries[0]!;
+    expect(entry.action).toBe('avatar.updated');
+    expect(entry.entityType).toBe('user');
+    expect(entry.entityId).toBe('user-1');
+    expect(entry.before).toEqual({ avatarUrl: null });
+    expect(entry.after).toEqual({ avatarUrl: '/uploads/avatars/user-1.png' });
+  });
+
+  it('пользователь не найден / неактивен → 401; файл НЕ сохраняется', async () => {
+    const err1 = await expectAppError(makeService().updateAvatar('missing', fakeFile as never));
+    expect(err1.code).toBe(ErrorCode.UNAUTHORIZED);
+
+    mocks.userRow = userRow({ isActive: false });
+    const err2 = await expectAppError(makeService().updateAvatar('user-1', fakeFile as never));
+    expect(err2.code).toBe(ErrorCode.UNAUTHORIZED);
+
+    expect(mocks.avatarSaveCalls).toHaveLength(0);
+    expect(mocks.setAvatarCalls).toHaveLength(0);
   });
 });

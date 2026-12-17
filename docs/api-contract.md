@@ -123,6 +123,7 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | POST | `/auth/logout` | public | отзыв refresh-токена; тело `{refreshToken}`, ответ — **201 с пустым телом** |
 | GET | `/auth/me` | auth | текущий пользователь |
 | PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1); для CUSTOMER карточка `customers` синхронизируется в той же транзакции (B2) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
+| POST | `/auth/avatar` | auth (любая роль, включая CUSTOMER) | загрузить свой аватар (O1): multipart-поле `file` (jpeg/png/webp ≤5 МБ, magic bytes — та же валидация, что у фото меню) → **201** `{data:{user}}` с обновлённым `avatarUrl`; правила — см. «Аватар» ниже |
 | POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов CUSTOMER; занятый телефон → 401/409, токенов нет (A1) |
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
@@ -147,7 +148,7 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 - **Минимум одно поле** из name/email/phone; пустое тело (или только `currentPassword`) → `422 VALIDATION_ERROR` («Нечего обновлять»).
 - **Уникальность email/phone глобальна** (public.users): значение занято другим аккаунтом → `409 CONFLICT`, `error.details.field = 'email' | 'phone'`.
 - **Гейт пароля**: у аккаунта С паролем (`hasPassword = true`) смена email/phone требует верный `currentPassword`; отсутствует/неверный → `401 UNAUTHORIZED`. Passwordless-гость меняет поля без пароля; смена только name — без пароля у всех. «Смена» = поле передано и значение отличается от текущего.
-- Ответ: `200 {data:{user}}` — UserResponse c `hasPassword: boolean` (хеш не отдаётся).
+- Ответ: `200 {data:{user}}` — UserResponse c `hasPassword: boolean` (хеш не отдаётся) и `avatarUrl: string | null` (O1, см. ниже).
 - Throttle: **10 запросов/мин** на IP (строже глобального 300/мин).
 - Аудит: событие `profile.updated` в `public.audit_logs` (before/after — только name/email/phone, без хеша/пароля).
 - **Карточка клиента (B2)**: для `role = CUSTOMER` карточка `customers` (тенантовая схема) синхронизируется **в той же транзакции**, что и `public.users` (атомарность):
@@ -157,6 +158,26 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
   - до мутаций: новый `phone` уже занят карточкой в тенанте → `409 CONFLICT`, `details.field = 'phone'`, ничего не меняется (rollback);
   - это **единственный легальный путь перезаписи полей карточки** — заказный поток (customer-entry/customer-register) остаётся append-only (A2);
   - не-CUSTOMER ролей карточку не касается.
+
+### Аватар — `POST /auth/avatar` (O1)
+
+Multipart-загрузка собственного аватара — **любая роль**, включая CUSTOMER.
+
+- Тело: multipart-поле `file`. Валидация та же, что у фото меню
+  (`POST /admin/menu/uploads`): **JPEG/PNG/WebP ≤5 МБ**, magic bytes должны
+  соответствовать заявленному mimetype. Нет файла → `422 VALIDATION_ERROR`;
+  >5 МБ → `413 FILE_TOO_LARGE`; иной тип/magic-bytes → `415 FILE_TYPE_INVALID`.
+- Хранение: `UPLOAD_DIR/avatars/<userId>.<ext>` — имя фиксировано на
+  пользователя; повторная загрузка перезаписывает слот, файл СТАРОГО
+  расширения удаляется. Статика отдаётся ВНЕ `/api`-префикса по пути
+  `/uploads/...` с заголовком `Cross-Origin-Resource-Policy: cross-origin`
+  (как фото меню).
+- Ответ: `201 {data:{user}}` — UserResponse с обновлённым
+  `avatarUrl: string | null` (URL вида `/uploads/avatars/<userId>.<ext>`;
+  до загрузки — `null`; фронтенд рисует fallback по инициалам).
+  `avatarUrl` присутствует во всех auth-ответах (login/register/me/patch/avatar).
+- Throttle: **10 запросов/мин** на IP (как у `PATCH /auth/me`).
+- Аудит: событие `avatar.updated` в `public.audit_logs` (before/after — только `avatarUrl`).
 
 ### Меню
 

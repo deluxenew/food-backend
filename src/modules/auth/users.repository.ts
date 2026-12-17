@@ -9,6 +9,8 @@ export interface UserRow {
   email: string | null;
   phone: string | null;
   passwordHash: string | null;
+  /** URL аватара (O1): /uploads/avatars/<userId>.<ext>; null — не загружен. */
+  avatarUrl: string | null;
   name: string;
   role: (typeof userRoleEnum.enumValues)[number];
   tenantId: string | null;
@@ -77,6 +79,16 @@ export class UsersRepository {
       .update(users)
       .set({ passwordHash, updatedAt: new Date() })
       .where(eq(users.id, id));
+  }
+
+  /** Установка URL аватара (O1): возвращает обновлённую строку (для аудита). */
+  async setAvatar(id: string, avatarUrl: string): Promise<UserRow> {
+    const rows = await db
+      .update(users)
+      .set({ avatarUrl, updatedAt: new Date() })
+      .where(eq(users.id, id))
+      .returning();
+    return rows[0]!;
   }
 
   /** План тенанта пользователя (для /auth/me). */

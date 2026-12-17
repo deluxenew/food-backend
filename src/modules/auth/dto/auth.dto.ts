@@ -95,6 +95,12 @@ export interface UserResponse {
    * и показывать форму сброса пароля passwordless-гостям.
    */
   hasPassword: boolean;
+  /**
+   * URL аватара (O1): /uploads/avatars/<userId>.<ext> (статика вне /api,
+   * CORP cross-origin). null — аватар не загружен (фронтенд рисует
+   * fallback по инициалам).
+   */
+  avatarUrl: string | null;
 }
 
 export interface TokenPairResponse {

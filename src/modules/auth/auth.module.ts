@@ -5,6 +5,7 @@ import { configuration } from '../../config/configuration';
 import { MailService } from '../../common/mail/mail.service';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { AvatarUploadService } from './avatar-upload.service';
 import { PasswordService } from './password.service';
 import { PasswordResetService } from './password-reset.service';
 import { TokensService } from './tokens.service';
@@ -25,7 +26,7 @@ import { TenantsModule } from '../tenants/tenants.module';
     TenantsModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, PasswordService, PasswordResetService, TokensService, UsersRepository, MailService],
+  providers: [AuthService, PasswordService, PasswordResetService, TokensService, UsersRepository, AvatarUploadService, MailService],
   exports: [TokensService],
 })
 export class AuthModule {}

@@ -9,6 +9,8 @@ import { requestContext } from '../../common/context/request-context';
 import { PasswordService } from './password.service';
 import { TokensService, type AuthUser, type TokenMeta } from './tokens.service';
 import { UsersRepository, type UserRow } from './users.repository';
+import { AvatarUploadService } from './avatar-upload.service';
+import type { MulterFile } from '../../common/uploads/image-file';
 import { assertCustomerCardPhoneFree, syncCustomerCardInTx, upsertCustomerCard } from './customer-card';
 import { TenantsService } from '../tenants/tenants.service';
 import type {
@@ -32,6 +34,7 @@ export class AuthService {
     private readonly password: PasswordService,
     private readonly tokens: TokensService,
     private readonly tenants: TenantsService,
+    private readonly avatars: AvatarUploadService,
   ) {}
 
   async login(dto: LoginDto, meta: TokenMeta): Promise<TokenPairResponse> {
@@ -277,6 +280,25 @@ export class AuthService {
     return { user: await this.toUserResponse(updated) };
   }
 
+  /**
+   * Загрузка аватара (O1, POST /auth/avatar — любая роль): файл валидируется
+   * тем же assertImageFile, что и фото меню (jpeg/png/webp ≤5 МБ, magic bytes),
+   * хранится /uploads/avatars/<userId>.<ext> (статика вне /api, CORP
+   * cross-origin — см. main.ts). avatarUrl пишется в public.users; повторная
+   * загрузка перезаписывает слот, файл старого расширения удаляется.
+   * Аудит: событие avatar.updated (before/after — только avatarUrl).
+   */
+  async updateAvatar(userId: string, file: MulterFile | undefined): Promise<{ user: UserResponse }> {
+    const user = await this.users.findById(userId);
+    if (!user || !user.isActive) {
+      throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь не найден');
+    }
+    const avatarUrl = await this.avatars.saveAvatar(userId, file, user.avatarUrl);
+    const updated = await this.users.setAvatar(userId, avatarUrl);
+    await this.recordAvatarAudit(user, updated);
+    return { user: await this.toUserResponse(updated) };
+  }
+
   /** UserResponse с slug точки: фронтенд использует его для X-Tenant-Slug. */
   private async toUserResponse(user: UserRow): Promise<UserResponse> {
     const tenantSlug = user.tenantId ? await this.users.getTenantSlug(user.tenantId) : null;
@@ -289,6 +311,7 @@ export class AuthService {
       tenantId: user.tenantId,
       tenantSlug,
       hasPassword: user.passwordHash != null,
+      avatarUrl: user.avatarUrl,
     };
   }
 
@@ -308,6 +331,24 @@ export class AuthService {
         entityId: after.id,
         before: { name: before.name, email: before.email, phone: before.phone },
         after: { name: after.name, email: after.email, phone: after.phone },
+        requestId: requestContext.requestId() ?? null,
+      });
+    } catch {
+      // Аудит не должен ронять ответ.
+    }
+  }
+
+  /** Аудит avatar.updated: before/after — только avatarUrl (без прочих полей). */
+  private async recordAvatarAudit(before: UserRow, after: UserRow): Promise<void> {
+    try {
+      await recordAudit({
+        tenantId: after.tenantId,
+        userId: after.id,
+        action: 'avatar.updated',
+        entityType: 'user',
+        entityId: after.id,
+        before: { avatarUrl: before.avatarUrl },
+        after: { avatarUrl: after.avatarUrl },
         requestId: requestContext.requestId() ?? null,
       });
     } catch {
