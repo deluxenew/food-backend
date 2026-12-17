@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { eq } from 'drizzle-orm';
 import { db } from '../../database/connection';
+import { withTenantTx } from '../../database/with-tenant-tx';
 import { tenants } from '../../database/schema/public/tenants';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { recordAudit } from '../../common/interceptors/audit.interceptor';
@@ -8,7 +9,7 @@ import { requestContext } from '../../common/context/request-context';
 import { PasswordService } from './password.service';
 import { TokensService, type AuthUser, type TokenMeta } from './tokens.service';
 import { UsersRepository, type UserRow } from './users.repository';
-import { upsertCustomerCard } from './customer-card';
+import { assertCustomerCardPhoneFree, syncCustomerCardInTx, upsertCustomerCard } from './customer-card';
 import { TenantsService } from '../tenants/tenants.service';
 import type {
   CustomerDto,
@@ -193,8 +194,15 @@ export class AuthService {
    *  - ГЕЙТ ПАРОЛЯ (security.md): у аккаунта С паролем смена email/phone требует
    *    currentPassword (verify через PasswordService); неверный/отсутствующий → 401.
    *    Passwordless-гость меняет поля без пароля; смена только name — без пароля у всех.
+   *  - B2 (CUSTOMER + тенант): карточка customers синхронизируется В ТОЙ ЖЕ
+   *    транзакции, что и обновление public.users (атомарность). Карточка ищется по (tenantId,
+   *    СТАРЫЙ телефон): нет карточки (легаси) → создать с нулевыми счётчиками;
+   *    есть → перенести на новый phone + перезаписать name/email (единственный
+   *    легальный путь перезаписи полей карточки; заказный поток — append-only, A2).
+   *    До мутаций: новый phone занят карточкой в тенанте → 409 {field:'phone'},
+   *    ничего не меняется. Счётчики истории (ordersCount/totalSpentKopecks/
+   *    lastOrderAt/addresses) не трогаются. Не-CUSTOMER — карточку не трогаем.
    * Аудит: событие profile.updated (audit_logs, before/after без хеша/пароля).
-   * Карточку customers (тенантовую) НЕ трогаем — это задача B2.
    */
   async updateProfile(userId: string, dto: ProfileUpdateDto): Promise<{ user: UserResponse }> {
     const user = await this.users.findById(userId);
@@ -235,11 +243,35 @@ export class AuthService {
       }
     }
 
-    const updated = await this.users.updateProfile(userId, {
+    const payload = {
       ...(name !== undefined ? { name } : {}),
       ...(emailChanged ? { email } : {}),
       ...(phoneChanged ? { phone } : {}),
-    });
+    };
+
+    // B2: для CUSTOMER с тенантом — public.users и карточка customers в одной
+    // транзакции (withTenantTx: search_path = схема тенанта + public). Карточка
+    // ищется по СТАРОМУ телефону; счётчики истории не трогаются.
+    const tenantId = user.role === 'CUSTOMER' ? user.tenantId : null;
+    let updated: UserRow;
+    if (tenantId && user.phone) {
+      updated = await withTenantTx(tenantId, async (tx) => {
+        // До мутаций: новый phone уже занят карточкой в тенанте → 409, Rollback.
+        if (phoneChanged && phone) {
+          await assertCustomerCardPhoneFree(tx, tenantId, phone);
+        }
+        const row = await this.users.updateProfile(userId, payload, tx);
+        await syncCustomerCardInTx(tx, tenantId, {
+          oldPhone: user.phone!,
+          name: row.name,
+          email: row.email,
+          phone: row.phone ?? user.phone!,
+        });
+        return row;
+      });
+    } else {
+      updated = await this.users.updateProfile(userId, payload);
+    }
 
     await this.recordProfileAudit(user, updated);
     return { user: await this.toUserResponse(updated) };

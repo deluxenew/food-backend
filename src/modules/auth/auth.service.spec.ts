@@ -6,6 +6,9 @@
  * пароля, глобальная уникальность email/phone (чужой id → 409 с details.field),
  * нормализация phone/trim email, аудит profile.updated (без хеша), hasPassword
  * в UserResponse, пустой dto → 422 на уровне схемы.
+ * B2: синхронизация карточки customers — name-only/смена phone вызывают
+ * syncCustomerCardInTx в той же транзакции (старый phone — ключ поиска),
+ * конфликт карточки → 409 без мутаций (атомарность), STAFF карточку не трогает.
  * Все внешние зависимости замоканы — инфраструктура не нужна.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,9 +30,37 @@ const mocks = vi.hoisted(() => ({
   verifyCalls: [] as Array<{ password: string; hash: string }>,
   auditEntries: [] as Array<Record<string, unknown>>,
   tenantSlug: 'demo-shaurma',
+  /** B2: вызовы withTenantTx (id тенанта). */
+  txCalls: [] as string[],
+  /** B2: карточка с новым phone занята → assertCustomerCardPhoneFree бросает 409. */
+  cardConflict: false,
+  /** B2: вызовы syncCustomerCardInTx (payload без tx). */
+  syncCalls: [] as Array<{ tenantId: string; data: Record<string, unknown> }>,
 }));
 
 vi.mock('../../database/connection', () => ({ db: {}, pool: { end: async () => {} } }));
+vi.mock('../../database/with-tenant-tx', () => ({
+  withTenantTx: (tenantId: string, fn: (tx: unknown) => Promise<unknown>) => {
+    mocks.txCalls.push(tenantId);
+    return fn({ tx: 'fake' });
+  },
+}));
+vi.mock('./customer-card', async () => {
+  const { AppError, ErrorCode } = await import('../../common/errors/app-error');
+  return {
+    upsertCustomerCard: async () => {},
+    assertCustomerCardPhoneFree: async (_tx: unknown, _tenantId: string, _phone: string) => {
+      if (mocks.cardConflict) {
+        throw new AppError(ErrorCode.CONFLICT, 'Телефон уже используется другой карточкой клиента', {
+          field: 'phone',
+        });
+      }
+    },
+    syncCustomerCardInTx: async (_tx: unknown, tenantId: string, data: Record<string, unknown>) => {
+      mocks.syncCalls.push({ tenantId, data });
+    },
+  };
+});
 vi.mock('../../common/interceptors/audit.interceptor', () => ({
   AuditInterceptor: class {},
   recordAudit: (entry: Record<string, unknown>) => {
@@ -102,6 +133,9 @@ beforeEach(() => {
   mocks.verifyResult = true;
   mocks.verifyCalls = [];
   mocks.auditEntries = [];
+  mocks.txCalls = [];
+  mocks.cardConflict = false;
+  mocks.syncCalls = [];
 });
 
 describe('profileUpdateSchema', () => {
@@ -269,5 +303,63 @@ describe('AuthService.updateProfile (B1)', () => {
     mocks.userRow = userRow({ isActive: false });
     const err2 = await expectAppError(makeService().updateProfile('user-1', { name: 'x' }));
     expect(err2.code).toBe(ErrorCode.UNAUTHORIZED);
+  });
+});
+
+describe('AuthService.updateProfile — синхронизация карточки (B2)', () => {
+  it('CUSTOMER: name-only обновляет карточку в той же транзакции (старый phone → ключ)', async () => {
+    mocks.userRow = userRow();
+    mocks.updatedRow = userRow({ name: 'Новое имя' });
+
+    await makeService().updateProfile('user-1', { name: 'Новое имя' });
+
+    expect(mocks.txCalls).toEqual(['tenant-1']);
+    expect(mocks.syncCalls).toEqual([
+      {
+        tenantId: 'tenant-1',
+        data: { oldPhone: '+79001234567', name: 'Новое имя', email: 'ivan@example.com', phone: '+79001234567' },
+      },
+    ]);
+    // public.users обновлён той же транзакцией (executor передан репозиторию).
+    expect(mocks.updateCalls).toHaveLength(1);
+  });
+
+  it('CUSTOMER: смена phone переносит карточку (oldPhone → новый), email из профиля', async () => {
+    const guest = userRow({ passwordHash: null, phone: '+79001234567' });
+    mocks.userRow = guest;
+    mocks.updatedRow = userRow({ passwordHash: null, phone: '+79005550011' });
+
+    await makeService().updateProfile('user-1', { phone: '+79005550011' });
+
+    expect(mocks.syncCalls).toEqual([
+      {
+        tenantId: 'tenant-1',
+        data: { oldPhone: '+79001234567', name: 'Иван', email: 'ivan@example.com', phone: '+79005550011' },
+      },
+    ]);
+  });
+
+  it('CUSTOMER: карточка с новым phone занята → 409 {field:phone}; public.users НЕ обновлён (атомарность)', async () => {
+    mocks.userRow = userRow({ passwordHash: null });
+    mocks.cardConflict = true;
+
+    const err = await expectAppError(makeService().updateProfile('user-1', { phone: '+79009999999' }));
+    expect(err.code).toBe(ErrorCode.CONFLICT);
+    expect(err.httpStatus).toBe(409);
+    expect(err.details).toEqual({ field: 'phone' });
+    // До мутаций: ни users, ни карточка не тронуты (транзакция откатывается).
+    expect(mocks.updateCalls).toHaveLength(0);
+    expect(mocks.syncCalls).toHaveLength(0);
+  });
+
+  it('STAFF — карточку не трогаем: без withTenantTx и без sync', async () => {
+    mocks.userRow = userRow({ role: 'STAFF', passwordHash: null });
+    mocks.updatedRow = userRow({ role: 'STAFF', name: 'Новое имя' });
+
+    await makeService().updateProfile('user-1', { name: 'Новое имя' });
+
+    expect(mocks.txCalls).toHaveLength(0);
+    expect(mocks.syncCalls).toHaveLength(0);
+    expect(mocks.updateCalls).toEqual([{ id: 'user-1', values: { name: 'Новое имя' } }]);
   });
 });

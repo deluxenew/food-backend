@@ -122,7 +122,7 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | POST | `/auth/refresh` | public | refresh → новая пара (ротация семьи; исходы — см. «Авторизация») |
 | POST | `/auth/logout` | public | отзыв refresh-токена; тело `{refreshToken}`, ответ — **201 с пустым телом** |
 | GET | `/auth/me` | auth | текущий пользователь |
-| PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
+| PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1); для CUSTOMER карточка `customers` синхронизируется в той же транзакции (B2) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
 | POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов CUSTOMER; занятый телефон → 401/409, токенов нет (A1) |
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
@@ -150,7 +150,13 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 - Ответ: `200 {data:{user}}` — UserResponse c `hasPassword: boolean` (хеш не отдаётся).
 - Throttle: **10 запросов/мин** на IP (строже глобального 300/мин).
 - Аудит: событие `profile.updated` в `public.audit_logs` (before/after — только name/email/phone, без хеша/пароля).
-- Карточку клиента (`customers`, тенантовая схема) НЕ обновляет — отдельная задача B2.
+- **Карточка клиента (B2)**: для `role = CUSTOMER` карточка `customers` (тенантовая схема) синхронизируется **в той же транзакции**, что и `public.users` (атомарность):
+  - карточка ищется по `(tenantId, СТАРЫЙ телефон)`;
+  - нет карточки (легаси) → создаётся с нулевыми счётчиками;
+  - есть → переносится на новый `phone` + перезаписываются `name`/`email`; счётчики истории (`ordersCount`/`totalSpentKopecks`/`lastOrderAt`/`addresses`) НЕ трогаются;
+  - до мутаций: новый `phone` уже занят карточкой в тенанте → `409 CONFLICT`, `details.field = 'phone'`, ничего не меняется (rollback);
+  - это **единственный легальный путь перезаписи полей карточки** — заказный поток (customer-entry/customer-register) остаётся append-only (A2);
+  - не-CUSTOMER ролей карточку не касается.
 
 ### Меню
 

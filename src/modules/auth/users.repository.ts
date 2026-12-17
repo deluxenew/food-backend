@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { eq } from 'drizzle-orm';
-import { db } from '../../database/connection';
+import { db, type Database } from '../../database/connection';
 import { users, type userRoleEnum } from '../../database/schema/public/users';
 import { tenants } from '../../database/schema/public/tenants';
 
@@ -52,9 +52,18 @@ export class UsersRepository {
   /**
    * Обновление профиля (B1): белый список полей задаётся вызывающей стороной
    * (AuthService собирает payload из name/email/phone), updatedAt всегда свежий.
+   * B2: executor — транзакция вызывающей стороны (TenantTx с search_path
+   * тенанта + public): обновление public.users и карточки customers в одной
+   * транзакции (атомарность). Имя таблицы неквалифицировано — в search_path
+   * тенантовой транзакции таблицы users в схеме тенанта нет, резолвится в
+   * public.users (см. publicSchema shim в schema/public/tenants.ts).
    */
-  async updateProfile(id: string, values: { name?: string; email?: string; phone?: string }): Promise<UserRow> {
-    const rows = await db
+  async updateProfile(
+    id: string,
+    values: { name?: string; email?: string; phone?: string },
+    executor: Database = db,
+  ): Promise<UserRow> {
+    const rows = await executor
       .update(users)
       .set({ ...values, updatedAt: new Date() })
       .where(eq(users.id, id))
