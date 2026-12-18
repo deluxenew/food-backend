@@ -192,6 +192,23 @@ export class TokensService {
       await this.revokeAllForUser(userId);
       return;
     }
+    // F4: «текущая» семья должна быть ещё активна; иначе гасим всё
+    // (например, logout уже отозвал её, а access-JWT ещё валиден).
+    const currentRows = await db
+      .select({ id: refreshTokens.id })
+      .from(refreshTokens)
+      .where(
+        and(
+          eq(refreshTokens.userId, userId),
+          eq(refreshTokens.familyId, currentFamilyId),
+          isNull(refreshTokens.revokedAt),
+        ),
+      )
+      .limit(1);
+    if (currentRows.length === 0) {
+      await this.revokeAllForUser(userId);
+      return;
+    }
     await db
       .update(refreshTokens)
       .set({ revokedAt: new Date() })

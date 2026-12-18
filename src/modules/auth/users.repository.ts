@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { eq } from 'drizzle-orm';
 import { db, type Database } from '../../database/connection';
 import { users, type userRoleEnum } from '../../database/schema/public/users';
+import { passwordResetTokens } from '../../database/schema/public/password-reset-tokens';
 import { tenants } from '../../database/schema/public/tenants';
 
 export interface UserRow {
@@ -79,6 +80,14 @@ export class UsersRepository {
       .update(users)
       .set({ passwordHash, updatedAt: new Date() })
       .where(eq(users.id, id));
+  }
+
+  /**
+   * F2: ручная смена/установка пароля (O2) гасит все выпущенные токены
+   * сброса пользователя — прежняя ссылка из письма больше не работает.
+   */
+  async clearPasswordResetTokens(id: string): Promise<void> {
+    await db.delete(passwordResetTokens).where(eq(passwordResetTokens.userId, id));
   }
 
   /** Установка URL аватара (O1): возвращает обновлённую строку (для аудита). */

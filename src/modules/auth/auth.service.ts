@@ -308,7 +308,11 @@ export class AuthService {
    * гасятся (TokensService.revokeOtherFamilies), текущая (familyId из JWT) жива.
    * Аудит password.changed — без хешей/паролей.
    */
-  async changePassword(userId: string, dto: PasswordChangeDto, familyId?: string): Promise<{ user: UserResponse }> {
+  async changePassword(
+    userId: string,
+    dto: PasswordChangeDto,
+    familyId?: string,
+  ): Promise<{ user: UserResponse; accessToken: string }> {
     const user = await this.users.findById(userId);
     if (!user || !user.isActive) {
       throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь не найден');
@@ -322,10 +326,17 @@ export class AuthService {
     }
     const hash = await this.password.hash(dto.newPassword);
     await this.users.setPassword(userId, hash);
+    // F2: прежние ссылки сброса больше не действуют после ручной смены.
+    await this.users.clearPasswordResetTokens(userId);
     await this.tokens.revokeOtherFamilies(userId, familyId);
     await this.recordPasswordAudit(user, 'password.changed');
-    // Хеш наружу не отдаётся — only hasPassword в UserResponse.
-    return { user: await this.toUserResponse({ ...user, passwordHash: hash }) };
+    const updated = { ...user, passwordHash: hash };
+    // Хеш наружу не отдаётся — only hasPassword в UserResponse. F3: accessToken
+    // переподписывается с новым хешем (emailVerified актуален без refresh).
+    return {
+      user: await this.toUserResponse(updated),
+      accessToken: this.tokens.signAccess(toAuthUser(updated), familyId),
+    };
   }
 
   /**
@@ -335,7 +346,11 @@ export class AuthService {
    * Чужие refresh-семьи гасятся так же, как при смене; текущая сохраняется.
    * Аудит password.set — без хешей/паролей.
    */
-  async setPassword(userId: string, dto: PasswordSetDto, familyId?: string): Promise<{ user: UserResponse }> {
+  async setPassword(
+    userId: string,
+    dto: PasswordSetDto,
+    familyId?: string,
+  ): Promise<{ user: UserResponse; accessToken: string }> {
     const user = await this.users.findById(userId);
     if (!user || !user.isActive) {
       throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь не найден');
@@ -345,9 +360,16 @@ export class AuthService {
     }
     const hash = await this.password.hash(dto.newPassword);
     await this.users.setPassword(userId, hash);
+    // F2: прежние ссылки сброса больше не действуют после установки пароля.
+    await this.users.clearPasswordResetTokens(userId);
     await this.tokens.revokeOtherFamilies(userId, familyId);
     await this.recordPasswordAudit(user, 'password.set');
-    return { user: await this.toUserResponse({ ...user, passwordHash: hash }) };
+    const updated = { ...user, passwordHash: hash };
+    // F3: новый accessToken с emailVerified=true (хеш теперь задан).
+    return {
+      user: await this.toUserResponse(updated),
+      accessToken: this.tokens.signAccess(toAuthUser(updated), familyId),
+    };
   }
 
   /** UserResponse с slug точки: фронтенд использует его для X-Tenant-Slug. */

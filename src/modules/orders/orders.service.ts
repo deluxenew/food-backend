@@ -561,11 +561,18 @@ async function fetchCustomer(tx: TenantTx, customerId: string | null): Promise<{
   return rows[0] ? { name: rows[0].name, phone: rows[0].phone } : null;
 }
 
-/** Атомарная выдача номера: UPDATE ... RETURNING (никакого MAX+1). */
+/**
+ * Атомарная выдача номера: UPDATE ... RETURNING (никакого MAX+1 в обход лока).
+ * F1: значение — GREATEST(seq+1, MAX(order_number)+1): самовосстановление при
+ * рассинхронизации seq (прямые вставки в обход сервиса в старых БД/сидах давали
+ * duplicate key 500 на каждом заказе).
+ */
 async function nextOrderNumber(tx: TenantTx, tenantId: string): Promise<number> {
   const rows = await tx
     .update(orderNumberSeq)
-    .set({ lastNumber: sql`${orderNumberSeq.lastNumber} + 1` })
+    .set({
+      lastNumber: sql`GREATEST(${orderNumberSeq.lastNumber} + 1, COALESCE((SELECT MAX(${orders.orderNumber}) FROM ${orders} WHERE ${orders.tenantId} = ${tenantId}), 0) + 1)`,
+    })
     .where(eq(orderNumberSeq.tenantId, tenantId))
     .returning({ lastNumber: orderNumberSeq.lastNumber });
   if (rows[0]) return rows[0].lastNumber;

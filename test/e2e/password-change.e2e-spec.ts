@@ -10,9 +10,12 @@
  *      погашена, текущая жива; гостевой вход по тому же телефону → 401,
  *      вход по новому паролю → 201; аудит password.set.
  * T4 — password-set у парольного аккаунта → 422; без авторизации → 401.
- * Замечание: на обоих эндпоинтах throttle 10/мин — запросов ≤6 на эндпоинт.
+ * T5 (F2/F3) — ручная смена гасит прежний reset-токен; ответ несёт свежий
+ *      accessToken (emailVerified=true — декодируем payload без верификации).
+ * T6 (F4) — logout текущей семьи → смена пароля гасит и чужие семьи (фолбэк).
+ * Замечание: на обоих эндпоинтах throttle 10/мин — запросов ≤8 на эндпоинт.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
@@ -24,6 +27,7 @@ import { db } from '../../src/database/connection';
 import { refreshTokens } from '../../src/database/schema/public/refresh-tokens';
 import { users } from '../../src/database/schema/public/users';
 import { auditLogs } from '../../src/database/schema/public/audit-logs';
+import { passwordResetTokens } from '../../src/database/schema/public/password-reset-tokens';
 import { TokensService } from '../../src/modules/auth/tokens.service';
 
 const API = '/api/v1';
@@ -147,6 +151,12 @@ function expectOnlyCurrentFamilyAlive(
   expect(rows.filter((r) => r.familyId === otherFamilyId).every((r) => r.revokedAt !== null)).toBe(true);
 }
 
+/** Декодировать payload JWT без верификации (только для ассертов claim'ов). */
+function decodeJwtPayload(token: string): Record<string, unknown> {
+  const part = token.split('.')[1]!;
+  return JSON.parse(Buffer.from(part, 'base64url').toString('utf8')) as Record<string, unknown>;
+}
+
 describe('O2: смена и установка пароля (e2e)', () => {
   beforeAll(async () => {
     // Throttle-счётчики Redis живут между прогонами — чистим (как в profile-update e2e).
@@ -188,6 +198,11 @@ describe('O2: смена и установка пароля (e2e)', () => {
       .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD })
       .expect(201);
     expect((res.body as UserBody).data.user.hasPassword).toBe(true);
+    // F3: в ответе свежий accessToken той же семьи (emailVerified=true).
+    const freshAccess = (res.body as UserBody).data.accessToken;
+    expect(freshAccess).toBeTruthy();
+    expect(decodeJwtPayload(freshAccess!).emailVerified).toBe(true);
+    expect(decodeJwtPayload(freshAccess!).familyId).toBeTruthy();
     expect(JSON.stringify(res.body)).not.toContain(NEW_PASSWORD);
     expect(JSON.stringify(res.body)).not.toContain('scrypt');
 
@@ -280,5 +295,64 @@ describe('O2: смена и установка пароля (e2e)', () => {
     expect(change.status).toBe(401);
     const noAuthSet = await http().post(`${API}/auth/password-set`).send({ newPassword: NEW_PASSWORD });
     expect(noAuthSet.status).toBe(401);
+  });
+
+  it('T5 (F2/F3): ручная смена гасит прежний reset-токен; свежий accessToken с emailVerified', async () => {
+    const session = await registerCustomer('pw-reset-dead');
+    // Прежняя ссылка сброса (plaintext известен тесту; в БД только sha256).
+    const resetToken = `test-reset-${randomUUID()}`;
+    await db.insert(passwordResetTokens).values({
+      userId: session.userId,
+      tokenHash: createHash('sha256').update(resetToken).digest('hex'),
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+
+    const res = await http()
+      .post(`${API}/auth/password-change`)
+      .set('Authorization', `Bearer ${session.token}`)
+      .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD })
+      .expect(201);
+    const freshAccess = (res.body as UserBody).data.accessToken;
+    expect(freshAccess).toBeTruthy();
+    expect(decodeJwtPayload(freshAccess!).emailVerified).toBe(true);
+
+    const rows = await db.select().from(passwordResetTokens).where(eq(passwordResetTokens.userId, session.userId));
+    expect(rows).toHaveLength(0);
+    const reuse = await http()
+      .post(`${API}/auth/password-reset`)
+      .send({ token: resetToken, password: 'ReusePass123!' });
+    expect(reuse.status).toBe(401);
+  });
+
+  it('T6 (F4): logout текущей семьи → смена пароля гасит и чужие семьи', async () => {
+    const session = await registerCustomer('pw-f4');
+    const otherFamilyId = await issueOtherFamily(session, true);
+    const pair = await app.get(TokensService).issuePair(
+      {
+        id: session.userId,
+        role: 'CUSTOMER',
+        tenantId: session.tenantId,
+        email: session.email,
+        name: 'Третье устройство',
+        passwordHash: 'scrypt$32768$8$1$salt$hash',
+      },
+      {},
+      otherFamilyId,
+    );
+
+    // Logout текущей семьи: её refresh мёртв, access-JWT ещё валиден.
+    await http().post(`${API}/auth/logout`).send({ refreshToken: session.refreshToken }).expect(201);
+
+    await http()
+      .post(`${API}/auth/password-change`)
+      .set('Authorization', `Bearer ${session.token}`)
+      .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD })
+      .expect(201);
+
+    // Фолбэк сработал: чужая семья тоже погашена.
+    const rows = await tokenRows(session.userId);
+    expect(rows.filter((r) => r.familyId === otherFamilyId).every((r) => r.revokedAt !== null)).toBe(true);
+    const refresh = await http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken });
+    expect(refresh.status).toBe(401);
   });
 });

@@ -51,6 +51,10 @@ const mocks = vi.hoisted(() => ({
   setPasswordCalls: [] as Array<{ id: string; passwordHash: string }>,
   /** O2: вызовы TokensService.revokeOtherFamilies. */
   revokeCalls: [] as Array<{ userId: string; familyId?: string }>,
+  /** F2: вызовы UsersRepository.clearPasswordResetTokens. */
+  clearResetCalls: [] as string[],
+  /** F3: вызовы TokensService.signAccess ({userId, passwordHash, familyId}). */
+  signCalls: [] as Array<{ userId: string; passwordHash: string | null; familyId?: string }>,
 }));
 
 vi.mock('../../database/connection', () => ({ db: {}, pool: { end: async () => {} } }));
@@ -123,6 +127,9 @@ function makeService(): AuthService {
     setPassword: async (id: string, passwordHash: string) => {
       mocks.setPasswordCalls.push({ id, passwordHash });
     },
+    clearPasswordResetTokens: async (id: string) => {
+      mocks.clearResetCalls.push(id);
+    },
     getTenantSlug: async () => mocks.tenantSlug,
     getTenantPlan: async () => null,
   };
@@ -142,6 +149,10 @@ function makeService(): AuthService {
   const tokens = {
     revokeOtherFamilies: async (userId: string, familyId?: string) => {
       mocks.revokeCalls.push({ userId, familyId });
+    },
+    signAccess: (user: { id: string; passwordHash: string | null }, familyId?: string) => {
+      mocks.signCalls.push({ userId: user.id, passwordHash: user.passwordHash, familyId });
+      return `signed:${user.id}:${familyId ?? 'none'}`;
     },
   };
   return new AuthService(users as never, password as never, tokens as never, {} as never, avatars as never);
@@ -175,6 +186,8 @@ beforeEach(() => {
   mocks.setAvatarCalls = [];
   mocks.setPasswordCalls = [];
   mocks.revokeCalls = [];
+  mocks.clearResetCalls = [];
+  mocks.signCalls = [];
 });
 
 describe('profileUpdateSchema', () => {
@@ -483,7 +496,11 @@ describe('AuthService.changePassword / setPassword (O2)', () => {
 
     expect(mocks.verifyCalls).toEqual([{ password: 'OldSecret123!', hash: 'scrypt$32768$8$1$salt$hash' }]);
     expect(mocks.setPasswordCalls).toEqual([{ id: 'user-1', passwordHash: 'hashed:NewSecret123!' }]);
+    expect(mocks.clearResetCalls).toEqual(['user-1']); // F2: старые ссылки сброса мертвы
     expect(mocks.revokeCalls).toEqual([{ userId: 'user-1', familyId: 'family-A' }]);
+    // F3: accessToken переподписан с новым хешем и той же семьёй.
+    expect(mocks.signCalls).toEqual([{ userId: 'user-1', passwordHash: 'hashed:NewSecret123!', familyId: 'family-A' }]);
+    expect(res.accessToken).toBe('signed:user-1:family-A');
     expect(res.user.hasPassword).toBe(true);
     expect(res.user.email).toBe('ivan@example.com');
     // Ни хеш, ни пароль в ответ не попадают.
@@ -499,6 +516,7 @@ describe('AuthService.changePassword / setPassword (O2)', () => {
     expect(err.code).toBe(ErrorCode.UNAUTHORIZED);
     expect(mocks.setPasswordCalls).toHaveLength(0);
     expect(mocks.revokeCalls).toHaveLength(0);
+    expect(mocks.clearResetCalls).toHaveLength(0);
     expect(mocks.auditEntries).toHaveLength(0);
   });
 
@@ -510,6 +528,7 @@ describe('AuthService.changePassword / setPassword (O2)', () => {
     expect(mocks.verifyCalls).toHaveLength(0);
     expect(mocks.setPasswordCalls).toHaveLength(0);
     expect(mocks.revokeCalls).toHaveLength(0);
+    expect(mocks.clearResetCalls).toHaveLength(0);
   });
 
   it('смена/установка: нет пользователя или неактивен → 401', async () => {
@@ -535,7 +554,11 @@ describe('AuthService.changePassword / setPassword (O2)', () => {
 
     expect(mocks.verifyCalls).toHaveLength(0);
     expect(mocks.setPasswordCalls).toEqual([{ id: 'user-1', passwordHash: 'hashed:NewSecret123!' }]);
+    expect(mocks.clearResetCalls).toEqual(['user-1']); // F2
     expect(mocks.revokeCalls).toEqual([{ userId: 'user-1', familyId: 'family-B' }]);
+    // F3: гость получил accessToken с emailVerified (хеш задан).
+    expect(mocks.signCalls).toEqual([{ userId: 'user-1', passwordHash: 'hashed:NewSecret123!', familyId: 'family-B' }]);
+    expect(res.accessToken).toBe('signed:user-1:family-B');
     expect(res.user.hasPassword).toBe(true);
     expect(JSON.stringify(res.user)).not.toContain('scrypt');
   });
@@ -546,6 +569,7 @@ describe('AuthService.changePassword / setPassword (O2)', () => {
     expect(err.code).toBe(ErrorCode.VALIDATION_ERROR);
     expect(mocks.setPasswordCalls).toHaveLength(0);
     expect(mocks.revokeCalls).toHaveLength(0);
+    expect(mocks.clearResetCalls).toHaveLength(0);
     expect(mocks.auditEntries).toHaveLength(0);
   });
 

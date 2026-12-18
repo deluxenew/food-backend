@@ -11,7 +11,7 @@
  * Деньги везде в копейках (bigint). Пароль всех демо-пользователей ChangeMe123!.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { Logger } from '@nestjs/common';
 import { pool, db, closeDatabase } from './connection';
 import { provisionTenantSchema } from './tenant-schema.service';
@@ -398,60 +398,121 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
       grillStationId = grill?.id ?? null;
     }
 
-    // --- Категории (идемпотентно) ---
-    const existingCategories = await tx.select({ id: categories.id, slug: categories.slug }).from(categories).limit(1);
-    let categoryRows = existingCategories;
-    if (categoryRows.length === 0) {
-      categoryRows = await tx
+    // --- Категории (идемпотентно + F1 heal: недостающие создаются, демо-категории оживляются) ---
+    const DEMO_CATEGORIES = [
+      { name: 'Шаурма', slug: 'shawarma', sortOrder: 1 },
+      { name: 'Напитки', slug: 'drinks', sortOrder: 2 },
+      { name: 'Соусы', slug: 'sauces', sortOrder: 3 },
+      { name: 'Комбо', slug: 'combo', sortOrder: 4 },
+    ];
+    let categoryRows = await tx
+      .select({ id: categories.id, slug: categories.slug })
+      .from(categories)
+      .where(eq(categories.tenantId, tenantId));
+    const missingCategories = DEMO_CATEGORIES.filter((c) => !categoryRows.some((r) => r.slug === c.slug));
+    if (missingCategories.length > 0) {
+      const insertedCategories = await tx
         .insert(categories)
-        .values([
-          { tenantId, name: 'Шаурма', slug: 'shawarma', sortOrder: 1 },
-          { tenantId, name: 'Напитки', slug: 'drinks', sortOrder: 2 },
-          { tenantId, name: 'Соусы', slug: 'sauces', sortOrder: 3 },
-          { tenantId, name: 'Комбо', slug: 'combo', sortOrder: 4 },
-        ])
+        .values(missingCategories.map((c) => ({ tenantId, ...c })))
         .returning({ id: categories.id, slug: categories.slug });
+      categoryRows = [...categoryRows, ...insertedCategories];
     }
+    // Heal: демо-категории не должны остаться soft-deleted/неактивными после e2e-мутаций.
+    await tx
+      .update(categories)
+      .set({ deletedAt: null, isActive: true, updatedAt: new Date() })
+      .where(and(eq(categories.tenantId, tenantId), inArray(categories.slug, DEMO_CATEGORIES.map((c) => c.slug))));
     const categoryBySlug = new Map(categoryRows.map((c) => [c.slug, c.id]));
 
     // --- seq номеров заказов ---
     await tx.insert(orderNumberSeq).values({ tenantId, lastNumber: 0 }).onConflictDoNothing();
+    // F1 heal: seq не должен отставать от фактического MAX(order_number)
+    // (прямые вставки прошлых сидов давали duplicate key на каждом заказе).
+    await tx
+      .update(orderNumberSeq)
+      .set({
+        lastNumber: sql`GREATEST(${orderNumberSeq.lastNumber}, COALESCE((SELECT MAX(${orders.orderNumber}) FROM ${orders} WHERE ${orders.tenantId} = ${tenantId}), 0))`,
+      })
+      .where(eq(orderNumberSeq.tenantId, tenantId));
 
-    // --- Продукты (идемпотентно по slug) ---
-    const existingProducts = await tx.select({ id: products.id, slug: products.slug }).from(products).limit(1);
-    if (existingProducts.length === 0) {
-      const catalog = productCatalog();
-      const inserted = await tx
-        .insert(products)
-        .values(
-          catalog.map((p, index) => ({
-            tenantId,
-            categoryId: categoryBySlug.get(p.categorySlug) ?? categoryRows[0]!.id,
-            name: p.name,
-            slug: p.slug,
-            description: p.description,
-            priceKopecks: p.priceKopecks,
-            preparationTimeMin: p.preparationTimeMin,
-            weightGrams: p.weightGrams,
-            tags: p.tags,
-            sortOrder: index,
-          })),
-        )
-        .returning({ id: products.id, slug: products.slug, priceKopecks: products.priceKopecks, preparationTimeMin: products.preparationTimeMin });
+    // --- Продукты (идемпотентно по slug + F1 heal) ---
+    // Раньше сид вставлял каталог только в пустую таблицу: soft-delete из e2e и
+    // дрейф каталога (старые слаги в БД) навсегда ломали публичное меню и заказы
+    // (18 ложных 422). Теперь каждый запуск: отсутствующие каталог-позиции
+    // создаются, существующие оживляются и освежаются полями каталога.
+    const catalog = productCatalog();
+    const existingBySlug = new Map(
+      (
+        await tx
+          .select({ id: products.id, slug: products.slug })
+          .from(products)
+          .where(eq(products.tenantId, tenantId))
+      ).map((r) => [r.slug, r.id]),
+    );
+    const productIdBySlug = new Map<string, string>(existingBySlug);
+    for (const [index, p] of catalog.entries()) {
+      const categoryId = categoryBySlug.get(p.categorySlug) ?? categoryRows[0]!.id;
+      const fields = {
+        categoryId,
+        name: p.name,
+        description: p.description,
+        priceKopecks: p.priceKopecks,
+        preparationTimeMin: p.preparationTimeMin,
+        weightGrams: p.weightGrams,
+        tags: p.tags,
+        sortOrder: index,
+        isAvailable: true,
+        deletedAt: null,
+        updatedAt: new Date(),
+      };
+      const existingId = existingBySlug.get(p.slug);
+      if (existingId) {
+        await tx.update(products).set(fields).where(eq(products.id, existingId));
+      } else {
+        const [inserted] = await tx
+          .insert(products)
+          .values({ tenantId, slug: p.slug, ...fields })
+          .returning({ id: products.id });
+        if (inserted) productIdBySlug.set(p.slug, inserted.id);
+      }
+    }
 
-      // Модификаторы «Размер» для первых двух шаурм.
-      const sizeTargets = inserted.filter((p) => p.slug.startsWith('shaurma-')).slice(0, 2);
-      if (sizeTargets.length > 0) {
-        const modifiers = await tx
+    // Heal модификаторов: у каталог-позиций «Размер» не обязан быть isRequired —
+    // обязательность из старых сидов/тестов ломала создание заказа без опций (422).
+    const catalogIds = [...productIdBySlug.values()];
+    if (catalogIds.length > 0) {
+      await tx
+        .update(productModifiers)
+        .set({ isRequired: false, updatedAt: new Date() })
+        .where(
+          and(
+            eq(productModifiers.tenantId, tenantId),
+            inArray(productModifiers.productId, catalogIds),
+            eq(productModifiers.name, 'Размер'),
+          ),
+        );
+    }
+    // Первые две шаурмы каталога должны иметь «Размер» (необязательный) с опциями.
+    const sizeTargets = catalog.filter((p) => p.slug.startsWith('shaurma-')).slice(0, 2);
+    for (const target of sizeTargets) {
+      const productId = productIdBySlug.get(target.slug);
+      if (!productId) continue;
+      const existingSize = await tx
+        .select({ id: productModifiers.id })
+        .from(productModifiers)
+        .where(and(eq(productModifiers.tenantId, tenantId), eq(productModifiers.productId, productId), eq(productModifiers.name, 'Размер')))
+        .limit(1);
+      if (existingSize.length === 0) {
+        const [modifier] = await tx
           .insert(productModifiers)
-          .values(sizeTargets.map((p) => ({ tenantId, productId: p.id, name: 'Размер', isRequired: false, maxSelect: 1 })))
+          .values({ tenantId, productId, name: 'Размер', isRequired: false, maxSelect: 1 })
           .returning({ id: productModifiers.id });
-        await tx.insert(modifierOptions).values(
-          modifiers.flatMap((modifier) => [
+        if (modifier) {
+          await tx.insert(modifierOptions).values([
             { tenantId, modifierId: modifier.id, name: 'Стандарт', priceDeltaKopecks: 0, isDefault: true, sortOrder: 1 },
             { tenantId, modifierId: modifier.id, name: 'Большой', priceDeltaKopecks: 5000, isDefault: false, sortOrder: 2 },
-          ]),
-        );
+          ]);
+        }
       }
     }
 
@@ -843,6 +904,11 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
         .set({ workingHours: DEMO_WORKING_HOURS, updatedAt: new Date() })
         .where(eq(tenantSettings.tenantId, tenantId));
     });
+    // F1 heal: повторный запуск сида обязан лечить демо-каталог
+    // (восстанавливать soft-deleted позиции, создавать отсутствующие,
+    // сбрасывать isRequired у «Размер») — иначе e2e мутации накапливаются
+    // вечно (18 ложных 422). seedTenantDemoData идемпотентна (guard'ы внутри).
+    await seedTenantDemoData(tenantId);
     // Демо-иконки добираются и на существующих тенантах (идемпотентно).
     await assignDemoIcons(tenantId);
     return;
