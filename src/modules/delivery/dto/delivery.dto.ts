@@ -32,4 +32,13 @@ export type DeliveryStatusUpdateDto = z.infer<typeof deliveryStatusUpdateSchema>
 export type FeeCalcDto = z.infer<typeof feeCalcSchema>;
 export type CourierAssignDto = z.infer<typeof courierAssignSchema>;
 export type OrderRatingDto = z.infer<typeof orderRatingSchema>;
+/** R1.1a: период заработка курьера — ISO-даты YYYY-MM-DD (from ≤ to). */
+export const courierEarningsQuerySchema = z
+  .object({
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'from: ожидался формат YYYY-MM-DD').optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'to: ожидался формат YYYY-MM-DD').optional(),
+  })
+  .refine((v) => !v.from || !v.to || v.from <= v.to, { message: 'from не может быть позже to' });
+
 export type CourierRatingOverrideDto = z.infer<typeof courierRatingOverrideSchema>;
+export type CourierEarningsQueryDto = z.infer<typeof courierEarningsQuerySchema>;

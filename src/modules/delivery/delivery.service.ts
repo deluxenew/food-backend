@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, avg, count, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, avg, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
 import { couriers } from '../../database/schema/tenant/couriers';
@@ -15,19 +15,47 @@ import { writeOutboxEvent } from '../outbox/outbox.service';
 import { ORDER_TRANSITIONS, timestampFieldFor } from '../orders/order-state-machine';
 
 export interface DeliveryResponse {
+  /** R1.1a: алиас id — курьерскому PWA удобнее явное имя. */
+  deliveryId: string;
   id: string;
   orderId: string;
   status: string;
   courierId: string | null;
   courierName: string | null;
+  /** R1.1a: клиент заказа (из карточки customers; null — гость без карточки). */
+  customerName: string | null;
+  customerPhone: string | null;
   distanceMeters: number | null;
   estimatedMinutes: number | null;
   actualMinutes: number | null;
   fee: string;
+  /** R1.1a: тариф доставки строкой (тот же feeKopecks; fee оставлен для совместимости). */
+  tariff: string;
+  /** R1.1a: сумма заказа строкой (orders.totalKopecks). */
+  amount: string;
   deliveryAddress: unknown;
+  /** R1.1a: текст адреса/координаты, распарсенные из deliveryAddress jsonb. */
+  deliveryAddressText: string | null;
+  lat: number | null;
+  lon: number | null;
+  createdAt: string;
   assignedAt: string | null;
   pickedUpAt: string | null;
   deliveredAt: string | null;
+}
+
+/** R1.1a: деталь назначения — те же поля + история статусов (по таймстампам). */
+export interface DeliveryDetailResponse extends DeliveryResponse {
+  history: Array<{ status: string; at: string }>;
+}
+
+/** R1.1a: заработок курьера за период (деньги — строки; чаевые пока 0). */
+export interface CourierEarnings {
+  deliveriesCount: number;
+  totalTariff: string;
+  totalTips: string;
+  total: string;
+  period: { from: string; to: string };
 }
 
 /** Допустимые переходы статусов доставки (чистая карта). */
@@ -108,22 +136,57 @@ export class DeliveryService {
 
       const courierRows = await tx.select().from(couriers).where(eq(couriers.tenantId, tenantId));
       const courierMap = new Map(courierRows.map((c) => [c.id, c]));
+      const enrichments = await fetchEnrichments(tx, tenantId, rows);
 
-      return rows.map((row) => ({
-        id: row.id,
-        orderId: row.orderId,
-        status: row.status,
-        courierId: row.courierId,
-        courierName: row.courierId ? (courierMap.get(row.courierId)?.name ?? null) : null,
-        distanceMeters: row.distanceMeters,
-        estimatedMinutes: row.estimatedMinutes,
-        actualMinutes: row.actualMinutes,
-        fee: kopecksToRubbles(row.feeKopecks),
-        deliveryAddress: row.deliveryAddress,
-        assignedAt: row.assignedAt?.toISOString() ?? null,
-        pickedUpAt: row.pickedUpAt?.toISOString() ?? null,
-        deliveredAt: row.deliveredAt?.toISOString() ?? null,
-      }));
+      return rows.map((row) =>
+        toResponse(row, row.courierId ? (courierMap.get(row.courierId)?.name ?? null) : null, enrichments.get(row.orderId)),
+      );
+    });
+  }
+
+  /**
+   * R1.1a: деталь одного назначения курьера. Чужая доставка (не его
+   * courierId) и несуществующая — одинаково 404 (не раскрываем чужие данные).
+   */
+  async getCourierDelivery(tenantId: string, deliveryId: string, courierId: string): Promise<DeliveryDetailResponse> {
+    return withTenantTx(tenantId, async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(deliveryOrders)
+        .where(and(eq(deliveryOrders.id, deliveryId), eq(deliveryOrders.tenantId, tenantId), eq(deliveryOrders.courierId, courierId)))
+        .limit(1);
+      if (!row) throw new AppError(ErrorCode.NOT_FOUND, 'Доставка не найдена');
+      const [courier] = row.courierId
+        ? await tx.select({ name: couriers.name }).from(couriers).where(eq(couriers.id, row.courierId)).limit(1)
+        : [];
+      const enrichments = await fetchEnrichments(tx, tenantId, [row]);
+      const base = toResponse(row, courier?.name ?? null, enrichments.get(row.orderId));
+      const history: Array<{ status: string; at: string }> = [{ status: 'WAITING', at: row.createdAt.toISOString() }];
+      if (row.assignedAt) history.push({ status: 'ASSIGNED', at: row.assignedAt.toISOString() });
+      if (row.pickedUpAt) history.push({ status: 'PICKED_UP', at: row.pickedUpAt.toISOString() });
+      if (row.status === 'DELIVERING' && row.pickedUpAt) history.push({ status: 'DELIVERING', at: row.pickedUpAt.toISOString() });
+      if (row.deliveredAt) history.push({ status: 'DELIVERED', at: row.deliveredAt.toISOString() });
+      return { ...base, history };
+    });
+  }
+
+  /** R1.1a: заработок курьера за период по DELIVERED-доставкам (deliveredAt в периоде). */
+  async getCourierEarnings(tenantId: string, courierId: string, from?: string, to?: string): Promise<CourierEarnings> {
+    const period = earningsPeriod(from, to);
+    return withTenantTx(tenantId, async (tx) => {
+      const rows = await tx
+        .select({ feeKopecks: deliveryOrders.feeKopecks })
+        .from(deliveryOrders)
+        .where(
+          and(
+            eq(deliveryOrders.tenantId, tenantId),
+            eq(deliveryOrders.courierId, courierId),
+            eq(deliveryOrders.status, 'DELIVERED'),
+            sql`${deliveryOrders.deliveredAt} >= ${period.start}`,
+            sql`${deliveryOrders.deliveredAt} < ${period.endExclusive}`,
+          ),
+        );
+      return aggregateEarnings(rows.map((r) => r.feeKopecks), { from: period.from, to: period.to });
     });
   }
 
@@ -247,7 +310,8 @@ export class DeliveryService {
         payload: { v: 1, deliveryId, orderId: taken[0]!.orderId, courierId },
       });
 
-      return toResponse(taken[0]!, courier.name);
+      const enrichments = await fetchEnrichments(tx, tenantId, [taken[0]!]);
+      return toResponse(taken[0]!, courier.name, enrichments.get(taken[0]!.orderId));
     });
   }
 
@@ -269,7 +333,8 @@ export class DeliveryService {
         tenantId,
         payload: { v: 1, deliveryId, orderId: rows[0]!.orderId, courierId },
       });
-      return toResponse(rows[0]!, courier?.name ?? null);
+      const enrichments = await fetchEnrichments(tx, tenantId, [rows[0]!]);
+      return toResponse(rows[0]!, courier?.name ?? null, enrichments.get(rows[0]!.orderId));
     });
   }
 
@@ -367,7 +432,8 @@ export class DeliveryService {
       const [courier] = delivery.courierId
         ? await tx.select({ name: couriers.name }).from(couriers).where(eq(couriers.id, delivery.courierId)).limit(1)
         : [];
-      return toResponse(updated!, courier?.name ?? null);
+      const enrichments = await fetchEnrichments(tx, tenantId, [updated!]);
+      return toResponse(updated!, courier?.name ?? null, enrichments.get(updated!.orderId));
     });
   }
 
@@ -411,20 +477,116 @@ function centroidOf(zone: unknown): GeoPoint | null {
   return { lat: lat / ring.length, lon: lon / ring.length };
 }
 
-function toResponse(row: typeof deliveryOrders.$inferSelect, courierName: string | null): DeliveryResponse {
+function toResponse(
+  row: typeof deliveryOrders.$inferSelect,
+  courierName: string | null,
+  enr?: { customerName: string | null; customerPhone: string | null; amountKopecks: number | null },
+): DeliveryResponse {
+  const fee = kopecksToRubbles(row.feeKopecks);
+  const coords = extractCoords(row.deliveryAddress);
   return {
+    deliveryId: row.id,
     id: row.id,
     orderId: row.orderId,
     status: row.status,
     courierId: row.courierId,
     courierName,
+    customerName: enr?.customerName ?? null,
+    customerPhone: enr?.customerPhone ?? null,
     distanceMeters: row.distanceMeters,
     estimatedMinutes: row.estimatedMinutes,
     actualMinutes: row.actualMinutes,
-    fee: kopecksToRubbles(row.feeKopecks),
+    fee,
+    tariff: fee,
+    amount: kopecksToRubbles(enr?.amountKopecks ?? 0),
     deliveryAddress: row.deliveryAddress,
+    deliveryAddressText: coords.text,
+    lat: coords.lat,
+    lon: coords.lon,
+    createdAt: row.createdAt.toISOString(),
     assignedAt: row.assignedAt?.toISOString() ?? null,
     pickedUpAt: row.pickedUpAt?.toISOString() ?? null,
     deliveredAt: row.deliveredAt?.toISOString() ?? null,
+  };
+}
+
+/** Координаты/текст из deliveryAddress jsonb ({lat?, lon?, text?}). */
+function extractCoords(address: unknown): { lat: number | null; lon: number | null; text: string | null } {
+  if (!address || typeof address !== 'object') return { lat: null, lon: null, text: null };
+  const rec = address as Record<string, unknown>;
+  return {
+    lat: typeof rec.lat === 'number' ? rec.lat : null,
+    lon: typeof rec.lon === 'number' ? rec.lon : null,
+    text: typeof rec.text === 'string' ? rec.text : null,
+  };
+}
+
+interface DeliveryEnrichment {
+  customerName: string | null;
+  customerPhone: string | null;
+  amountKopecks: number | null;
+}
+
+/** Пакетно: заказ (сумма, карточка клиента) для строк доставок. */
+async function fetchEnrichments(
+  tx: TenantTx,
+  tenantId: string,
+  rows: Array<typeof deliveryOrders.$inferSelect>,
+): Promise<Map<string, DeliveryEnrichment>> {
+  const result = new Map<string, DeliveryEnrichment>();
+  if (rows.length === 0) return result;
+  const orderRows = await tx
+    .select({ id: orders.id, customerId: orders.customerId, totalKopecks: orders.totalKopecks })
+    .from(orders)
+    .where(and(eq(orders.tenantId, tenantId), inArray(orders.id, rows.map((r) => r.orderId))));
+  const customerIds = [...new Set(orderRows.map((o) => o.customerId).filter((id): id is string => id !== null))];
+  const customerMap = new Map<string, { name: string; phone: string }>();
+  if (customerIds.length > 0) {
+    const customerRows = await tx
+      .select({ id: customers.id, name: customers.name, phone: customers.phone })
+      .from(customers)
+      .where(and(eq(customers.tenantId, tenantId), inArray(customers.id, customerIds)));
+    for (const c of customerRows) customerMap.set(c.id, { name: c.name, phone: c.phone });
+  }
+  for (const order of orderRows) {
+    const customer = order.customerId ? customerMap.get(order.customerId) : undefined;
+    result.set(order.id, {
+      customerName: customer?.name ?? null,
+      customerPhone: customer?.phone ?? null,
+      amountKopecks: order.totalKopecks,
+    });
+  }
+  return result;
+}
+
+/** R1.1a: агрегат заработка из тарифов завершённых доставок (чистая функция). */
+export function aggregateEarnings(feeKopecksList: readonly number[], period: { from: string; to: string }): CourierEarnings {
+  const totalTariffKopecks = feeKopecksList.reduce((sum, v) => sum + v, 0);
+  const totalTipsKopecks = 0; // чаевые — R3.6b; поле контракта уже есть.
+  return {
+    deliveriesCount: feeKopecksList.length,
+    totalTariff: kopecksToRubbles(totalTariffKopecks),
+    totalTips: kopecksToRubbles(totalTipsKopecks),
+    total: kopecksToRubbles(totalTariffKopecks + totalTipsKopecks),
+    period,
+  };
+}
+
+/** Период earnings: ISO-даты из query или последние 30 дней (UTC); to включительно. */
+export function earningsPeriod(
+  from?: string,
+  to?: string,
+  now: Date = new Date(),
+): { from: string; to: string; start: Date; endExclusive: Date } {
+  const toStr = to ?? now.toISOString().slice(0, 10);
+  const fromStr = from ?? new Date(Date.parse(`${toStr}T00:00:00Z`) - 29 * 86_400_000).toISOString().slice(0, 10);
+  if (fromStr > toStr) {
+    throw new AppError(ErrorCode.VALIDATION_ERROR, 'from не может быть позже to');
+  }
+  return {
+    from: fromStr,
+    to: toStr,
+    start: new Date(`${fromStr}T00:00:00Z`),
+    endExclusive: new Date(Date.parse(`${toStr}T00:00:00Z`) + 86_400_000),
   };
 }

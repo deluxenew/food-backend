@@ -11,7 +11,7 @@
  * Деньги везде в копейках (bigint). Пароль всех демо-пользователей ChangeMe123!.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { Logger } from '@nestjs/common';
 import { pool, db, closeDatabase } from './connection';
 import { provisionTenantSchema } from './tenant-schema.service';
@@ -727,6 +727,57 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
       await tx.insert(outboxEvents).values(outboxRows);
 
       await tx.update(orderNumberSeq).set({ lastNumber: ORDER_SPECS.length }).where(eq(orderNumberSeq.tenantId, tenantId));
+    }
+
+    // --- R1.1a heal: демо-курьер (courier@demo.local, роль COURIER) получает
+    // привязанный tenant-профиль (couriers.userId) и ≥2 назначенные доставки
+    // в разных статусах. Идемпотентно: на существующих тенантах добирает недостающее.
+    const [demoCourierUser] = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.email, 'courier@demo.local'), eq(users.tenantId, tenantId), eq(users.role, 'COURIER')))
+      .limit(1);
+    if (demoCourierUser) {
+      const [existingProfile] = await tx
+        .select({ id: couriers.id })
+        .from(couriers)
+        .where(and(eq(couriers.tenantId, tenantId), eq(couriers.userId, demoCourierUser.id), isNull(couriers.deletedAt)))
+        .limit(1);
+      let profileId = existingProfile?.id;
+      if (!profileId) {
+        const [inserted] = await tx
+          .insert(couriers)
+          .values({ tenantId, userId: demoCourierUser.id, name: 'Courier Demo', phone: '+79000000012', status: 'AVAILABLE' })
+          .returning({ id: couriers.id });
+        profileId = inserted?.id;
+      }
+      if (profileId) {
+        const mine = await tx
+          .select({ id: deliveryOrders.id })
+          .from(deliveryOrders)
+          .where(and(eq(deliveryOrders.tenantId, tenantId), eq(deliveryOrders.courierId, profileId)));
+        if (mine.length < 2) {
+          const waiting = await tx
+            .select({ id: deliveryOrders.id })
+            .from(deliveryOrders)
+            .where(and(eq(deliveryOrders.tenantId, tenantId), eq(deliveryOrders.status, 'WAITING'), sql`${deliveryOrders.courierId} IS NULL`))
+            .orderBy(asc(deliveryOrders.createdAt))
+            .limit(2 - mine.length);
+          let idx = mine.length;
+          for (const row of waiting) {
+            idx += 1;
+            const now = new Date();
+            await tx
+              .update(deliveryOrders)
+              .set(
+                idx === 1
+                  ? { courierId: profileId, status: 'ASSIGNED' as const, assignedAt: now }
+                  : { courierId: profileId, status: 'PICKED_UP' as const, assignedAt: now, pickedUpAt: now },
+              )
+              .where(eq(deliveryOrders.id, row.id));
+          }
+        }
+      }
     }
   });
 }

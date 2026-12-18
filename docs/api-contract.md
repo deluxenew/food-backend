@@ -320,7 +320,19 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 | Метод | Путь | Назначение |
 |---|---|---|
 | GET | `/courier/delivery` | лента назначенных доставок |
+| GET | `/courier/delivery/:id` | деталь своего назначения (+ `history` по таймстампам); чужая → 404 |
 | POST | `/courier/delivery/:id/accept` | принять доставку |
+| GET | `/courier/earnings?from&to` | заработок за период (ISO-даты `YYYY-MM-DD`, по умолчанию последние 30 дней) |
+
+Элемент ленты/детали (`DeliveryResponse`, R1.1a — аддитивно, `id`/`fee` сохранены):
+`deliveryId` (= `id`), `orderId`, `status`, `courierId`, `courierName`,
+`customerName`/`customerPhone` (карточка клиента заказа; `null` — гость без карточки),
+`amount` (сумма заказа, строка), `tariff`/`fee` (тариф доставки, строка),
+`distanceMeters`, `estimatedMinutes`, `actualMinutes`, `deliveryAddress` (jsonb) +
+`deliveryAddressText`/`lat`/`lon` (распарсено из него), `createdAt`,
+`assignedAt`/`pickedUpAt`/`deliveredAt`. Деталь добавляет `history: [{status, at}]` —
+милистоны по таймстампам (WAITING→ASSIGNED→PICKED_UP→DELIVERED; отдельной таблицы
+истории нет). Контракт виден только владельцу-назначению: чужая доставка → `404`.
 
 ### Очередь — `/tenant/queue` (STAFF_ROLES, фича `queue`, план ≥ BASIC)
 

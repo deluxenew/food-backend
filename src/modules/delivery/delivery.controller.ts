@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
@@ -11,7 +11,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { DeliveryService } from './delivery.service';
-import { courierAssignSchema, courierRatingOverrideSchema, deliveryStatusUpdateSchema, feeCalcSchema, orderRatingSchema, type CourierAssignDto, type CourierRatingOverrideDto, type DeliveryStatusUpdateDto, type FeeCalcDto, type OrderRatingDto } from './dto/delivery.dto';
+import { courierAssignSchema, courierEarningsQuerySchema, courierRatingOverrideSchema, deliveryStatusUpdateSchema, feeCalcSchema, orderRatingSchema, type CourierAssignDto, type CourierEarningsQueryDto, type CourierRatingOverrideDto, type DeliveryStatusUpdateDto, type FeeCalcDto, type OrderRatingDto } from './dto/delivery.dto';
 
 /** Публичный расчёт доставки для витрины ( зона + тариф ). */
 @Controller('tenant/delivery')
@@ -109,6 +109,28 @@ export class CourierController {
   async list(@CurrentTenant() tenant: { id: string } | undefined, @CurrentUser() user: { id: string } | undefined) {
     const courierId = await requireCourierId(requireTenantId(tenant), user?.id);
     return this.delivery.listDeliveries(requireTenantId(tenant), { courierId });
+  }
+
+  /** R1.1a: деталь своего назначения (чужая → 404). */
+  @Get('delivery/:id')
+  async detail(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string } | undefined,
+  ) {
+    const courierId = await requireCourierId(requireTenantId(tenant), user?.id);
+    return this.delivery.getCourierDelivery(requireTenantId(tenant), id, courierId);
+  }
+
+  /** R1.1a: заработок за период (?from&to ISO-даты, по умолчанию последние 30 дней). */
+  @Get('earnings')
+  async earnings(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+    @Query(zodPipe({ query: courierEarningsQuerySchema })) query: CourierEarningsQueryDto,
+  ) {
+    const courierId = await requireCourierId(requireTenantId(tenant), user?.id);
+    return this.delivery.getCourierEarnings(requireTenantId(tenant), courierId, query.from, query.to);
   }
 
   /** Взять задание (атомарно: только одному курьеру). */
