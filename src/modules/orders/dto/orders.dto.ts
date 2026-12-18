@@ -52,6 +52,14 @@ export const cancelOrderSchema = z.object({
   version: z.number().int().positive().optional(),
 });
 
+/** R1.5a: отмена клиентом — причина обязательна (1–200). */
+export const customerCancelSchema = z.object({
+  reason: z.string().min(1).max(200),
+  version: z.number().int().positive().optional(),
+});
+
+export type CustomerCancelDto = z.infer<typeof customerCancelSchema>;
+
 /** UUID-параметр :id — иначе невалидный uuid уходит в PG и даёт 500. */
 export const uuidParamSchema = z.string().uuid();
 

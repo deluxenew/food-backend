@@ -18,5 +18,7 @@ export const tenantSettings = pgTable('tenant_settings', {
   currency: varchar('currency', { length: 3 }).notNull().default('RUB'),
   timezone: varchar('timezone', { length: 50 }).notNull().default('Europe/Moscow'),
   acceptsOrders: boolean('accepts_orders').notNull().default(true),
+  /** R1.5a: {"cancelWindowMin": 5} — окно отмены заказа клиентом в минутах. */
+  cancelSettings: jsonb('cancel_settings').notNull().default({ cancelWindowMin: 5 }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });

@@ -10,11 +10,13 @@ import { OrdersService } from './orders.service';
 import {
   cancelOrderSchema,
   createOrderSchema,
+  customerCancelSchema,
   orderListQuerySchema,
   statusUpdateSchema,
   uuidParamSchema,
   type CancelOrderDto,
   type CreateOrderDto,
+  type CustomerCancelDto,
   type OrderListQuery,
   type StatusUpdateDto,
 } from './dto/orders.dto';
@@ -82,5 +84,25 @@ export class OrdersController {
     @Body(zodPipe({ body: cancelOrderSchema })) dto: CancelOrderDto,
   ) {
     return this.orders.cancelOrder(requireTenantId(tenant), id, dto);
+  }
+
+  /**
+   * R1.5a: отмена клиентом — CUSTOMER-JWT (своя карточка) или guest token
+   * из ?token=. Только CREATED/CONFIRMED в окне tenant_settings.cancelWindowMin.
+   */
+  @OptionalAuth()
+  @Post(':id/cancel-by-customer')
+  async cancelByCustomer(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id', zodPipe({ param: uuidParamSchema })) id: string,
+    @CurrentUser() user: { id: string; role: string } | undefined,
+    @Query('token') token: string | undefined,
+    @Body(zodPipe({ body: customerCancelSchema })) dto: CustomerCancelDto,
+  ) {
+    return this.orders.cancelByCustomer(requireTenantId(tenant), id, dto, {
+      userId: user?.id ?? null,
+      role: user?.role ?? null,
+      token: typeof token === 'string' ? token : null,
+    });
   }
 }

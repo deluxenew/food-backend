@@ -25,7 +25,9 @@ import { calculatePricing } from './pricing.service';
 import { assertModifierRules, type ModifierRule } from './modifier-rules';
 import { normalizeCustomerPhone, resolveCustomerNameForInsert } from './customer-name';
 import { isWithinWorkingHours, parseWorkingHours } from './working-hours';
-import type { CancelOrderDto, CreateOrderDto, OrderListQuery } from './dto/orders.dto';
+import { assertCancellable, cancelWindowMin } from './customer-cancel';
+import { identityForOrderOwner } from './order-owner';
+import type { CancelOrderDto, CreateOrderDto, CustomerCancelDto, OrderListQuery } from './dto/orders.dto';
 
 type OrderRow = typeof orders.$inferSelect;
 type OrderItemRow = typeof orderItems.$inferSelect;
@@ -544,6 +546,121 @@ export class OrdersService {
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const [updated] = await tx.select().from(orders).where(eq(orders.id, order.id)).limit(1);
+      const customer = await fetchCustomer(tx, updated!.customerId);
+      return toOrderResponse(updated!, items, { customer });
+    });
+  }
+
+  /**
+   * R1.5a: отмена заказа клиентом — только CREATED/CONFIRMED в окне
+   * (tenant_settings.cancel_settings.cancelWindowMin, дефолт 5 мин).
+   * Владелец: CUSTOMER-JWT (по email/телефону his карточки) либо guest token.
+   * В одной транзакции: статус/version, очередь, outbox status_changed +
+   * queue.updated; оплаченный заказ → refund.requested (stub-процессор).
+   */
+  async cancelByCustomer(
+    tenantId: string,
+    orderId: string,
+    dto: CustomerCancelDto,
+    access: { userId: string | null; role: string | null; token: string | null },
+  ): Promise<OrderResponse> {
+    return withTenantTx(tenantId, async (tx) => {
+      await lockTenantQueue(tx, tenantId);
+      const locked = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
+        .for('update')
+        .limit(1);
+      const order = locked[0];
+      if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+
+      // Владение: или гостевой токен, или CUSTOMER с совпадающей карточкой.
+      if (access.role !== 'CUSTOMER') {
+        const hashMatch =
+          access.token !== null &&
+          order.customerAccessTokenHash !== null &&
+          sha256Hex(access.token) === order.customerAccessTokenHash;
+        if (!hashMatch) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+      } else {
+        if (!access.userId) throw new AppError(ErrorCode.UNAUTHORIZED, 'Требуется авторизация');
+        const identity = await identityForOrderOwner(access.userId, tenantId);
+        if (!identity) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+        const card = order.customerId
+          ? (
+              await tx
+                .select({ email: customers.email, phone: customers.phone })
+                .from(customers)
+                .where(eq(customers.id, order.customerId))
+                .limit(1)
+            )[0]
+          : undefined;
+        const matches =
+          card !== undefined &&
+          ((identity.email !== null && card.email?.toLowerCase() === identity.email.toLowerCase()) ||
+            (identity.phone !== null && card.phone === identity.phone));
+        if (!matches) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+      }
+
+      const [settings] = await tx
+        .select({ cancelSettings: tenantSettings.cancelSettings })
+        .from(tenantSettings)
+        .where(eq(tenantSettings.tenantId, tenantId))
+        .limit(1);
+      assertCancellable(
+        {
+          status: order.status,
+          createdAt: order.createdAt,
+          reason: dto.reason,
+          version: dto.version,
+          currentVersion: order.version,
+        },
+        cancelWindowMin(settings?.cancelSettings),
+      );
+
+      const [updated] = await tx
+        .update(orders)
+        .set({
+          status: 'CANCELLED',
+          cancelledAt: new Date(),
+          cancelReason: dto.reason.trim(),
+          version: order.version + 1,
+          updatedAt: new Date(),
+        })
+        .where(eq(orders.id, order.id))
+        .returning();
+
+      const closedQueue = await tx
+        .update(queueItems)
+        .set({ completedAt: new Date() })
+        .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)))
+        .returning({ id: queueItems.id });
+      if (closedQueue.length > 0) await emitQueueUpdated(tx, tenantId);
+
+      await writeOutboxEvent(tx, {
+        eventType: 'order.status_changed',
+        aggregateType: 'order',
+        aggregateId: order.id,
+        tenantId,
+        payload: { v: 1, orderId: order.id, orderNumber: order.orderNumber, from: order.status, to: 'CANCELLED' },
+      });
+
+      const paid = await tx
+        .select({ id: payments.id })
+        .from(payments)
+        .where(and(eq(payments.orderId, order.id), eq(payments.status, 'PAID')))
+        .limit(1);
+      if (paid.length > 0) {
+        await writeOutboxEvent(tx, {
+          eventType: 'refund.requested',
+          aggregateType: 'payment',
+          aggregateId: paid[0]!.id,
+          tenantId,
+          payload: { v: 1, paymentId: paid[0]!.id, orderId: order.id, totalKopecks: order.totalKopecks },
+        });
+      }
+
+      const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const customer = await fetchCustomer(tx, updated!.customerId);
       return toOrderResponse(updated!, items, { customer });
     });

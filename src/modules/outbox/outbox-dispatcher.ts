@@ -8,6 +8,7 @@ import { PlatformGateway } from '../realtime/platform.gateway';
 import { projectClientEvent } from '../realtime/client-event-projector';
 import { enqueueNotification, type NotificationJobData } from '../../jobs/notification-job';
 import { TelegramService } from '../notifications/telegram.service';
+import { processRefund } from './refund-processor';
 
 /** Интервал опроса очереди outbox. */
 const POLL_INTERVAL_MS = 1000;
@@ -161,6 +162,13 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
     } else {
       // tenant.* / subscription.* и прочие глобальные события → /platform.
       this.platformGateway.emitToPlatform(eventName, { ...payload, sequence: row.sequence });
+    }
+
+    // R1.5a: stub-процессор возврата: оплаченный заказ отменён → REFUNDED
+    // (реальный шлюз возврата не подключён; at-least-once идемпотентен по статусу).
+    if (row.eventType === 'refund.requested' && row.tenantId) {
+      const paymentId = typeof payload.paymentId === 'string' ? payload.paymentId : null;
+      if (paymentId) await processRefund(row.tenantId, paymentId);
     }
 
     // Задача уведомления (если тип события картирован).

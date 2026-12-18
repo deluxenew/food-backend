@@ -376,6 +376,20 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 милистоны по таймстампам (WAITING→ASSIGNED→PICKED_UP→DELIVERED; отдельной таблицы
 истории нет). Контракт виден только владельцу-назначению: чужая доставка → `404`.
 
+### Отмена заказа клиентом — `POST /orders/:id/cancel-by-customer` (R1.5a)
+
+- Доступ: CUSTOMER-JWT (владелец — своя карточка `customers` по email/телефону)
+  либо гостевой `customerAccessToken` из `?token=`. Чужой заказ → `404`.
+- Тело: `{ reason: string 1–200, version?: number }`. Статусы — только
+  `CREATED`/`CONFIRMED`; окно — `tenant_settings.cancel_settings.cancelWindowMin`
+  (по умолчанию 5 минут, tenant-миграция `006_cancel_window.sql`); иначе —
+  `409 ORDER_INVALID_TRANSITION`. Несовпадение version → `409 ORDER_VERSION_CONFLICT`,
+  неверная причина → `422`.
+- В одной транзакции: `CANCELLED` + version+1 + `cancelledAt`/`cancelReason`,
+  закрытие активной позиции очереди, outbox `order.status_changed` и `queue.updated`
+  (борд/трекинг обновляются realtime). Оплаченный заказ → outbox `refund.requested`,
+  stub-процессор переводит платёж в `REFUNDED` (реальный шлюз возврата не подключён).
+
 ### Очередь — `/tenant/queue` (STAFF_ROLES, фича `queue`, план ≥ BASIC)
 
 | Метод | Путь | Назначение |

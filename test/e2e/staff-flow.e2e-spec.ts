@@ -6,7 +6,7 @@
  * T2 — инварианты:的前 OWNER не понижается/деактивируется; себя деактивировать нельзя.
  * T3 — инвайтпросрочен/consumed → 422; занятый email → 409; деактивация гасит refresh-семьи.
  */
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
@@ -32,12 +32,6 @@ function auth(token: string) {
 
 function uniqueEmail(prefix: string): string {
   return `${prefix}-${randomUUID().replace(/-/g, '')}@example.com`;
-}
-
-function randomPhone(): string {
-  let digits = '';
-  for (let i = 0; i < 10; i++) digits += String(randomInt(0, 10));
-  return `+7${digits}`;
 }
 
 async function login(email: string): Promise<string> {
