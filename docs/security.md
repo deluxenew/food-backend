@@ -41,6 +41,18 @@
 - Throttle 10/мин на каждый маршрут; аудит `password.changed`/`password.set` с
   `before/after = { hasPassword }` — хеш и открытый пароль в журнал не пишутся.
 
+## Telegram-канал (R1.2a)
+
+- Бесплатный канал вместо SMS: бот grammY long-polling только в worker-процессе;
+  без `TELEGRAM_BOT_TOKEN` канал выключен (mock-транспорт, приложение не падает).
+- Привязка — подписанная ссылка `https://t.me/<bot>?start=<token>`: payload
+  (userId/tenantId/роль/exp/jti) под HMAC-SHA256 на `JWT_ACCESS_SECRET`, TTL 15 мин;
+  одноразовость — строка `telegram_link_tokens` (атомарный consume в `/start`).
+  Привязать можно только свой аккаунт (JWT обязателен); throttle на выпуск — 5/мин.
+- `chatId` хранится в `users.telegram_chat_id` и наружу не отдаётся (status — только boolean).
+- Уведомления о заказах идут владельцам/клиенту/курьеру с привязкой; журнал —
+  `notification_log` (канал `TELEGRAM`), идемпотентность по `event_id` события outbox.
+
 ## Тенант-изоляция (см. multi-tenancy.md)
 
 - Имя схемы только из БД + regex-проверка перед интерполяцией в `search_path`.

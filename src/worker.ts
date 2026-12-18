@@ -3,13 +3,16 @@ import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import pino from 'pino';
 import { JobsModule } from './jobs/jobs.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
+import { TelegramService } from './modules/notifications/telegram.service';
+import { createTelegramBot } from './modules/notifications/telegram-bot';
 import { configuration } from './config/configuration';
 import { pool } from './database/connection';
 import { closeRedis } from './database/redis';
 import { closeQueues } from './jobs/queues';
 
 /** Минимальный контекст воркера: только джобы (без HTTP/sockets). */
-@Module({ imports: [JobsModule] })
+@Module({ imports: [JobsModule, NotificationsModule] })
 export class WorkerModule {}
 
 async function bootstrap(): Promise<void> {
@@ -20,7 +23,18 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
   logger.info('Worker запущен (notifications + nightly aggregation)');
 
+  // R1.2a: Telegram-бот long-polling только в worker-процессе и только с токеном.
+  let bot: ReturnType<typeof createTelegramBot> | null = null;
+  if (env.TELEGRAM_BOT_TOKEN) {
+    bot = createTelegramBot(app.get(TelegramService), env.TELEGRAM_BOT_TOKEN);
+    void bot.start().catch((err) => {
+      logger.error({ err }, 'Telegram bot polling failed');
+    });
+    logger.info('Telegram bot запущен (long-polling)');
+  }
+
   const shutdown = async () => {
+    await bot?.stop().catch(() => undefined);
     await app.close();
     await closeQueues();
     await closeRedis();

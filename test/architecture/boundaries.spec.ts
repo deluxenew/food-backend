@@ -81,6 +81,8 @@ const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../tenants/tenants.service', // auth → тенанты (регистрация/провижининг)
   '../tenants/tenants.module', // auth → TenantsModule
   '../auth/dto/auth.dto', // type-only импорт DTO регистрации
+  '../notifications/telegram.service', // диспетчер outbox → telegram-процессор (R1.2a)
+  '../notifications/notifications.module', // OutboxModule → NotificationsModule (TelegramService)
 ]);
 
 describe('архитектурные границы', () => {

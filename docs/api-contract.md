@@ -301,6 +301,9 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 | POST | `/notifications/push-subscribe` | public | сохранить VAPID-подписку |
 | DELETE | `/notifications/push-subscribe` | public | удалить подписку (endpoint в теле/query) |
 | GET | `/notifications` | TENANT_OWNER, MANAGER, STAFF | журнал уведомлений (notification_log) |
+| POST | `/notifications/telegram/link` | auth (любая роль) | выпуск подписанной ссылки привязки Telegram (HMAC, TTL 15 мин, одноразовая; throttle 5/мин) → `{url, linkToken, expiresAt}`; без `TELEGRAM_BOT_TOKEN` → 422 |
+| GET | `/notifications/telegram/status` | auth | `{linked}` своего аккаунта (chatId наружу не отдаётся) |
+| DELETE | `/notifications/telegram/link` | auth | отвязка Telegram своего аккаунта → `{ok:true}` |
 
 ### Доставка — `/tenant/delivery` (фича `delivery`, план ≥ BUSINESS)
 

@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { asc, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { outboxEvents } from '../../database/schema/public/outbox-events';
@@ -7,6 +7,7 @@ import { StaffGateway } from '../realtime/staff.gateway';
 import { PlatformGateway } from '../realtime/platform.gateway';
 import { projectClientEvent } from '../realtime/client-event-projector';
 import { enqueueNotification, type NotificationJobData } from '../../jobs/notification-job';
+import { TelegramService } from '../notifications/telegram.service';
 
 /** Интервал опроса очереди outbox. */
 const POLL_INTERVAL_MS = 1000;
@@ -64,6 +65,8 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
     private readonly clientGateway: ClientGateway,
     private readonly staffGateway: StaffGateway,
     private readonly platformGateway: PlatformGateway,
+    // R1.2a: опционален только для прямых unit-инстанцирований диспетчера в тестах.
+    @Optional() private readonly telegram?: TelegramService,
   ) {}
 
   onModuleInit(): void {
@@ -172,6 +175,18 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
       };
       // BullMQ запрещает ':' в jobId → формат evt-{id} (дедупликация повторного драйна).
       await enqueueNotification(job, `evt-${row.id}`);
+    }
+
+    // R1.2a: Telegram-процессор (order.created/status_changed): ошибка →
+    // throw → событие остаётся undispatched и повторится на следующем драйн
+    // (retry/backoff опроса); SENT-получатели идемпотентно пропускаются.
+    if (this.telegram && row.tenantId && (row.eventType === 'order.created' || row.eventType === 'order.status_changed')) {
+      await this.telegram.handleOrderEvent({
+        eventType: row.eventType,
+        eventId: String(row.id),
+        tenantId: row.tenantId,
+        payload,
+      });
     }
   }
 }

@@ -22,6 +22,8 @@ export const notificationLog = publicSchema.table(
     channel: varchar('channel', { length: 20 }).notNull(),
     status: notificationStatusEnum('status').notNull().default('QUEUED'),
     providerMessageId: varchar('provider_message_id', { length: 200 }),
+    // R1.2a: id события outbox — идемпотентность telegram-процессора.
+    eventId: varchar('event_id', { length: 64 }),
     error: text('error'),
     sentAt: timestamp('sent_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

@@ -47,6 +47,12 @@ export const envSchema = z.object({
   SMTP_USER: z.string().default(''),
   SMTP_PASS: z.string().default(''),
 
+  // Telegram-канал (R1.2a): пустой токен — канал выключен (mock/no-op), приложение не падает.
+  TELEGRAM_BOT_TOKEN: z.string().default(''),
+  TELEGRAM_BOT_USERNAME: z.string().default(''),
+  /** auto: токен задан → реальный grammY, иначе mock; mock — всегда MockTransport (тесты/CI). */
+  TELEGRAM_TRANSPORT: z.enum(['auto', 'mock', 'real']).default('auto'),
+
   SMS_ENABLED: z
     .string()
     .default('false')

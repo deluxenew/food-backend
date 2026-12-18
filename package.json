@@ -39,6 +39,7 @@
     "bullmq": "^5.34.0",
     "dotenv": "^18.0.10",
     "drizzle-orm": "^0.44.0",
+    "grammy": "^1.48.0",
     "helmet": "^8.0.0",
     "ioredis": "^5.4.0",
     "multer": "^2.5.0",

@@ -30,6 +30,11 @@
      гостевой заказ — уведомление пропускается);
    клиент получает notification-job в очередь BullMQ (`notifications`) с jobId `evt-{id}`
    (дедупликация повторного драйна; `:` в jobId BullMQ запрещён — от формат `evt:id`).
+3. Telegram (R1.2a): события `order.created`/`order.status_changed` дополнительно уходят
+   `TelegramService.handleOrderEvent` — владельцам тенанта, клиенту заказа и его курьеру
+   с привязанным chatId. Идемпотентность по `notification_log.event_id` (SENT не дублируется,
+   FAILED повторяется при редрайне); ошибка отправки бросается в диспетчер (break-on-error =
+   retry следующим опросом). Без `TELEGRAM_BOT_TOKEN` транспорт — mock (no-op), бот не стартует.
 
 **Break-on-error**: ошибка события прерывает пачку (head-of-line blocking — осознанный
 трейд-офф): остаток ждёт следующего дренажа, гарантия порядка sequence сохраняется

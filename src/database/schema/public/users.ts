@@ -22,6 +22,8 @@ export const users = publicSchema.table(
     passwordHash: varchar('password_hash', { length: 200 }),
     // URL аватара (O1): /uploads/avatars/<userId>.<ext>; NULL — не загружен.
     avatarUrl: varchar('avatar_url', { length: 500 }),
+    // Telegram (R1.2a): привязанный chatId; NULL — не привязан. Наружу не отдаётся.
+    telegramChatId: varchar('telegram_chat_id', { length: 64 }),
     name: varchar('name', { length: 200 }).notNull(),
     role: userRoleEnum('role').notNull(),
     // NULL только для SUPER_ADMIN (проверяется CHECK в миграции).
