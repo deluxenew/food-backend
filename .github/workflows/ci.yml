@@ -1,0 +1,78 @@
+name: CI
+
+# Checks: lint/typecheck/unit/arch/build без инфраструктуры.
+# E2E: реальные PostgreSQL/Redis сервисами GitHub Actions;
+# test-infra (globalSetup) сам применяет миграции и сидит демо-данные.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    name: Lint / Typecheck / Unit / Arch / Build
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgres://app:app@localhost:5432/shawarma
+      REDIS_URL: redis://localhost:6379
+      JWT_ACCESS_SECRET: ci-secret-change-me
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:arch
+      - run: npm run build
+
+  e2e:
+    name: E2E (PostgreSQL + Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: shawarma
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U app -d shawarma"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgres://app:app@localhost:5432/shawarma
+      REDIS_URL: redis://localhost:6379
+      JWT_ACCESS_SECRET: ci-secret-change-me
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run test:e2e
