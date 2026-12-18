@@ -7,7 +7,7 @@ import { AppError, ErrorCode } from '../errors/app-error';
 import { requestContext } from '../context/request-context';
 import { configuration } from '../../config/configuration';
 
-const TENANT_PATH_PREFIXES = ['/menu', '/orders', '/admin', '/tenant', '/ads', '/courier', '/payments', '/notifications'];
+const TENANT_PATH_PREFIXES = ['/menu', '/orders', '/client', '/admin', '/tenant', '/ads', '/courier', '/payments', '/notifications'];
 
 /** Имя схемы из БД проходит regex-валидацию перед интерполяцией в SQL. */
 export const SCHEMA_NAME_PATTERN = /^tenant_[a-z0-9_]{1,48}$/;

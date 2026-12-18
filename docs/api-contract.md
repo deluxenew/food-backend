@@ -207,6 +207,24 @@ Multipart-загрузка собственного аватара — **люб�
 - Throttle: **10 запросов/мин** на IP на каждый из маршрутов.
 - Аудит: `password.changed` / `password.set` в `public.audit_logs`; before/after содержат только `hasPassword` (без хеша/пароля).
 
+### Клиентские данные — `/client` (R1.4b, роль CUSTOMER)
+
+Избранное и адреса привязаны к своей карточке `customers` (по email/телефону
+пользователя); чужие карточки недоступны, тенант — из `X-Tenant-Slug`.
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/client/favorites` | список `{productId, name, slug, imageUrl, basePrice, createdAt}` |
+| POST | `/client/favorites` | `{productId}` — товар должен быть живым (иначе 422); дубль идемпотентен (`added:false`) |
+| DELETE | `/client/favorites/:productId` | удаление; неизвестный → 404 |
+| GET | `/client/addresses` | адреса карточки (`{id,label,text,lat?,lon?}`) |
+| POST | `/client/addresses` | добавить (id генерирует сервер; лимит 10 → 422) |
+| PATCH | `/client/addresses/:id` | изменить; неизвестный → 404 |
+| DELETE | `/client/addresses/:id` | удалить; неизвестный → 404 |
+
+Не-CUSTOMER → 403; пользователь без карточки → 404. tenant-миграция
+`005_customer_favorites.sql` создаёт таблицу с UNIQUE(customer_id, product_id).
+
 ### Меню
 
 | Метод | Путь | Доступ | Назначение |
