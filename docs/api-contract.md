@@ -310,6 +310,22 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 | GET | `/notifications/telegram/status` | auth | `{linked}` своего аккаунта (chatId наружу не отдаётся) |
 | DELETE | `/notifications/telegram/link` | auth | отвязка Telegram своего аккаунта → `{ok:true}` |
 
+### Персонал тенанта — `/tenant/staff` (R1.3a)
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| GET | `/tenant/staff` | TENANT_OWNER, MANAGER | список пользователей точки (без хешей) |
+| POST | `/tenant/staff/invite` | TENANT_OWNER | `{email\|phone, role MANAGER\|STAFF\|COURIER}` → `{code, role, expiresAt}` (код sha256+salt, TTL 7 д) |
+| POST | `/tenant/staff/accept` | public | `{code, name, password min 8}` → создать пользователя с ролью инвайта |
+| PATCH | `/tenant/staff/:id/role` | TENANT_OWNER | `{role}` — смена роли |
+| POST | `/tenant/staff/:id/deactivate` | TENANT_OWNER | деактивация + отзыв всех refresh-семей |
+| POST | `/tenant/staff/:id/reactivate` | TENANT_OWNER | реактивация |
+
+Инварианты: роль OWNER не выдаётся инвайтом; последнего OWNER нельзя понизить/деактивировать;
+себя нельзя деактивировать; email/phone глобально уникальны (409); занятый/истёкший/
+использованный инвайт → 422; MANAGER — только чтение (403 на мутации). Аудит:
+`staff.invited`/`staff.accepted`/`staff.role_changed`/`staff.deactivated`/`staff.reactivated`.
+
 ### Доставка — `/tenant/delivery` (фича `delivery`, план ≥ BUSINESS)
 
 | Метод | Путь | Доступ | Назначение |

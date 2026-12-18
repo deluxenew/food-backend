@@ -30,6 +30,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { RealtimeModule } from './modules/realtime/realtime.module';
 import { OutboxModule } from './modules/outbox/outbox.module';
+import { StaffModule } from './modules/staff/staff.module';
 
 @Module({
   imports: [
@@ -54,6 +55,7 @@ import { OutboxModule } from './modules/outbox/outbox.module';
     AnalyticsModule,
     RealtimeModule,
     OutboxModule,
+    StaffModule,
   ],
   providers: [
     // Порядок guard-chain: throttler → JWT → roles → tenant-membership → plan-фичи.

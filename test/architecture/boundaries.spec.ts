@@ -83,6 +83,10 @@ const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../auth/dto/auth.dto', // type-only импорт DTO регистрации
   '../notifications/telegram.service', // диспетчер outbox → telegram-процессор (R1.2a)
   '../notifications/notifications.module', // OutboxModule → NotificationsModule (TelegramService)
+  '../auth/auth.module', // StaffModule → AuthModule (PasswordService/TokensService)
+  '../auth/password.service', // staff → пароль (accept-инвайт)
+  '../auth/tokens.service', // staff → отзыв refresh-семей при деактивации
+  '../auth/staff-invite-code', // staff → чистый хелпер кода инвайта
 ]);
 
 describe('архитектурные границы', () => {

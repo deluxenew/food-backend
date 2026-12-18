@@ -30,6 +30,6 @@ import { OtpService } from './otp.service';
   ],
   controllers: [AuthController],
   providers: [AuthService, OtpService, PasswordService, PasswordResetService, TokensService, UsersRepository, AvatarUploadService, MailService],
-  exports: [TokensService],
+  exports: [TokensService, PasswordService],
 })
 export class AuthModule {}
