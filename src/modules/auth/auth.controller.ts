@@ -11,6 +11,8 @@ import {
   customerRegisterSchema,
   customerSchema,
   loginSchema,
+  otpRequestSchema,
+  otpVerifySchema,
   passwordChangeSchema,
   passwordRequestSchema,
   passwordResetSchema,
@@ -21,6 +23,8 @@ import {
   type CustomerDto,
   type CustomerRegisterDto,
   type LoginDto,
+  type OtpRequestDto,
+  type OtpVerifyDto,
   type PasswordChangeDto,
   type PasswordRequestDto,
   type PasswordResetDto,
@@ -30,6 +34,7 @@ import {
   type RegisterDto,
 } from './dto/auth.dto';
 import { AuthService } from './auth.service';
+import { OtpService } from './otp.service';
 import { PasswordResetService } from './password-reset.service';
 
 function tokenMeta(req: Request): { userAgent?: string; ip?: string } {
@@ -54,10 +59,17 @@ function requireTenantSlug(req: Request): string {
   return slug;
 }
 
+/** Tenant из ?tenant=, если задан и валиден; иначе undefined (сервис решит). */
+function optionalTenantSlug(req: Request): string | undefined {
+  const slug = (req.query as Record<string, unknown>).tenant;
+  return typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/.test(slug) ? slug : undefined;
+}
+
 @Controller('auth')
 export class AuthController {
   constructor(
     private readonly auth: AuthService,
+    private readonly otp: OtpService,
     private readonly passwordResetService: PasswordResetService,
   ) {}
 
@@ -129,6 +141,26 @@ export class AuthController {
     @Req() req: Request,
   ) {
     return this.auth.customerEntry(requireTenantSlug(req), dto, tokenMeta(req));
+  }
+
+  /**
+   * R1.2b: запрос OTP-кода входа (telegram привязанному, иначе email).
+   * Tenant — из тела или ?tenant=. Код в ответе — только mock/dev окружения.
+   */
+  @Public()
+  @Post('otp-request')
+  @Throttle({ default: { limit: 10, ttl: 60 } })
+  async otpRequest(@Body(zodPipe({ body: otpRequestSchema })) dto: OtpRequestDto) {
+    return this.otp.request(dto.identifier, dto.email ?? null);
+  }
+
+  /** R1.2b: проверка кода → токены CUSTOMER (создание/находка после кода). */
+  @Public()
+  @Post('otp-verify')
+  @Throttle({ default: { limit: 10, ttl: 60 } })
+  async otpVerify(@Body(zodPipe({ body: otpVerifySchema })) dto: OtpVerifyDto, @Req() req: Request) {
+    const tenant = dto.tenant ?? optionalTenantSlug(req);
+    return this.otp.verify(dto.identifier, dto.code, tenant, { name: dto.name, email: dto.email ?? null }, tokenMeta(req));
   }
 
   /** Регистрация клиента витрины паролем (email + телефон + пароль). */

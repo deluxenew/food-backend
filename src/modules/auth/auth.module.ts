@@ -11,6 +11,8 @@ import { PasswordResetService } from './password-reset.service';
 import { TokensService } from './tokens.service';
 import { UsersRepository } from './users.repository';
 import { TenantsModule } from '../tenants/tenants.module';
+import { NotificationsModule } from '../notifications/notifications.module';
+import { OtpService } from './otp.service';
 
 @Module({
   imports: [
@@ -24,9 +26,10 @@ import { TenantsModule } from '../tenants/tenants.module';
       },
     }),
     TenantsModule,
+    NotificationsModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, PasswordService, PasswordResetService, TokensService, UsersRepository, AvatarUploadService, MailService],
+  providers: [AuthService, OtpService, PasswordService, PasswordResetService, TokensService, UsersRepository, AvatarUploadService, MailService],
   exports: [TokensService],
 })
 export class AuthModule {}

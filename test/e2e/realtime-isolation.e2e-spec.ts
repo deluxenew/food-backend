@@ -24,6 +24,7 @@ import request from 'supertest';
 import { io, type Socket } from 'socket.io-client';
 import { isNull, sql } from 'drizzle-orm';
 import { AppModule } from '../../src/app.module';
+import { resetConfiguration } from '../../src/config/configuration';
 import { db } from '../../src/database/connection';
 import { outboxEvents } from '../../src/database/schema/public/outbox-events';
 
@@ -150,6 +151,8 @@ describe('изоляция realtime (e2e)', () => {
   let resumeCursor = 0;
 
   beforeAll(async () => {
+    process.env.SMTP_ENABLED = 'false';
+    resetConfiguration();
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('api');
@@ -405,7 +408,7 @@ describe('изоляция realtime (e2e)', () => {
   });
 
   it('T8: passwordless-гость не подписывается по email-proof; orderToken работает (A3)', async () => {
-    // Гость через customerEntry: passwordHash NULL → emailVerified=false в JWT.
+    // Гость через OTP (R1.2b): passwordHash NULL → emailVerified=false в JWT.
     // Email карточки совпадает с email JWT, но email-proof для passwordless
     // НЕ работает (аккаунт мог быть создан по чужому телефону).
     let digits = '';
@@ -413,13 +416,18 @@ describe('изоляция realtime (e2e)', () => {
     const phone = `+7${digits}`;
     const email = `t8-${randomUUID().replace(/-/g, '')}@example.com`;
 
+    const otpReq = await http()
+      .post(`${API}/auth/otp-request`)
+      .send({ identifier: phone, tenant: 'demo-shaurma', email })
+      .expect(201);
+    const otpCode = (otpReq.body as { data: { code?: string } }).data.code!;
     const entryRes = await http()
-      .post(`${API}/auth/customer-entry?tenant=demo-shaurma`)
-      .send({ name: 'T8 Гость', phone, email })
+      .post(`${API}/auth/otp-verify`)
+      .send({ identifier: phone, code: otpCode, tenant: 'demo-shaurma', name: 'T8 Гость' })
       .expect(201);
     const guestToken = (entryRes.body as LoginResponse).data.accessToken;
 
-    // Заказ с телефоном гостя: customerId = карточка (email из customerEntry).
+    // Заказ с телефоном гостя: customerId = карточка (email из OTP-создания).
     const myOrder = await createOrder('demo-shaurma', phone);
 
     // JWT-only handshake гостя (роль CUSTOMER, tenantId есть — подключение ok).

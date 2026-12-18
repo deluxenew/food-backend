@@ -21,6 +21,7 @@ import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
+import { resetConfiguration } from '../../src/config/configuration';
 
 const API = '/api/v1';
 const PASSWORD = 'ChangeMe123!';
@@ -74,12 +75,18 @@ async function registerCustomer(prefix: string): Promise<{ token: string; email:
   return { token: body.data.accessToken!, email, phone };
 }
 
-/** Гостевой вход (без пароля) + access-токен. */
+/** Гостевой вход (без пароля) + access-токен — через OTP (R1.2b). */
 async function guestEntry(): Promise<{ token: string; phone: string }> {
   const phone = randomPhone();
+  const email = `otp.${phone.replace(/\D/g, '')}@example.com`;
+  const req = await http()
+    .post(`${API}/auth/otp-request`)
+    .send({ identifier: phone, tenant: SLUG, email })
+    .expect(201);
+  const code = (req.body as { data: { code?: string } }).data.code!;
   const res = await http()
-    .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-    .send({ name: 'Гость E2E', phone })
+    .post(`${API}/auth/otp-verify`)
+    .send({ identifier: phone, code, tenant: SLUG, name: 'Гость E2E' })
     .expect(201);
   const body = res.body as UserBody;
   expect(body.data.user.hasPassword).toBe(false);
@@ -100,6 +107,8 @@ describe('PATCH /auth/me — редактирование профиля (B1, e2
       if (keys.length) await redis.del(keys);
     } while (cursor !== '0');
 
+    process.env.SMTP_ENABLED = 'false';
+    resetConfiguration();
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('api');

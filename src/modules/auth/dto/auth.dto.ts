@@ -70,6 +70,22 @@ export const passwordSetSchema = z.object({
   newPassword: z.string().min(8, 'Пароль минимум 8 символов').max(200),
 });
 
+/** R1.2b: запрос OTP-кода {identifier, tenant?, email?} — tenant резолвится также из ?tenant=. */
+export const otpRequestSchema = z.object({
+  identifier: z.string().min(1, 'Укажите телефон или email').max(200),
+  tenant: z.string().regex(/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/, 'tenant: slug точки').optional(),
+  email: z.string().email().max(200).optional(),
+});
+
+/** R1.2b: проверка OTP-кода {identifier, code, tenant?, name?, email?}. */
+export const otpVerifySchema = z.object({
+  identifier: z.string().min(1, 'Укажите телефон или email').max(200),
+  code: z.string().regex(/^\d{6}$/, 'Код — 6 цифр'),
+  tenant: z.string().regex(/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/, 'tenant: slug точки').optional(),
+  name: z.string().min(1).max(200).optional(),
+  email: z.string().email().max(200).optional(),
+});
+
 /**
  * Обновление собственного профиля (PATCH /auth/me, B1): белый список
  * name/email/phone (unknown-поля zodPipe strip'ит — role/tenantId не проходят).
@@ -95,6 +111,8 @@ export type PasswordResetDto = z.infer<typeof passwordResetSchema>;
 export type ProfileUpdateDto = z.infer<typeof profileUpdateSchema>;
 export type PasswordChangeDto = z.infer<typeof passwordChangeSchema>;
 export type PasswordSetDto = z.infer<typeof passwordSetSchema>;
+export type OtpRequestDto = z.infer<typeof otpRequestSchema>;
+export type OtpVerifyDto = z.infer<typeof otpVerifySchema>;
 
 export interface UserResponse {
   id: string;

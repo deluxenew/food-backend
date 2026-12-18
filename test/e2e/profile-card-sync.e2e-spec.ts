@@ -26,6 +26,7 @@ import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { and, eq, sql } from 'drizzle-orm';
 import { AppModule } from '../../src/app.module';
+import { resetConfiguration } from '../../src/config/configuration';
 import { db } from '../../src/database/connection';
 import { withTenantTx } from '../../src/database/with-tenant-tx';
 import { tenants } from '../../src/database/schema/public/tenants';
@@ -71,12 +72,18 @@ function randomPhone(): string {
   return `+7${digits}`;
 }
 
-/** Гостевой вход (без пароля) + access-токен + id пользователя. */
+/** Гостевой вход (без пароля) + access-токен + id пользователя — через OTP (R1.2b). */
 async function guestEntry(name = 'Гость B2'): Promise<{ token: string; phone: string; userId: string }> {
   const phone = randomPhone();
+  const email = `otp.${phone.replace(/\D/g, '')}@example.com`;
+  const req = await http()
+    .post(`${API}/auth/otp-request`)
+    .send({ identifier: phone, tenant: SLUG, email })
+    .expect(201);
+  const code = (req.body as { data: { code?: string } }).data.code!;
   const res = await http()
-    .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-    .send({ name, phone })
+    .post(`${API}/auth/otp-verify`)
+    .send({ identifier: phone, code, tenant: SLUG, name })
     .expect(201);
   const body = res.body as UserBody;
   expect(body.data.user.hasPassword).toBe(false);
@@ -110,6 +117,8 @@ describe('PATCH /auth/me — синхронизация карточки кли�
     expect(tenant).toBeDefined();
     tenantId = tenant!.id;
 
+    process.env.SMTP_ENABLED = 'false';
+    resetConfiguration();
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('api');

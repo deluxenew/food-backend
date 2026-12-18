@@ -107,6 +107,11 @@ export class TelegramService {
     await db.update(users).set({ telegramChatId: null, updatedAt: new Date() }).where(eq(users.id, userId));
   }
 
+  /** R1.2b: прямая отправка текста (OTP-коды) через существующий транспорт. */
+  async sendDirectText(chatId: string, text: string): Promise<{ messageId?: string }> {
+    return this.transport.send(chatId, text);
+  }
+
   /**
    * /start из бота: проверить подпись/TTL и одноразовость (атомарный consume),
    * затем сохранить chatId пользователю из payload.

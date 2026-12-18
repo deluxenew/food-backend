@@ -1,20 +1,12 @@
 /**
  * E2E: customer-entry — захват аккаунта по одному знанию телефона закрыт (A1/A2, P0).
- * Требует инфраструктуры: docker compose up -d postgres redis.
- * Данные: seed (demo-shaurma). Личности прогона — уникальные email/телефоны.
+ * R1.2b: легаси-роут deprecated — всегда 410 GONE (гостевой вход только по OTP,
+ * см. otp-entry.e2e-spec.ts). COALESCE-семантика upsertCustomerCard жива (A2)
+ * и покрыта прямым вызовом хелпера.
+ * Требует инфраструктуры: docker compose up -d postgres redis. Данные: seed (demo-shaurma).
  *
- * Проверяем:
- *  T1 — парольный аккаунт: customerRegister → customerEntry с тем же телефоном
- *       → 401 UNAUTHORIZED, токена в ответе НЕТ (пароль не обходится);
- *  T2 — гость: customerEntry (новый телефон) → 201; повторный customerEntry
- *       с тем же телефоном → 409 CONFLICT, токена НЕТ;
- *  T3 — подмена email карточки: customerRegister(email A, phone P) →
- *       customerEntry(P, email B) → 401; customers.email карточки остался A
- *       (карточку не тронули);
- *  T4 — гость с email=null: повторный customerEntry(P2, email C) → 409;
- *       email карточки остался null;
- *  T5 — COALESCE-семантика upsertCustomerCard (прямой вызов хелпера):
- *       существующие имя/email НЕ затираются (включая email = null).
+ *  T1 — легаси customer-entry → 410 GONE, токена нет (новый и парольный телефоны);
+ *  T5 — upsertCustomerCard COALESCE: существующие имя/email НЕ затираются (A2).
  */
 import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
@@ -72,7 +64,7 @@ async function getCard(phone: string): Promise<{ name: string; email: string | n
   });
 }
 
-describe('customer-entry: захват аккаунта по телефону (e2e)', () => {
+describe('customer-entry: легаси закрыт (R1.2b, e2e)', () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
@@ -89,88 +81,21 @@ describe('customer-entry: захват аккаунта по телефону (e
     await app?.close();
   });
 
-  it('T1: телефон парольного аккаунта → 401, токена нет (A1)', async () => {
+  it('T1: customer-entry → 410 GONE для любого телефона, токена нет', async () => {
     const phone = randomPhone();
-    const email = uniqueEmail('t1');
-
     await http()
       .post(`${API}/auth/customer-register?tenant=${SLUG}`)
-      .send({ name: 'T1 Клиент', email, phone, password: PASSWORD })
+      .send({ name: 'T1 Клиент', email: uniqueEmail('t1'), phone, password: PASSWORD })
       .expect(201);
 
-    // Атака: знание телефона жертвы → customerEntry. Токен НЕ выдаётся.
-    const res = await http()
-      .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-      .send({ name: 'Захватчик', phone })
-      .expect(401);
-
-    expect((res.body as ErrorBody).error.code).toBe('UNAUTHORIZED');
-    expect((res.body as EntryResponse).data).toBeUndefined();
-  });
-
-  it('T2: повторный вход гостя → 409, токена нет (A1)', async () => {
-    const phone = randomPhone();
-
-    // Новый телефон: гость создаётся, токены выдаются (текущее поведение сохранено).
-    const first = await http()
-      .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-      .send({ name: 'Гость T2', phone })
-      .expect(201);
-    expect((first.body as EntryResponse).data?.accessToken).toBeTruthy();
-
-    // Повторный customerEntry с тем же телефоном: 409, токена НЕТ, карточка не тронута.
-    const res = await http()
-      .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-      .send({ name: 'Другое имя', phone })
-      .expect(409);
-
-    expect((res.body as ErrorBody).error.code).toBe('CONFLICT');
-    expect((res.body as EntryResponse).data).toBeUndefined();
-
-    const card = await getCard(phone);
-    expect(card?.name).toBe('Гость T2');
-  });
-
-  it('T3: email карточки не подменяется через customerEntry (A1+A2)', async () => {
-    const phone = randomPhone();
-    const emailA = uniqueEmail('t3a');
-
-    await http()
-      .post(`${API}/auth/customer-register?tenant=${SLUG}`)
-      .send({ name: 'T3 Клиент', email: emailA, phone, password: PASSWORD })
-      .expect(201);
-
-    // Атака: customerEntry тем же телефоном с ДРУГИМ email → 401, карточка не тронута.
-    const res = await http()
-      .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-      .send({ name: 'Подмена', phone, email: uniqueEmail('t3b') })
-      .expect(401);
-    expect((res.body as ErrorBody).error.code).toBe('UNAUTHORIZED');
-
-    const card = await getCard(phone);
-    expect(card?.email).toBe(emailA); // email карточки остался A — не перезаписан
-    expect(card?.name).toBe('T3 Клиент');
-  });
-
-  it('T4: email гостя с null не заполняется чужим через customerEntry (A1+A2)', async () => {
-    const phone = randomPhone();
-
-    // Гость без email: карточка создана с email null.
-    await http()
-      .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-      .send({ name: 'Гость T4', phone })
-      .expect(201);
-
-    // Повторный entry с чужим email → 409 (токена нет); email карточки остался null.
-    const res = await http()
-      .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-      .send({ name: 'Другое', phone, email: uniqueEmail('t4') })
-      .expect(409);
-    expect((res.body as ErrorBody).error.code).toBe('CONFLICT');
-
-    const card = await getCard(phone);
-    expect(card?.email).toBeNull();
-    expect(card?.name).toBe('Гость T4');
+    for (const target of [phone, randomPhone()]) {
+      const res = await http()
+        .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
+        .send({ name: 'Захватчик', phone: target });
+      expect(res.status).toBe(410);
+      expect((res.body as ErrorBody).error.code).toBe('GONE');
+      expect((res.body as EntryResponse).data).toBeUndefined();
+    }
   });
 
   it('T5: upsertCustomerCard — COALESCE: существующие имя/email не затираются (A2)', async () => {

@@ -82,21 +82,28 @@ export class AuthService {
   }
 
   /**
-   * Гостевой вход клиента (телефон + имя, без пароля).
-   * Tenant резолвится по slug из тела (путь /auth не проходит tenant-middleware).
-   *
-   * A1 (P0, захват аккаунта): токен выдаётся ТОЛЬКО новому пользователю.
-   * Выдача JWT по одному знанию телефона — захват чужого аккаунта (пароль
-   * обходился полностью): существующий телефон больше НЕ логинится здесь:
-   *  - парольный аккаунт  → 401 «используйте вход с паролем» (POST /auth/login);
-   *  - гостевой аккаунт   → 409 «войдите с паролем или восстановите доступ».
-   * Карточка клиента и lastLoginAt существующего пользователя НЕ трогаются.
-   * Enumeration не ухудшается: customerRegister уже возвращает «Телефон уже
-   * зарегистрирован» на занятый телефон.
+   * R1.2b: вход по одному знанию телефона ЗАКРЫТ (410 Gone). Захват чужого
+   * аккаунта без кода недопустим (A1): гостевой вход — только после OTP
+   * (POST /auth/otp-request → /auth/otp-verify, см. OtpService).
    */
-  async customerEntry(tenantSlug: string, dto: CustomerDto, meta: TokenMeta): Promise<TokenPairResponse> {
-    const phone = normalizePhone(dto.phone);
+  async customerEntry(_tenantSlug: string, _dto: CustomerDto, _meta: TokenMeta): Promise<TokenPairResponse> {
+    throw new AppError(
+      ErrorCode.GONE,
+      'Вход по телефону без кода закрыт. Запросите код (POST /auth/otp-request) и подтвердите его (POST /auth/otp-verify).',
+    );
+  }
 
+  /**
+   * R1.2b: завершение OTP-входа ПОСЛЕ проверки кода (OtpService): найти/создать
+   * CUSTOMER как раньше customerEntry, но только с валидным кодом.
+   * Существующий гость — токены (A1 больше не 409: владение доказано кодом);
+   * парольный аккаунт → 401 (вход с паролем); чужой тенант → 409.
+   */
+  async completeOtpCustomer(
+    tenantSlug: string,
+    identity: { phone: string | null; email: string | null; name: string },
+    meta: TokenMeta,
+  ): Promise<TokenPairResponse> {
     const [tenant] = await db
       .select({ id: tenants.id, status: tenants.status })
       .from(tenants)
@@ -109,34 +116,41 @@ export class AuthService {
       throw new AppError(ErrorCode.FORBIDDEN, 'Тенант приостановлен');
     }
 
-    const existing = await this.users.findByPhone(phone);
+    const existing = identity.phone
+      ? await this.users.findByPhone(identity.phone)
+      : identity.email
+        ? await this.users.findByEmail(identity.email)
+        : null;
     if (existing) {
       if (existing.tenantId !== tenant.id) {
-        throw new AppError(ErrorCode.CONFLICT, 'Телефон зарегистрирован в другой точке');
+        throw new AppError(ErrorCode.CONFLICT, 'Аккаунт зарегистрирован в другой точке');
       }
       if (!existing.isActive) {
         throw new AppError(ErrorCode.UNAUTHORIZED, 'Пользователь заблокирован');
       }
-      // A1: существующий телефон — токена НЕ выдаём, карточку НЕ трогаем.
       if (existing.passwordHash != null) {
-        throw new AppError(ErrorCode.UNAUTHORIZED, 'Телефон зарегистрирован — используйте вход с паролем');
+        throw new AppError(ErrorCode.UNAUTHORIZED, 'Аккаунт с паролем — используйте вход с паролем');
       }
-      throw new AppError(ErrorCode.CONFLICT, 'Телефон уже используется — войдите с паролем или восстановите доступ');
+      // Существующий гость: владение доказано кодом — карточка append-only (A2).
+      if (existing.phone) {
+        await upsertCustomerCard(tenant.id, { name: existing.name, phone: existing.phone, email: existing.email });
+      }
+      await this.users.touchLogin(existing.id);
+      const pair = await this.tokens.issuePair(toAuthUser(existing), meta);
+      return { ...pair, user: await this.toUserResponse(existing) };
     }
 
     const user = await this.users.create({
-      phone,
-      email: dto.email ?? null,
-      passwordHash: null, // гостевой вход — TODO: OTP через SMS-адаптер
-      name: dto.name,
+      phone: identity.phone,
+      email: identity.email,
+      passwordHash: null, // гостевой OTP-вход без пароля
+      name: identity.name.trim() || 'Гость',
       role: 'CUSTOMER',
       tenantId: tenant.id,
     });
-
-    // Карточка клиента в тенантовой схеме (upsert по tenant+phone; A2:
-    // существующие имя/email карточки НЕ перезаписываются — COALESCE).
-    await upsertCustomerCard(tenant.id, { name: dto.name, phone, email: dto.email ?? null });
-
+    if (identity.phone) {
+      await upsertCustomerCard(tenant.id, { name: user.name, phone: identity.phone, email: identity.email });
+    }
     await this.users.touchLogin(user.id);
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);
     return { ...pair, user: await this.toUserResponse(user) };

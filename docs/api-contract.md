@@ -48,12 +48,15 @@
   - токен погашен и не заменён (reuse/украденный) → `401 TOKEN_REUSED` + отзыв всей семьи;
   - неактивный/истёкший/отсутствующий → `401 TOKEN_INVALID`.
 - `POST /auth/logout` — отзыв refresh-токена.
-- Гость: `POST /auth/customer-entry` (телефон + имя, тенант через `?tenant=slug`) → access+refresh для роли `CUSTOMER`.
-  **Только для нового телефона** (A1, P0): телефон уже занят → `401 UNAUTHORIZED`
-  (аккаунт с паролем — вход через `POST /auth/login`) либо `409 CONFLICT` (гостевой
-  аккаунт — вход с паролем или восстановление доступа). Токены НЕ выдаются, карточка
-  клиента НЕ меняется. Выдача JWT по одному знанию телефона — захват чужого аккаунта;
-  enumeration не ухудшается (`customer-register` на занятый телефон уже даёт 409).
+- Гость: **OTP-вход (R1.2b)** — `POST /auth/otp-request` (код 6 цифр в Telegram привязанному
+  аккаунту, иначе на email; TTL 5 мин, ≤5 попыток, ≤3 запроса/мин на identifier) →
+  `POST /auth/otp-verify` → access+refresh для роли `CUSTOMER`. Тенант — slug из тела
+  или `?tenant=`. Парольный аккаунт после кода → `401` (вход с паролем); существующий
+  гость → токены; новый телефон/email → создание CUSTOMER + карточка (append-only, A2).
+  Неверный код → `401`; истёк/использован → `422`; лимит попыток → `429`.
+  Легаси `POST /auth/customer-entry` (вход по одному знанию телефона) → **`410 GONE`**.
+  Выдача JWT по одному знанию телефона — захват чужого аккаунта; enumeration не ухудшается
+  (`customer-register` на занятый телефон уже даёт 409).
   Карточка клиента (`customers`) — append-only по имени/email: при повторной записи
   заполняются только пустые поля, существующие не затираются (A2).
 - Гостевой просмотр заказа: `GET /orders/:id?token=<customerAccessToken>` (токен возвращается при создании заказа).
@@ -124,7 +127,9 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | GET | `/auth/me` | auth | текущий пользователь |
 | PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1); для CUSTOMER карточка `customers` синхронизируется в той же транзакции (B2) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
 | POST | `/auth/avatar` | auth (любая роль, включая CUSTOMER) | загрузить свой аватар (O1): multipart-поле `file` (jpeg/png/webp ≤5 МБ, magic bytes — та же валидация, что у фото меню) → **201** `{data:{user}}` с обновлённым `avatarUrl`; правила — см. «Аватар» ниже |
-| POST | `/auth/customer-entry` | public | гость: телефон+имя (+`?tenant=slug`) → пара токенов CUSTOMER; занятый телефон → 401/409, токенов нет (A1) |
+| POST | `/auth/customer-entry` | public | **deprecated (R1.2b): `410 GONE`** — вход по знанию телефона закрыт; используйте OTP |
+| POST | `/auth/otp-request` | public | запрос OTP-кода входа: `{identifier, tenant?, email?}` → `201 {channel, expiresAt}` (код — только в mock/dev ответе); ≤3/мин на identifier |
+| POST | `/auth/otp-verify` | public | проверка кода: `{identifier, code, tenant?, name?, email?}` → пара токенов CUSTOMER; неверный → 401, истёк/использован → 422, лимит → 429 |
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
 | POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |
@@ -158,7 +163,7 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
   - нет карточки (легаси) → создаётся с нулевыми счётчиками;
   - есть → переносится на новый `phone` + перезаписываются `name`/`email`; счётчики истории (`ordersCount`/`totalSpentKopecks`/`lastOrderAt`/`addresses`) НЕ трогаются;
   - до мутаций: новый `phone` уже занят карточкой в тенанте → `409 CONFLICT`, `details.field = 'phone'`, ничего не меняется (rollback);
-  - это **единственный легальный путь перезаписи полей карточки** — заказный поток (customer-entry/customer-register) остаётся append-only (A2);
+  - это **единственный легальный путь перезаписи полей карточки** — заказный поток (otp-verify/customer-register) остаётся append-only (A2);
   - не-CUSTOMER ролей карточку не касается.
 
 ### Аватар — `POST /auth/avatar` (O1)

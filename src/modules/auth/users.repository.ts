@@ -12,6 +12,8 @@ export interface UserRow {
   passwordHash: string | null;
   /** URL аватара (O1): /uploads/avatars/<userId>.<ext>; null — не загружен. */
   avatarUrl: string | null;
+  /** Telegram (R1.2a): привязанный chatId; null — не привязан. */
+  telegramChatId: string | null;
   name: string;
   role: (typeof userRoleEnum.enumValues)[number];
   tenantId: string | null;

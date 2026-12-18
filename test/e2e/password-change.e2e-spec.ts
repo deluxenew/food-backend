@@ -23,6 +23,7 @@ import { VersioningType } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
+import { resetConfiguration } from '../../src/config/configuration';
 import { db } from '../../src/database/connection';
 import { refreshTokens } from '../../src/database/schema/public/refresh-tokens';
 import { users } from '../../src/database/schema/public/users';
@@ -99,9 +100,15 @@ async function registerCustomer(prefix: string): Promise<Session> {
 
 async function guestEntry(prefix: string): Promise<Session> {
   const phone = uniquePhone();
+  const email = uniqueEmail(prefix);
+  const req = await http()
+    .post(`${API}/auth/otp-request`)
+    .send({ identifier: phone, tenant: SLUG, email })
+    .expect(201);
+  const code = (req.body as { data: { code?: string } }).data.code!;
   const res = await http()
-    .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
-    .send({ name: `${prefix} Гость`, phone })
+    .post(`${API}/auth/otp-verify`)
+    .send({ identifier: phone, code, tenant: SLUG, name: `${prefix} Гость` })
     .expect(201);
   const body = (res.body as UserBody).data;
   return {
@@ -168,6 +175,8 @@ describe('O2: смена и установка пароля (e2e)', () => {
       if (keys.length) await redis.del(keys);
     } while (cursor !== '0');
 
+    process.env.SMTP_ENABLED = 'false';
+    resetConfiguration();
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('api');
@@ -264,13 +273,14 @@ describe('O2: смена и установка пароля (e2e)', () => {
 
     expectOnlyCurrentFamilyAlive(await tokenRows(guest.userId), guest.refreshToken, otherFamily);
 
-    // Текущая сессия видит апгрейд; гостевой вход по телефону закрыт; вход по паролю открыт.
+    // Текущая сессия видит апгрейд; легаси customer-entry закрыт (410, R1.2b);
+    // вход по паролю открыт.
     const me = await http().get(`${API}/auth/me`).set('Authorization', `Bearer ${guest.token}`).expect(200);
     expect((me.body as UserBody).data.user.hasPassword).toBe(true);
     await http()
       .post(`${API}/auth/customer-entry?tenant=${SLUG}`)
       .send({ name: 'Повтор', phone: guest.phone })
-      .expect(401);
+      .expect(410);
     await http().post(`${API}/auth/login`).send({ phone: guest.phone, password: NEW_PASSWORD }).expect(201);
 
     const logs = await db
