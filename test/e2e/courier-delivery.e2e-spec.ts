@@ -84,6 +84,8 @@ describe('R1.1a: курьерская лента/деталь/earnings (e2e)', (
       .expect(200);
     const items = (res.body as { data: CourierDeliveryItem[] }).data;
     expect(items.length).toBeGreaterThanOrEqual(2);
+    // R1.1b: свободные WAITING видны курьеру (иначе accept недоступен).
+    expect(items.some((i) => i.status === 'WAITING')).toBe(true);
     for (const item of items) {
       expect(item.deliveryId).toBe(item.id);
       expect(item.orderId).toBeTruthy();

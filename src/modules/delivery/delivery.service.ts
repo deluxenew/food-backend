@@ -124,8 +124,12 @@ export class DeliveryService {
   async listDeliveries(tenantId: string, filter?: { courierId?: string }): Promise<DeliveryResponse[]> {
     return withTenantTx(tenantId, async (tx) => {
       const conditions = [eq(deliveryOrders.tenantId, tenantId)];
-      if (filter?.courierId) conditions.push(eq(deliveryOrders.courierId, filter.courierId));
-      else conditions.push(sql`${deliveryOrders.status} IN ('WAITING', 'ASSIGNED', 'DELIVERING')`);
+      if (filter?.courierId) {
+        // R1.1b: курьер видит свои задания И свободные WAITING (иначе принять нечего).
+        conditions.push(
+          sql`(${deliveryOrders.courierId} = ${filter.courierId} OR (${deliveryOrders.status} = 'WAITING' AND ${deliveryOrders.courierId} IS NULL))`,
+        );
+      } else conditions.push(sql`${deliveryOrders.status} IN ('WAITING', 'ASSIGNED', 'DELIVERING')`);
 
       const rows = await tx
         .select()

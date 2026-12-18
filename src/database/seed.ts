@@ -777,6 +777,54 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
               .where(eq(deliveryOrders.id, row.id));
           }
         }
+        // R1.1b: в ленте курьера всегда есть ≥1 свободная WAITING (для accept);
+        // если тесты её приняли — пополняем на шаблоне существующего DELIVERY-заказа.
+        const [freeWaiting] = await tx
+          .select({ id: deliveryOrders.id })
+          .from(deliveryOrders)
+          .where(and(eq(deliveryOrders.tenantId, tenantId), eq(deliveryOrders.status, 'WAITING'), sql`${deliveryOrders.courierId} IS NULL`))
+          .limit(1);
+        if (!freeWaiting) {
+          const [template] = await tx
+            .select()
+            .from(orders)
+            .where(and(eq(orders.tenantId, tenantId), eq(orders.orderType, 'DELIVERY')))
+            .orderBy(asc(orders.createdAt))
+            .limit(1);
+          if (template) {
+            const [seqRow] = await tx
+              .update(orderNumberSeq)
+              .set({ lastNumber: sql`${orderNumberSeq.lastNumber} + 1` })
+              .where(eq(orderNumberSeq.tenantId, tenantId))
+              .returning({ lastNumber: orderNumberSeq.lastNumber });
+            const [created] = await tx
+              .insert(orders)
+              .values({
+                tenantId,
+                orderNumber: seqRow?.lastNumber ?? template.orderNumber + 1,
+                customerId: template.customerId,
+                status: 'CONFIRMED',
+                orderType: 'DELIVERY',
+                subtotalKopecks: template.subtotalKopecks,
+                discountKopecks: 0,
+                deliveryFeeKopecks: template.deliveryFeeKopecks,
+                totalKopecks: template.totalKopecks,
+                deliveryAddress: template.deliveryAddress ?? { text: 'ул. Демо, heal-waiting', lat: 55.75, lon: 37.55 },
+                customerAccessTokenHash: sha256Hex(randomUUID()),
+              })
+              .returning({ id: orders.id });
+            if (created) {
+              await tx.insert(deliveryOrders).values({
+                tenantId,
+                orderId: created.id,
+                status: 'WAITING',
+                pickupAddress: { text: 'Точка выдачи' },
+                deliveryAddress: template.deliveryAddress ?? { text: 'ул. Демо, heal-waiting', lat: 55.75, lon: 37.55 },
+                feeKopecks: template.deliveryFeeKopecks,
+              });
+            }
+          }
+        }
       }
     }
   });
