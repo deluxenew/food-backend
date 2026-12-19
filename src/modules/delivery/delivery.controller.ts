@@ -11,7 +11,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { DeliveryService } from './delivery.service';
-import { courierAssignSchema, courierEarningsQuerySchema, courierRatingOverrideSchema, deliveryStatusUpdateSchema, feeCalcSchema, orderRatingSchema, type CourierAssignDto, type CourierEarningsQueryDto, type CourierRatingOverrideDto, type DeliveryStatusUpdateDto, type FeeCalcDto, type OrderRatingDto } from './dto/delivery.dto';
+import { courierAssignSchema, courierEarningsQuerySchema, courierLocationSchema, courierRatingOverrideSchema, deliveryStatusUpdateSchema, feeCalcSchema, orderRatingSchema, type CourierAssignDto, type CourierEarningsQueryDto, type CourierLocationDto, type CourierRatingOverrideDto, type DeliveryStatusUpdateDto, type FeeCalcDto, type OrderRatingDto } from './dto/delivery.dto';
 
 /** Публичный расчёт доставки для витрины ( зона + тариф ). */
 @Controller('tenant/delivery')
@@ -95,6 +95,21 @@ export class OrderRatingController {
   ) {
     return this.delivery.rateOrder(requireTenantId(tenant), orderId, dto.stars, dto.customerPhone);
   }
+
+  /** R1.1c: последняя позиция курьера — по гостевому токену заказа. */
+  @Public()
+  @Get(':orderId/courier-location')
+  async courierLocation(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('orderId') orderId: string,
+    @Query('token') token: string | undefined,
+  ) {
+    return this.delivery.getCourierLocation(
+      requireTenantId(tenant),
+      orderId,
+      typeof token === 'string' && token.length > 0 ? token : null,
+    );
+  }
 }
 
 /** Приложение курьера. */
@@ -142,6 +157,21 @@ export class CourierController {
   ) {
     const courierId = await requireCourierId(requireTenantId(tenant), user?.id);
     return this.delivery.acceptDelivery(requireTenantId(tenant), id, courierId);
+  }
+
+  /** R1.1c: публикация живой позиции (только владелец активного назначения). */
+  @Post('delivery/:id/location')
+  async publishLocation(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string } | undefined,
+    @Body(zodPipe({ body: courierLocationSchema })) dto: CourierLocationDto,
+  ) {
+    const courierId = await requireCourierId(requireTenantId(tenant), user?.id);
+    return this.delivery.updateCourierLocation(requireTenantId(tenant), id, courierId, {
+      lat: dto.lat,
+      lon: dto.lon,
+    });
   }
 }
 

@@ -376,6 +376,19 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 милистоны по таймстампам (WAITING→ASSIGNED→PICKED_UP→DELIVERED; отдельной таблицы
 истории нет). Контракт виден только владельцу-назначению: чужая доставка → `404`.
 
+### Живая геопозиция курьера — `/courier/delivery/:id/location` (R1.1c)
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| POST | `/courier/delivery/:id/location` | `{lat, lon}` (градусы); только владелец активного назначения (`ASSIGNED`/`PICKED_UP`/`DELIVERING`), иначе 404 / 409 |
+| GET | `/tenant/orders/:orderId/courier-location?token=` | последняя точка `{orderId, lat, lon, recordedAt}` или `null`; доступ по гостевому `customerAccessToken`, чужой/отсутствующий токен → 404 |
+
+Точка хранится в tenant-таблице `courier_locations` (одна строка на доставку, upsert;
+миграция `007_courier_locations.sql`) и рассылается realtime-событием
+`courier:location` в комнату `order:{orderId}` (`/client`). Позицию видит
+только подписчик заказа с доказанным владением; координаты ограничены
+диапазонами широты/долготы (422 при нарушении).
+
 ### Отмена заказа клиентом — `POST /orders/:id/cancel-by-customer` (R1.5a)
 
 - Доступ: CUSTOMER-JWT (владелец — своя карточка `customers` по email/телефону)

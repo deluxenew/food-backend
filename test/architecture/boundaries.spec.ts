@@ -76,6 +76,7 @@ const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../realtime/staff.gateway', // диспетчер outbox → события кухни/персонала
   '../realtime/platform.gateway', // диспетчер outbox → платформенные события
   '../realtime/client-event-projector', // диспетчер outbox → проекции для /client
+  '../realtime/order-access.service', // delivery → proof владения заказом для геопозиции (R1.1c)
   '../realtime/realtime.module', // OutboxModule → RealtimeModule (gateway-зависимость)
   '../orders/order-state-machine', // чистая машина состояний (delivery)
   '../tenants/tenants.service', // auth → тенанты (регистрация/провижининг)

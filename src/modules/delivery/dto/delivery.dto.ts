@@ -13,6 +13,14 @@ export const courierAssignSchema = z.object({
   courierId: z.string().uuid(),
 });
 
+/** R1.1c: живая геопозиция курьера (широта/долгота в градусах). */
+export const courierLocationSchema = z.object({
+  lat: z.number().min(-90).max(90),
+  lon: z.number().min(-180).max(180),
+});
+
+export type CourierLocationDto = z.infer<typeof courierLocationSchema>;
+
 /** Публичная оценка доставленного заказа (витрина): звёзды 1–5. */
 export const orderRatingSchema = z.object({
   stars: z.number().int().min(1).max(5),

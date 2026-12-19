@@ -1,7 +1,8 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, avg, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
+import { courierLocations } from '../../database/schema/tenant/courier-locations';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { courierRatings } from '../../database/schema/tenant/courier-ratings';
 import { customers } from '../../database/schema/tenant/customers';
@@ -13,6 +14,9 @@ import { distanceMeters, roundMeters, type GeoPoint } from '../../common/geo/hav
 import { isInsideDeliveryZone } from '../../common/geo/zone';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import { ORDER_TRANSITIONS, timestampFieldFor } from '../orders/order-state-machine';
+import { assertCanTrack, isValidCoordinate } from './courier-location';
+import { ClientGateway } from '../realtime/client.gateway';
+import { OrderAccessService } from '../realtime/order-access.service';
 
 export interface DeliveryResponse {
   /** R1.1a: алиас id — курьерскому PWA удобнее явное имя. */
@@ -42,6 +46,14 @@ export interface DeliveryResponse {
   assignedAt: string | null;
   pickedUpAt: string | null;
   deliveredAt: string | null;
+}
+
+/** R1.1c: живая позиция курьера (градусы + таймстемп записи). */
+export interface CourierLocationResponse {
+  orderId: string;
+  lat: number;
+  lon: number;
+  recordedAt: string;
 }
 
 /** R1.1a: деталь назначения — те же поля + история статусов (по таймстампам). */
@@ -119,6 +131,11 @@ function toCourierListItem(row: typeof couriers.$inferSelect, aggregates: Map<st
 @Injectable()
 export class DeliveryService {
   private readonly logger = new Logger(DeliveryService.name);
+
+  constructor(
+    @Inject(ClientGateway) private readonly clientGateway: ClientGateway,
+    @Inject(OrderAccessService) private readonly orderAccess: OrderAccessService,
+  ) {}
 
   /** Задания доставки (WAITING/ASSIGNED/DELIVERING) — для курьеров и планшета. */
   async listDeliveries(tenantId: string, filter?: { courierId?: string }): Promise<DeliveryResponse[]> {
@@ -462,6 +479,81 @@ export class DeliveryService {
         fee: kopecksToRubbles(fee),
         estimatedMinutes: distance === null ? null : Math.round((distance / 1000) * 2) + 5,
       };
+    });
+  }
+
+  /**
+   * R1.1c: курьер публикует свою позицию; only владелец назначения и активный
+   * статус. upsert последней точки + realtime-событие в комнату order:{orderId}.
+   * Рассылка — после коммита транзакции (не держим сокет внутри tx).
+   */
+  async updateCourierLocation(
+    tenantId: string,
+    deliveryId: string,
+    courierId: string,
+    point: { lat: number; lon: number },
+  ): Promise<CourierLocationResponse> {
+    if (!isValidCoordinate(point.lat, point.lon)) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, 'Некорректные координаты');
+    }
+    const saved = await withTenantTx(tenantId, async (tx) => {
+      const [row] = await tx
+        .select({
+          id: deliveryOrders.id,
+          orderId: deliveryOrders.orderId,
+          status: deliveryOrders.status,
+          courierId: deliveryOrders.courierId,
+        })
+        .from(deliveryOrders)
+        .where(and(eq(deliveryOrders.id, deliveryId), eq(deliveryOrders.tenantId, tenantId)))
+        .limit(1);
+      if (!row) throw new AppError(ErrorCode.NOT_FOUND, 'Назначение не найдено');
+      assertCanTrack({ status: row.status, courierId: row.courierId, callerCourierId: courierId });
+
+      const recordedAt = new Date();
+      await tx
+        .insert(courierLocations)
+        .values({
+          deliveryId: row.id,
+          tenantId,
+          orderId: row.orderId,
+          lat: point.lat,
+          lon: point.lon,
+          recordedAt,
+        })
+        .onConflictDoUpdate({
+          target: courierLocations.deliveryId,
+          set: { lat: point.lat, lon: point.lon, recordedAt },
+        });
+      return { orderId: row.orderId, lat: point.lat, lon: point.lon, recordedAt: recordedAt.toISOString() };
+    });
+
+    this.clientGateway.emitToOrder(saved.orderId, 'courier:location', {
+      orderId: saved.orderId,
+      lat: saved.lat,
+      lon: saved.lon,
+      recordedAt: saved.recordedAt,
+    });
+    return saved;
+  }
+
+  /**
+   * R1.1c: последняя позиция курьера для клиента (первичная отрисовка карты).
+   * Доступ — тот же proof, что и у realtime-подписки /client (guest token).
+   */
+  async getCourierLocation(tenantId: string, orderId: string, token: string | null): Promise<CourierLocationResponse | null> {
+    if (!token || !(await this.orderAccess.verifyOrderAccess(tenantId, orderId, { orderToken: token }))) {
+      throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+    }
+    return withTenantTx(tenantId, async (tx) => {
+      const [row] = await tx
+        .select({ lat: courierLocations.lat, lon: courierLocations.lon, recordedAt: courierLocations.recordedAt })
+        .from(courierLocations)
+        .where(and(eq(courierLocations.orderId, orderId), eq(courierLocations.tenantId, tenantId)))
+        .limit(1);
+      return row
+        ? { orderId, lat: row.lat, lon: row.lon, recordedAt: row.recordedAt.toISOString() }
+        : null;
     });
   }
 }
