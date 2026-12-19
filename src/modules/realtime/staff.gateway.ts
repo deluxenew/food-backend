@@ -1,8 +1,15 @@
 import { WebSocketGateway } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import type { Socket } from 'socket.io';
+import { and, eq } from 'drizzle-orm';
 import { RealtimeGatewayBase, type AuthenticatedContext } from './realtime.gateway';
 import { ConnectionRegistry } from './connection-registry';
+import { ClientGateway } from './client.gateway';
+import { withTenantTx } from '../../database/with-tenant-tx';
+import { couriers } from '../../database/schema/tenant/couriers';
+import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
+import { assertCanTrack, COURIER_LOCATION_THROTTLE_MS, isValidCoordinate } from '../../common/geo/courier-location';
+import { saveCourierLocation } from '../../common/redis/courier-location-cache';
 import type { JwtPayloadShape } from '../../common/decorators/public.decorator';
 
 const STAFF_ROLES = new Set(['TENANT_OWNER', 'MANAGER', 'STAFF', 'COURIER']);
@@ -13,8 +20,60 @@ const STAFF_ROLES = new Set(['TENANT_OWNER', 'MANAGER', 'STAFF', 'COURIER']);
  */
 @WebSocketGateway({ namespace: '/staff' })
 export class StaffGateway extends RealtimeGatewayBase {
-  constructor(registry: ConnectionRegistry, jwt: JwtService) {
+  constructor(
+    registry: ConnectionRegistry,
+    jwt: JwtService,
+    private readonly clientGateway: ClientGateway,
+  ) {
     super(registry, jwt);
+  }
+
+  /**
+   * R1.1c: курьер шлёт courier:location {deliveryId, lat, lon} — не чаще раза
+   * в 5 с, только владелец назначения. Последняя точка — в Redis (TTL 120 с),
+   * клиенту уходит проекция delivery:location в комнату заказа.
+   */
+  protected override registerExtraHandlers(socket: Socket): void {
+    let lastSentAt = 0;
+    socket.on('courier:location', async (input: { deliveryId?: string; lat?: number; lon?: number }) => {
+      try {
+        const auth = await this.awaitReady(socket);
+        if (!auth || auth.role !== 'COURIER' || !auth.tenantId || !auth.userId) return;
+        const tenantId = auth.tenantId;
+        const userId = auth.userId;
+        const now = Date.now();
+        if (now - lastSentAt < COURIER_LOCATION_THROTTLE_MS) return;
+        const deliveryId = typeof input?.deliveryId === 'string' ? input.deliveryId : '';
+        const lat = input?.lat;
+        const lon = input?.lon;
+        if (!deliveryId || typeof lat !== 'number' || typeof lon !== 'number' || !isValidCoordinate(lat, lon)) return;
+        lastSentAt = now;
+
+        const published = await withTenantTx(tenantId, async (tx) => {
+          const [row] = await tx
+            .select({ id: deliveryOrders.id, orderId: deliveryOrders.orderId, status: deliveryOrders.status, courierId: deliveryOrders.courierId })
+            .from(deliveryOrders)
+            .where(and(eq(deliveryOrders.id, deliveryId), eq(deliveryOrders.tenantId, tenantId)))
+            .limit(1);
+          if (!row) return null;
+          const [courier] = await tx
+            .select({ id: couriers.id })
+            .from(couriers)
+            .where(and(eq(couriers.userId, userId), eq(couriers.tenantId, tenantId)))
+            .limit(1);
+          if (!courier) return null;
+          assertCanTrack({ status: row.status, courierId: row.courierId, callerCourierId: courier.id });
+          const point = { orderId: row.orderId, lat, lon, recordedAt: new Date().toISOString() };
+          await saveCourierLocation(tenantId, row.id, point);
+          return { deliveryId: row.id, ...point };
+        });
+        if (published) {
+          this.clientGateway.emitToOrder(published.orderId, 'delivery:location', published);
+        }
+      } catch {
+        // Ошибки валидации/доступа не роняют сокет курьера.
+      }
+    });
   }
 
   protected async authenticate(socket: Socket): Promise<AuthenticatedContext | null> {

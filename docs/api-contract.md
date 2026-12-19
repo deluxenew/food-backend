@@ -376,18 +376,21 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 милистоны по таймстампам (WAITING→ASSIGNED→PICKED_UP→DELIVERED; отдельной таблицы
 истории нет). Контракт виден только владельцу-назначению: чужая доставка → `404`.
 
-### Живая геопозиция курьера — `/courier/delivery/:id/location` (R1.1c)
+### Живая геопозиция курьера (R1.1c, Prompts 18)
 
-| Метод | Путь | Назначение |
+| Канал | Событие/путь | Назначение |
 |---|---|---|
-| POST | `/courier/delivery/:id/location` | `{lat, lon}` (градусы); только владелец активного назначения (`ASSIGNED`/`PICKED_UP`/`DELIVERING`), иначе 404 / 409 |
-| GET | `/tenant/orders/:orderId/courier-location?token=` | последняя точка `{orderId, lat, lon, recordedAt}` или `null`; доступ по гостевому `customerAccessToken`, чужой/отсутствующий токен → 404 |
+| socket `/staff` | `courier:location {deliveryId, lat, lon}` | публикация курьером; троттл 5 с; только владелец активного назначения (`ASSIGNED`/`PICKED_UP`/`DELIVERING`) |
+| socket `/client` | `delivery:location {deliveryId, orderId, lat, lon, recordedAt}` | проекция подписчикам комнаты `order:{orderId}` (владение доказано `orderToken`/JWT) |
+| REST | `GET /orders/:id` | поле `lastCourierLocation` при активной доставке, иначе `null` |
+| REST (совместимость) | `POST /courier/delivery/:id/location` | тот же upsert точки; 404/409/422 при нарушениях |
+| REST (совместимость) | `GET /tenant/orders/:orderId/courier-location?token=` | последняя точка по гостевому токену |
 
-Точка хранится в tenant-таблице `courier_locations` (одна строка на доставку, upsert;
-миграция `007_courier_locations.sql`) и рассылается realtime-событием
-`courier:location` в комнату `order:{orderId}` (`/client`). Позицию видит
-только подписчик заказа с доказанным владением; координаты ограничены
-диапазонами широты/долготы (422 при нарушении).
+Последняя точка хранится **только в Redis** (`courier:location:{tenantId}:{deliveryId}`,
+TTL 120 с). История трека не пишется и не попадает в бэкапы: миграция
+`007_courier_locations.sql` откатывается миграцией `008_drop_courier_locations.sql`.
+Координаты ограничены диапазонами широты/долготы; не-владелец и завершённая
+доставка не публикуют точку.
 
 ### Отмена заказа клиентом — `POST /orders/:id/cancel-by-customer` (R1.5a)
 

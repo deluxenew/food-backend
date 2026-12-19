@@ -2,7 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, avg, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
-import { courierLocations } from '../../database/schema/tenant/courier-locations';
+import { saveCourierLocation, readCourierLocation } from '../../common/redis/courier-location-cache';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { courierRatings } from '../../database/schema/tenant/courier-ratings';
 import { customers } from '../../database/schema/tenant/customers';
@@ -510,29 +510,14 @@ export class DeliveryService {
       if (!row) throw new AppError(ErrorCode.NOT_FOUND, 'Назначение не найдено');
       assertCanTrack({ status: row.status, courierId: row.courierId, callerCourierId: courierId });
 
-      const recordedAt = new Date();
-      await tx
-        .insert(courierLocations)
-        .values({
-          deliveryId: row.id,
-          tenantId,
-          orderId: row.orderId,
-          lat: point.lat,
-          lon: point.lon,
-          recordedAt,
-        })
-        .onConflictDoUpdate({
-          target: courierLocations.deliveryId,
-          set: { lat: point.lat, lon: point.lon, recordedAt },
-        });
-      return { orderId: row.orderId, lat: point.lat, lon: point.lon, recordedAt: recordedAt.toISOString() };
+      const recordedAt = new Date().toISOString();
+      return { orderId: row.orderId, lat: point.lat, lon: point.lon, recordedAt };
     });
 
-    this.clientGateway.emitToOrder(saved.orderId, 'courier:location', {
-      orderId: saved.orderId,
-      lat: saved.lat,
-      lon: saved.lon,
-      recordedAt: saved.recordedAt,
+    await saveCourierLocation(tenantId, deliveryId, saved);
+    this.clientGateway.emitToOrder(saved.orderId, 'delivery:location', {
+      deliveryId,
+      ...saved,
     });
     return saved;
   }
@@ -545,16 +530,14 @@ export class DeliveryService {
     if (!token || !(await this.orderAccess.verifyOrderAccess(tenantId, orderId, { orderToken: token }))) {
       throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
     }
-    return withTenantTx(tenantId, async (tx) => {
-      const [row] = await tx
-        .select({ lat: courierLocations.lat, lon: courierLocations.lon, recordedAt: courierLocations.recordedAt })
-        .from(courierLocations)
-        .where(and(eq(courierLocations.orderId, orderId), eq(courierLocations.tenantId, tenantId)))
-        .limit(1);
-      return row
-        ? { orderId, lat: row.lat, lon: row.lon, recordedAt: row.recordedAt.toISOString() }
-        : null;
-    });
+    const [row] = await withTenantTx(tenantId, async (tx) =>
+      tx
+        .select({ id: deliveryOrders.id })
+        .from(deliveryOrders)
+        .where(and(eq(deliveryOrders.orderId, orderId), eq(deliveryOrders.tenantId, tenantId)))
+        .limit(1),
+    );
+    return row ? readCourierLocation(tenantId, row.id) : null;
   }
 }
 

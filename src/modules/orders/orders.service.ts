@@ -25,6 +25,8 @@ import { calculatePricing } from './pricing.service';
 import { assertModifierRules, type ModifierRule } from './modifier-rules';
 import { normalizeCustomerPhone, resolveCustomerNameForInsert } from './customer-name';
 import { isWithinWorkingHours, parseWorkingHours } from './working-hours';
+import { readCourierLocation } from '../../common/redis/courier-location-cache';
+import { LIVE_DELIVERY_STATUSES } from '../../common/geo/courier-location';
 import { assertCancellable, cancelWindowMin } from './customer-cancel';
 import { identityForOrderOwner } from './order-owner';
 import type { CancelOrderDto, CreateOrderDto, CustomerCancelDto, OrderListQuery } from './dto/orders.dto';
@@ -55,6 +57,8 @@ export interface OrderResponse {
   queuePosition: number | null;
   /** Оценка минут из активной очереди (L3, только getOrder): null — как queuePosition. */
   estimatedMinutes: number | null;
+  /** R1.1c: последняя точка курьера (Redis, TTL 120 с) при активной доставке. */
+  lastCourierLocation?: { orderId: string; lat: number; lon: number; recordedAt: string } | null;
   createdAt: string;
   items: {
     id: string;
@@ -368,9 +372,23 @@ export class OrdersService {
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const customer = await fetchCustomer(tx, order.customerId);
+
+      // R1.1c: last-point живёт в Redis (TTL 120 с) и отдаётся только при
+      // активной доставке. История трека НЕ хранится.
+      let lastCourierLocation: OrderResponse['lastCourierLocation'] = null;
+      const [delivery] = await tx
+        .select({ id: deliveryOrders.id, status: deliveryOrders.status })
+        .from(deliveryOrders)
+        .where(eq(deliveryOrders.orderId, order.id))
+        .limit(1);
+      if (delivery && LIVE_DELIVERY_STATUSES.includes(delivery.status)) {
+        lastCourierLocation = await readCourierLocation(tenantId, delivery.id);
+      }
+
       return toOrderResponse(order, items, {
         customer,
         queue: row.queuePosition !== null ? { position: row.queuePosition, estimatedMinutes: row.estimatedMinutes ?? 0 } : null,
+        lastCourierLocation,
       });
     });
   }
@@ -768,6 +786,8 @@ function toOrderResponse(
     customer?: { name: string; phone: string } | null;
     /** Активная позиция очереди (L3); null/отсутствует — заказ не в очереди. */
     queue?: { position: number; estimatedMinutes: number } | null;
+    /** R1.1c: последняя точка курьера (только getOrder). */
+    lastCourierLocation?: OrderResponse['lastCourierLocation'];
   },
 ): OrderResponse {
   return {
@@ -786,6 +806,7 @@ function toOrderResponse(
     customerPhone: opts.customer?.phone ?? null,
     queuePosition: opts.queue?.position ?? null,
     estimatedMinutes: opts.queue?.estimatedMinutes ?? null,
+    lastCourierLocation: opts.lastCourierLocation ?? null,
     createdAt: order.createdAt.toISOString(),
     items: items.map((item) => ({
       id: item.id,

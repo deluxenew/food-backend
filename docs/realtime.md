@@ -92,6 +92,15 @@ Scope соединения:
 | `queue.updated` | полный payload | fan-out по `positions[]` → `order:queue_position { orderId, position, eta }` |
 | `menu.updated` | полный payload `{ entity, id, action }` (aggregateType `menu`, orderId null) | **не попадает** (нет orderId → не проектируется на `/client`) |
 
+### R1.1c: геопозиция курьера (не outbox)
+
+`courier:location {deliveryId, lat, lon}` приходит от курьера в `/staff`; гейтвей
+проверяет роль COURIER, владение назначением и троттл 5 с, сохраняет последнюю
+точку в Redis (`courier:location:{tenantId}:{deliveryId}`, TTL 120 с) и рассылает
+в `/client` комнату `order:{orderId}` проекцию `delivery:location`. В outbox
+событие не пишется: это ephemeral-данные, история трека не сохраняется
+(приватность). Первичная точка доступна в `GET /orders/:id.lastCourierLocation`.
+
 - `menu.updated` пишется в той же транзакции, что и любая admin-мутация меню
   (категория/товар/модификатор/опция): payload `{ entity: 'category'|'product'|'modifier'|'modifier_option', id, action: 'created'|'updated'|'deleted' }`.
   Диспетчер маршрутизирует его только в `/staff`-комнату `tenant:{id}` — витрина гостей
