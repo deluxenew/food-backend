@@ -598,6 +598,43 @@ orders/queueItems (deadlock-free порядок локов).
 
 ---
 
+### Платформа — шаблоны уведомлений (SUPER_ADMIN, B-SA4′)
+
+Платформенный CRUD шаблонов уведомлений: таблица `public.notification_templates`
+(`slug` varchar(100) UNIQUE, `title_template`, `body_template`, `channels`
+text[], `is_active`, created/updated_at — DDL в `000_init.sql`, демо-данные
+сидируются upsert-ом по slug в `seed.ts`). Потребитель — `NotificationsService.send`:
+шаблон ищется по slug с `isActive=true`; удалённый или деактивированный шаблон
+пропускается с warn-логом (деградация: событие не доставляется, ошибок нет).
+
+| Метод | Путь | Тело/Query | Ответ | Ошибки |
+|---|---|---|---|---|
+| GET | `/platform/notification-templates` | — | `{data:[{id, slug, titleTemplate, bodyTemplate, channels, isActive, createdAt, updatedAt}]}` — сортировка по slug; даты — ISO-строки | — |
+| GET | `/platform/notification-templates/:id` | — | `{data: <строка шаблона>}` | 404 — шаблон отсутствует; 422 — невалидный uuid |
+| POST | `/platform/notification-templates` | `{slug, titleTemplate, bodyTemplate, channels, isActive?}` | `{data: <строка шаблона>}` — `isActive` по умолчанию `true` | 409 — slug занят (pre-check, поле `slug` в details); 422 — невалидные slug/тексты/каналы |
+| PATCH | `/platform/notification-templates/:id` | частичное `{slug?, titleTemplate?, bodyTemplate?, channels?, isActive?}` | `{data: <строка шаблона>}` — `updatedAt` проставляется сервисом (триггера нет) | 404; 409 — новый slug занят другим шаблоном; 422 |
+| DELETE | `/platform/notification-templates/:id` | — | `{data:{id, deleted:true}}` | 404; 422 — невалидный uuid |
+
+Валидация (zod, `dto/platform-templates.dto.ts`, единственный источник DTO):
+
+- `slug` — `^[a-z0-9][a-z0-9_-]{0,99}$` (1–100 символов, паритет varchar(100);
+  конвенция сида — нижний регистр, цифры, подчёркивание/дефис);
+- `titleTemplate` — 1–200 символов; `bodyTemplate` — 1–5000 символов
+  (плейсхолдеры `{{имя}}` рендерит `template-renderer.ts`);
+- `channels` — НЕпустой массив `PUSH | EMAIL | SMS` без дублей (SMS — легаси-значение
+  в сидах/БД: канал выключен, `SMS_ENABLED=false`, сообщения только логируются);
+- `isActive` — boolean, опциональный.
+
+- Аудит (семантический, `recordAudit`): `template.created` (after),
+  `template.updated` (before/after), `template.deleted` (before); entityType
+  `template`, entityId = id шаблона, tenantId — `null` (шаблоны глобальны).
+- Миграций нет: таблица и сид уже существуют (`000_init.sql`, `seed.ts`);
+  повторный seed обновляет title/body/channels существующих slug
+  (`ON CONFLICT (slug) DO UPDATE`) — ручные правки платформы к сидам не
+  восстанавливаются принудительно, только при изменении demo-данных в `seed.ts`.
+
+---
+
 ## Деньги: контракт
 
 - Публичные ответы: `"price": "250.00"`, `priceDelta`, `amount`, `total` — строки руб+копейки.
