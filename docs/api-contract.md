@@ -542,6 +542,42 @@ orders/queueItems (deadlock-free порядок локов).
   demo-shaurma — 2 PAID (прошлые периоды) + 1 PENDING (текущий); costroma-grill
   — 1 PENDING; provider `mock`.
 
+### Платформа — настройки (SUPER_ADMIN, B-SA3)
+
+Глобальные настройки платформы: key-value таблица `public.platform_settings`
+(`key` varchar(64) PK, `value` jsonb, `updated_at`, `updated_by`). Тип значения
+задается реестром zod-схем по ключу (`SETTING_VALUE_SCHEMAS`): новый тип
+настройки = расширение реестра (релиз backend); произвольные ключи не
+принимаются.
+
+| Метод | Путь | Тело/Query | Ответ | Ошибки |
+|---|---|---|---|---|
+| GET | `/platform/settings` | — | `{data:[{key, value, updatedAt}]}` — сортировка по key | — |
+| GET | `/platform/settings/:key` | — | `{data:{key, value, updatedAt}}` | 404 — настройка отсутствует; 422 — невалидный формат ключа |
+| PATCH | `/platform/settings/:key` | `{value}` — валидация по реестру ключа | `{data:{key, value, updatedAt}}` — upsert: обновление существующего или создание нового ключа из реестра | 422 — неизвестный ключ или невалидное значение |
+| DELETE | `/platform/settings/:key` | — | `{data:{key, deleted:true}}` | 404 — настройка отсутствует |
+
+Реестр значений (zod):
+
+| Ключ | Значение | Сид |
+|---|---|---|
+| `billing.currency` | строка ISO-4217: 3 заглавные буквы | `"RUB"` |
+| `billing.plans` | полный map цен тарифов (копейки/месяц): `{FREE, BASIC, BUSINESS, PREMIUM}`, все целые ≥ 0; строгий объект (лишние ключи → 422) | `{"FREE":0,"BASIC":99000,"BUSINESS":249000,"PREMIUM":499000}` |
+| `feature_flags` | `{string: boolean}` — фича-флаги платформы | `{}` |
+
+- Потребители `billing.plans`: `changePlan` и `ensureSubscription` (создание
+  тенанта/смена плана) читают цены отсюда; если строка отсутствует или
+  повреждена — fallback на встроенную константу `DEFAULT_PLAN_PRICES`
+  (зеркалит сид). Удаление настройки (`DELETE`) допустимо для любого ключа —
+  потребители деградируют к fallback.
+- Фикс: смена плана на `FREE` больше не отсеивается truthiness-проверкой цены
+  (цена 0 — валидное значение): проверка «план есть в map цен».
+- Аудит: `setting.created` (upsert-создание), `setting.updated` (before/after
+  значения), `setting.deleted` (before-значение); entityType `setting`,
+  entityId = ключ, actor — `audit_logs.userId`. Outbox-событий нет.
+- Миграция `006_platform_settings.sql`: таблица + сид трёх ключей,
+  идемпотентна (`IF NOT EXISTS` + `ON CONFLICT (key) DO NOTHING`).
+
 ---
 
 ## Деньги: контракт
