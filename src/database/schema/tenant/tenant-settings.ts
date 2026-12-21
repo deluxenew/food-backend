@@ -20,5 +20,7 @@ export const tenantSettings = pgTable('tenant_settings', {
   acceptsOrders: boolean('accepts_orders').notNull().default(true),
   /** R1.5a: {"cancelWindowMin": 5} — окно отмены заказа клиентом в минутах. */
   cancelSettings: jsonb('cancel_settings').notNull().default({ cancelWindowMin: 5 }),
+  /** R2.1a: {"enabled":true,"earnPercent":5,"maxRedeemPercent":50} — баллы лояльности. */
+  loyaltySettings: jsonb('loyalty_settings').notNull().default({ enabled: true, earnPercent: 5, maxRedeemPercent: 50 }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });

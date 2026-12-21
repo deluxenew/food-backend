@@ -9,6 +9,7 @@ import { projectClientEvent } from '../realtime/client-event-projector';
 import { enqueueNotification, type NotificationJobData } from '../../jobs/notification-job';
 import { TelegramService } from '../notifications/telegram.service';
 import { processRefund } from './refund-processor';
+import { accrueForCompletedOrder } from '../loyalty/loyalty-processor';
 
 /** Интервал опроса очереди outbox. */
 const POLL_INTERVAL_MS = 1000;
@@ -162,6 +163,11 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
     } else {
       // tenant.* / subscription.* и прочие глобальные события → /platform.
       this.platformGateway.emitToPlatform(eventName, { ...payload, sequence: row.sequence });
+    }
+
+    // R2.1a: заказ завершён → начисление баллов (идемпотентно по order_id).
+    if (row.eventType === 'order.status_changed' && row.tenantId && payload.to === 'COMPLETED' && orderId) {
+      await accrueForCompletedOrder(row.tenantId, orderId);
     }
 
     // R1.5a: stub-процессор возврата: оплаченный заказ отменён → REFUNDED

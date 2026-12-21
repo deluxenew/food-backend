@@ -3,13 +3,13 @@
  * (по пользователю tenant-scoped), tenant-изоляция через withTenantTx.
  */
 import { Injectable } from '@nestjs/common';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull } from 'drizzle-orm';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { customers } from '../../database/schema/tenant/customers';
 import { products } from '../../database/schema/tenant/products';
 import { customerFavorites } from '../../database/schema/tenant/customer-favorites';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
-import { identityForUser } from './customer-resolver';
+import { resolveOwnCustomerId } from './own-customer';
 import { addAddress, assertAddressLimit, parseAddresses, removeAddress, updateAddress, type Address } from './addresses';
 import type { AddressDto } from './dto/client-data.dto';
 
@@ -25,32 +25,8 @@ export interface FavoriteItem {
 @Injectable()
 export class ClientDataService {
   /** Карточка клиента текущего пользователя в тенанте (или 404). */
-  private async ownCustomer(tenantId: string, userId: string): Promise<string> {
-    const identity = await identityForUser(userId, tenantId);
-    if (!identity) throw new AppError(ErrorCode.NOT_FOUND, 'Клиент не найден');
-    return withTenantTx(tenantId, async (tx) => {
-      const conditions = [eq(customers.tenantId, tenantId), isNull(customers.deletedAt)];
-      const matches: string[] = [];
-      if (identity.email) {
-        const rows = await tx
-          .select({ id: customers.id })
-          .from(customers)
-          .where(and(...conditions, sql`lower(${customers.email}) = ${identity.email.toLowerCase()}`))
-          .limit(1);
-        if (rows[0]) matches.push(rows[0].id);
-      }
-      if (identity.phone) {
-        const rows = await tx
-          .select({ id: customers.id })
-          .from(customers)
-          .where(and(...conditions, eq(customers.phone, identity.phone)))
-          .limit(1);
-        if (rows[0]) matches.push(rows[0].id);
-      }
-      const found = matches[0];
-      if (!found) throw new AppError(ErrorCode.NOT_FOUND, 'Карточка клиента не найдена');
-      return found;
-    });
+  private ownCustomer(tenantId: string, userId: string): Promise<string> {
+    return resolveOwnCustomerId(tenantId, userId);
   }
 
   async listFavorites(tenantId: string, userId: string): Promise<FavoriteItem[]> {

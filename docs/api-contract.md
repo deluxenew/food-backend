@@ -225,6 +225,23 @@ Multipart-загрузка собственного аватара — **люб�
 Не-CUSTOMER → 403; пользователь без карточки → 404. tenant-миграция
 `005_customer_favorites.sql` создаёт таблицу с UNIQUE(customer_id, product_id).
 
+### Лояльность — `/client/loyalty` (R2.1a, роль CUSTOMER)
+
+Баллы «1 балл = 1 ₽» (100 копеек = 1 балл). Настройки тенанта в
+`tenant_settings.loyalty_settings` = `{enabled, earnPercent, maxRedeemPercent}`
+(дефолты: включено, начисление 5%, списание до 50% суммы заказа; миграция
+`009_loyalty.sql`).
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/client/loyalty` | `{balance, settings, history}` — история ≤50 операций `{id, type, points, balanceAfter, orderId, comment, createdAt}` (points > 0 — начисление, < 0 — списание/корректировка) |
+
+Начисление — из outbox-события `order.status_changed` с `to: COMPLETED`:
+идемпотентно (частичный `UNIQUE(order_id, type) WHERE type='EARN'` + `FOR UPDATE`
+строки счёта); гость без карточки клиента пропускается. Списание (R2.1b, checkout):
+1 балл = 100 копеек, потолок — `maxRedeemPercent` от суммы заказа и баланс.
+Не-CUSTOMER → 403; без карточки → 404.
+
 ### Меню
 
 | Метод | Путь | Доступ | Назначение |

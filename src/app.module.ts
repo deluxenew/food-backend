@@ -32,6 +32,7 @@ import { RealtimeModule } from './modules/realtime/realtime.module';
 import { OutboxModule } from './modules/outbox/outbox.module';
 import { StaffModule } from './modules/staff/staff.module';
 import { ClientDataModule } from './modules/client-data/client-data.module';
+import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 
 @Module({
   imports: [
@@ -58,6 +59,7 @@ import { ClientDataModule } from './modules/client-data/client-data.module';
     OutboxModule,
     StaffModule,
     ClientDataModule,
+    LoyaltyModule,
   ],
   providers: [
     // Порядок guard-chain: throttler → JWT → roles → tenant-membership → plan-фичи.

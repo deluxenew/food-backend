@@ -88,6 +88,8 @@ const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../auth/password.service', // staff → пароль (accept-инвайт)
   '../auth/tokens.service', // staff → отзыв refresh-семей при деактивации
   '../auth/staff-invite-code', // staff → чистый хелпер кода инвайта
+  '../loyalty/loyalty-processor', // диспетчер outbox → начисление баллов за COMPLETED (R2.1a)
+  '../client-data/own-customer', // loyalty → резолв своей карточки клиента (дедупликация R1.4b)
 ]);
 
 describe('архитектурные границы', () => {
