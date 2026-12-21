@@ -504,6 +504,44 @@ orders/queueItems (deadlock-free порядок локов).
 `order_stats_daily`) — данные актуальны всегда, включая текущий день. Только
 добавление полей: прежние поля ответа не изменились.
 
+### Платформа — `/platform/users` (SUPER_ADMIN, B-SA1)
+
+Кросс-тенантное управление пользователями (`public.users` + joined-тенант
+для slug/name). Валидация — zod через `zodPipe`.
+
+| Метод | Путь | Тело/Query | Ответ | Ошибки |
+|---|---|---|---|---|
+| GET | `/platform/users` | `?tenantId=` (uuid), `?role=` (значение enum `user_role`), `?isActive=` (boolean), `?search=` (ilike по email/name/phone), `page`/`pageSize` | `{data:[{id, email, phone, name, role, tenantId, tenantSlug, tenantName, isActive, lastLoginAt, createdAt}], meta}` | 422 — невалидный query |
+| PATCH | `/platform/users/:id/role` | `{role: TENANT_OWNER\|MANAGER\|STAFF\|COURIER}` | `{data:{id, …user}}` | 404 — пользователь; 422 — `SUPER_ADMIN`/`CUSTOMER` платформой не выдаётся; 409 — смена собственной роли; 409 — понижение последнего активного `TENANT_OWNER` точки |
+| PATCH | `/platform/users/:id/status` | `{isActive: boolean}` | `{data:{id, …user}}` | 404; 409 — деактивация себя; 409 — деактивация последнего активного `TENANT_OWNER`; деактивация гасит refresh-семьи (`revokeAllForUser`) |
+| POST | `/platform/tenants/:id/owner` | `{name, email, password?}` | `{data:{user, temporaryPassword}}` — `temporaryPassword` только когда `password` не задан (генерирует платформа; паритет `POST /platform/tenants`) | 404 — тенант; 409 — у тенанта уже есть активный `TENANT_OWNER`; 409 — email занят (`details.field='email'`) |
+| POST | `/platform/staff/invite` | `{tenantId, role: MANAGER\|STAFF\|COURIER, email?, phone?}` | `{data:{code, role, expiresAt}}` — паритет `POST /tenant/staff/invite` (код одноразовый, TTL 7 дней) | 404 — тенант; 409 — email/phone уже зарегистрирован (`details.field`) |
+
+Аудит: `user.role_changed`, `user.deactivated`/`user.reactivated`,
+`owner.created`, `staff.invited` (entityType `user`/`tenant`). Принятие
+инвайта — существующий публичный `POST /tenant/staff/accept`, новая механика
+не требуется.
+
+### Платформа — подписки и инвойсы (SUPER_ADMIN, B-SA2)
+
+| Метод | Путь | Тело/Query | Ответ | Ошибки |
+|---|---|---|---|---|
+| GET | `/platform/subscriptions` | — | без изменений: **`tenantId` уже в каждой строке** — потребителю не нужен поиск id по slug (задача F-SA2/F-SA5 закрыта на стороне backend) | — |
+| GET | `/platform/invoices` | `?tenantId=`, `?status=PENDING\|PAID\|VOID`, `page`/`pageSize` | `{data:[{id, tenantId, tenantSlug, tenantName, subscriptionId, amount, status, provider, providerInvoiceId, paidAt, createdAt}], meta}` — `amount` строка рублей («990.00») | 422 |
+| PATCH | `/platform/subscriptions/:id/status` | `{status: ACTIVE\|PAST_DUE\|CANCELLED}` | `{data: subscription}` — форма как в списке (`tenantId, tenantSlug, tenantName, plan, amount, status, currentPeriodEnd, nextBillingAt`) | 404 |
+| POST | `/platform/subscriptions/:id/renew` | — | `{data: subscription}` — период +30 дней от `max(now, currentPeriodEnd)`, статус `ACTIVE`, `graceUntil=null`, `nextBillingAt` = новый конец периода; создаётся PENDING-инвойс периода (сумма = `amountKopecks` подписки, provider `mock`) | 404 |
+
+- `CANCELLED` у подписки НЕ отменяет тенант — отмена точки отдельна:
+  `PATCH /platform/tenants/:id/status`.
+- Смена статуса не трогает `currentPeriodEnd`/`nextBillingAt`/`graceUntil`
+  (только `status` + `updatedAt`); продление — единственный путь сдвига дат.
+- Аудит: `subscription.status_changed`, `subscription.renewed`. Outbox-события
+  `subscription.status_changed`/`subscription.renewed` (потребитель — realtime
+  `/platform`, задача F-SA13).
+- Сид инвойсов (идемпотентный, только при пустой таблице `invoices`):
+  demo-shaurma — 2 PAID (прошлые периоды) + 1 PENDING (текущий); costroma-grill
+  — 1 PENDING; provider `mock`.
+
 ---
 
 ## Деньги: контракт
