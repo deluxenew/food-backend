@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequireFeature } from '../../common/decorators/require-feature.decorator';
@@ -13,6 +13,7 @@ import {
   creativeCreateSchema,
   trackClickSchema,
   trackImpressionSchema,
+  uuidParamSchema,
   type ActiveAdsQuery,
   type CampaignCreateDto,
   type CampaignUpdateDto,
@@ -58,6 +59,12 @@ export class PlatformAdsController {
     return this.ads.listCampaigns();
   }
 
+  /** B-SA4: статистика показов/кликов/CTR по всем кампаниям. */
+  @Get('stats')
+  async stats() {
+    return this.ads.campaignStats();
+  }
+
   @Post()
   async create(@Body(zodPipe({ body: campaignCreateSchema })) dto: CampaignCreateDto) {
     return this.ads.createCampaign(dto);
@@ -71,6 +78,21 @@ export class PlatformAdsController {
   @Post(':id/creatives')
   async addCreative(@Param('id') id: string, @Body(zodPipe({ body: creativeCreateSchema })) dto: CreativeCreateDto) {
     return this.ads.addCreative(id, dto);
+  }
+
+  /** B-SA4: удаление кампании (каскад: креативы, показы, клики). */
+  @Delete(':id')
+  async remove(@Param('id', zodPipe({ param: uuidParamSchema })) id: string) {
+    return this.ads.deleteCampaign(id);
+  }
+
+  /** B-SA4: удаление креатива внутри кампании (креатив вне кампании → 404). */
+  @Delete(':id/creatives/:creativeId')
+  async removeCreative(
+    @Param('id', zodPipe({ param: uuidParamSchema })) id: string,
+    @Param('creativeId', zodPipe({ param: uuidParamSchema })) creativeId: string,
+  ) {
+    return this.ads.deleteCreative(id, creativeId);
   }
 }
 

@@ -20,6 +20,9 @@ export const campaignCreateSchema = z.object({
 
 export const campaignUpdateSchema = campaignCreateSchema.partial();
 
+/** UUID-параметры маршрутов платформы (B-SA4): :id кампании, :creativeId. */
+export const uuidParamSchema = z.string().uuid();
+
 export const creativeCreateSchema = z.object({
   title: z.string().min(1).max(200),
   description: z.string().max(500).nullable().optional(),
