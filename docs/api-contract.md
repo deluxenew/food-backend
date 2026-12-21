@@ -475,12 +475,30 @@ orders/queueItems (deadlock-free порядок локов).
 | POST | `/ads/impressions` | public | регистрация показа |
 | POST | `/ads/clicks` | public | регистрация клика |
 
-Платформа (`/platform/ads`, SUPER_ADMIN): `GET /`, `POST /`, `PUT /:id`, `POST /:id/creatives`.
+Платформа (`/platform/ads`, SUPER_ADMIN): `GET /`, `POST /`, `PUT /:id`, `POST /:id/creatives`,
+`DELETE /:id`, `DELETE /:id/creatives/:creativeId`, `GET /stats` (B-SA4, см. ниже).
 Тенант (`/tenant/ads`, TENANT_OWNER/MANAGER, фича `ads`): `GET /` — креативы тенанта.
 Кампании хранятся в `public`-схеме; `tenantId = null` — глобальная кампания.
 Глобальная кампания «My Home 3D» ведёт на **внешний продукт** (D): `ctaUrl` —
 абсолютный URL (`MY_HOME_3D_URL`, дефолт `https://myhome3d.ru`), НЕ `/menu`;
 `imageUrl = null`. Креативы кампании идемпотентно обновляются при повторном seed.
+
+### Платформа — реклама: удаление и статистика (SUPER_ADMIN, B-SA4)
+
+| Метод | Путь | Ответ | Ошибки |
+|---|---|---|---|
+| DELETE | `/platform/ads/:id` | `{data:{id, deleted:true}}` — жёсткое удаление кампании; креативы и показы/клики сносятся FK-каскадом (`onDelete: cascade`) | 404 — кампания; 422 — невалидный `:id` |
+| DELETE | `/platform/ads/:id/creatives/:creativeId` | `{data:{id, deleted:true}}` — креатив + его показы/клики каскадом | 404 — кампания или креатив вне кампании; 422 — невалидный id |
+| GET | `/platform/ads/stats` | `{data:[{campaignId, impressions, clicks, ctr}]}` — агрегат по ВСЕМ кампаниям, включая нулевые | — |
+
+- `ctr` — число: CTR-процент `clicks/impressions*100`, округление до 2 знаков;
+  при `impressions = 0` → `0`. Агрегат — `GROUP BY campaign_id` по
+  `ad_impressions`/`ad_clicks` (живой счёт, без ночных агрегатов).
+- Redis freq-cap (3 показов/час на сессию) при удалении не чистится —
+  ключи истекают сами (TTL 1 час).
+- Аудит: `campaign.deleted` / `creative.deleted` (entityType `campaign`/`creative`,
+  entityId = id, before = `{id, name}`, tenantId = тенант кампании — `null`
+  для глобальной). Outbox-событий нет.
 
 ### Платформа — `/platform/tenants` (SUPER_ADMIN)
 
