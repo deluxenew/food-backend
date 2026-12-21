@@ -13,9 +13,25 @@ import { db, pool, closeDatabase } from '../src/database/connection';
 import { provisionTenantSchema } from '../src/database/tenant-schema.service';
 import { tenants } from '../src/database/schema/public/tenants';
 import { subscriptions } from '../src/database/schema/public/subscriptions';
+import { platformSettings } from '../src/database/schema/public/platform-settings';
 import { finalizeProvisioning } from '../src/modules/tenants/tenant-defaults.service';
+import { DEFAULT_PLAN_PRICES, parsePlanPrices } from '../src/modules/tenants/platform-settings-prices';
 
-const PLAN_PRICES_KOPECKS: Record<string, number> = { FREE: 0, BASIC: 199000, BUSINESS: 499000, PREMIUM: 999000 };
+/**
+ * Цены тарифов из настройки billing.plans (B-SA3); при отсутствии таблицы/
+ * строки — встроенный fallback DEFAULT_PLAN_PRICES (зеркалит сид миграции 006).
+ */
+async function planPrices(): Promise<Record<string, number>> {
+  try {
+    const [row] = await db
+      .select({ value: platformSettings.value })
+      .from(platformSettings)
+      .where(eq(platformSettings.key, 'billing.plans'));
+    return parsePlanPrices(row?.value) ?? DEFAULT_PLAN_PRICES;
+  } catch {
+    return DEFAULT_PLAN_PRICES;
+  }
+}
 
 function parseArgs(argv: string[]): { slug?: string; name?: string; plan: string } {
   const result: { slug?: string; name?: string; plan: string } = { plan: 'FREE' };
@@ -64,7 +80,8 @@ async function main(): Promise<void> {
     client.release();
   }
 
-  // 2. Тенант + подписка.
+  // 2. Тенант + подписка (цена тарифа — из настройки billing.plans).
+  const prices = await planPrices();
   const [tenant] = await db
     .insert(tenants)
     .values({ slug, schemaName, name, plan: plan as 'FREE' | 'BASIC' | 'BUSINESS' | 'PREMIUM', status: 'ACTIVE' })
@@ -72,7 +89,7 @@ async function main(): Promise<void> {
   await db.insert(subscriptions).values({
     tenantId: tenant!.id,
     plan: plan as 'FREE' | 'BASIC' | 'BUSINESS' | 'PREMIUM',
-    amountKopecks: PLAN_PRICES_KOPECKS[plan] ?? 0,
+    amountKopecks: prices[plan] ?? 0,
     status: 'ACTIVE',
     currentPeriodEnd: new Date(Date.now() + 30 * 24 * 3_600_000),
     nextBillingAt: new Date(Date.now() + 30 * 24 * 3_600_000),

@@ -14,6 +14,7 @@ import { requestContext } from '../../common/context/request-context';
 import { hashPassword } from '../../common/security/password';
 import { randomBytes } from 'node:crypto';
 import { TenantsRepository, mapTenant, type TenantRow } from './tenants.repository';
+import { PlatformSettingsService } from './platform-settings.service';
 import { finalizeProvisioning, schemaNameForSlug } from './tenant-defaults.service';
 import {
   ordersStats30d as computeOrdersStats30d,
@@ -24,14 +25,6 @@ import {
 } from './tenant-data';
 import type { RegisterDto } from '../auth/dto/auth.dto';
 import type { InvoiceQueryDto, SubscriptionStatusDto } from './dto/tenants.dto';
-
-/** Тарифы подписок (копейки/месяц). */
-export const PLAN_PRICES: Record<string, number> = {
-  FREE: 0,
-  BASIC: 99_000,
-  BUSINESS: 249_000,
-  PREMIUM: 499_000,
-};
 
 /** Строка подписки в платформенном списке (B-SA2: аддитивно `id` — для PATCH/POST :id). */
 export interface PlatformSubscriptionRow {
@@ -63,7 +56,7 @@ export interface PlatformInvoiceRow {
 
 @Injectable()
 export class TenantsService {
-  constructor(private readonly repository: TenantsRepository) {}
+  constructor(private readonly repository: TenantsRepository, private readonly settings: PlatformSettingsService) {}
 
   /**
    * Регистрация владельца: tenant + owner-user (одна tx public), затем
@@ -189,10 +182,15 @@ export class TenantsService {
     return updated;
   }
 
-  /** Смена плана: tenants.plan + subscriptions + outbox subscription.changed. */
+  /**
+   * Смена плана: tenants.plan + subscriptions + outbox subscription.changed.
+   * Цена тарифа — из настройки billing.plans (B-SA3); проверка «план есть в
+   * map цен» (цена 0 у FREE — валидное значение, не truthiness).
+   */
   async changePlan(tenantId: string, plan: TenantRow['plan']): Promise<TenantRow> {
     await this.getById(tenantId);
-    if (!PLAN_PRICES[plan]) {
+    const prices = await this.settings.getPlanPrices();
+    if (!(plan in prices)) {
       throw new AppError(ErrorCode.VALIDATION_ERROR, `Неизвестный план: ${plan}`);
     }
     const updated = await this.repository.setPlan(tenantId, plan);
@@ -202,7 +200,7 @@ export class TenantsService {
       aggregateType: 'subscription',
       aggregateId: tenantId,
       tenantId,
-      payload: { v: 1, tenantId, plan, amountKopecks: PLAN_PRICES[plan] },
+      payload: { v: 1, tenantId, plan, amountKopecks: prices[plan] },
     });
     return updated!;
   }
@@ -407,7 +405,8 @@ export class TenantsService {
   }
 
   async ensureSubscription(tenantId: string, plan: string): Promise<void> {
-    const amount = PLAN_PRICES[plan] ?? 0;
+    // Цена тарифа — из настройки billing.plans с fallback на встроенную константу (B-SA3).
+    const amount = (await this.settings.getPlanPrices())[plan] ?? 0;
     const now = new Date();
     const periodEnd = new Date(now.getTime() + 30 * 86_400_000);
     await db

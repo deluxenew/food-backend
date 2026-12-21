@@ -7,6 +7,8 @@ import {
   TenantPublicController,
   TenantSettingsController,
 } from './tenants.controller';
+import { PlatformSettingsController } from './platform-settings.controller';
+import { PlatformSettingsService } from './platform-settings.service';
 import { TenantsService } from './tenants.service';
 import { TenantsRepository } from './tenants.repository';
 
@@ -16,10 +18,11 @@ import { TenantsRepository } from './tenants.repository';
     PlatformAuditController,
     PlatformSubscriptionsController,
     PlatformInvoicesController,
+    PlatformSettingsController,
     TenantPublicController,
     TenantSettingsController,
   ],
-  providers: [TenantsService, TenantsRepository],
+  providers: [TenantsService, TenantsRepository, PlatformSettingsService],
   exports: [TenantsService],
 })
 export class TenantsModule {}
