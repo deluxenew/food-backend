@@ -1,13 +1,16 @@
 import { Injectable } from '@nestjs/common';
-import { desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { provisionSchema } from '../../database/tenant-schema.service';
 import { subscriptions } from '../../database/schema/public/subscriptions';
+import { invoices } from '../../database/schema/public/invoices';
 import { auditLogs } from '../../database/schema/public/audit-logs';
 import { tenants, users } from '../../database/schema/public/index';
 import { kopecksToRubbles } from '../../common/money/money';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { writeOutboxEvent } from '../outbox/outbox.service';
+import { recordAudit } from '../../common/interceptors/audit.interceptor';
+import { requestContext } from '../../common/context/request-context';
 import { hashPassword } from '../../common/security/password';
 import { randomBytes } from 'node:crypto';
 import { TenantsRepository, mapTenant, type TenantRow } from './tenants.repository';
@@ -20,6 +23,7 @@ import {
   type TenantStats30d,
 } from './tenant-data';
 import type { RegisterDto } from '../auth/dto/auth.dto';
+import type { InvoiceQueryDto, SubscriptionStatusDto } from './dto/tenants.dto';
 
 /** Тарифы подписок (копейки/месяц). */
 export const PLAN_PRICES: Record<string, number> = {
@@ -28,6 +32,34 @@ export const PLAN_PRICES: Record<string, number> = {
   BUSINESS: 249_000,
   PREMIUM: 499_000,
 };
+
+/** Строка подписки в платформенном списке (B-SA2: аддитивно `id` — для PATCH/POST :id). */
+export interface PlatformSubscriptionRow {
+  id: string;
+  tenantId: string;
+  tenantSlug: string;
+  tenantName: string;
+  plan: string;
+  amount: string;
+  status: string;
+  currentPeriodEnd: string;
+  nextBillingAt: string;
+}
+
+/** Строка инвойса в платформенном списке (B-SA2): money — строка рублей. */
+export interface PlatformInvoiceRow {
+  id: string;
+  tenantId: string;
+  tenantSlug: string;
+  tenantName: string;
+  subscriptionId: string | null;
+  amount: string;
+  status: string;
+  provider: string;
+  providerInvoiceId: string | null;
+  paidAt: string | null;
+  createdAt: string;
+}
 
 @Injectable()
 export class TenantsService {
@@ -233,21 +265,145 @@ export class TenantsService {
   }
 
   /** Платформенные подписки с joined-данными точки (SUPER_ADMIN). */
-  async listSubscriptions() {
+  async listSubscriptions(): Promise<PlatformSubscriptionRow[]> {
     const rows = await db
       .select({ subscription: subscriptions, tenantSlug: tenants.slug, tenantName: tenants.name })
       .from(subscriptions)
       .innerJoin(tenants, eq(subscriptions.tenantId, tenants.id));
-    return rows.map((r) => ({
-      tenantId: r.subscription.tenantId,
-      tenantSlug: r.tenantSlug,
-      tenantName: r.tenantName,
-      plan: r.subscription.plan,
-      amount: kopecksToRubbles(r.subscription.amountKopecks),
-      status: r.subscription.status,
-      currentPeriodEnd: r.subscription.currentPeriodEnd.toISOString(),
-      nextBillingAt: r.subscription.nextBillingAt.toISOString(),
-    }));
+    return rows.map((r) => toSubscriptionRow(r.subscription, r.tenantSlug, r.tenantName));
+  }
+
+  /** Платформенные инвойсы (B-SA2): фильтры tenantId/status + пагинация. */
+  async listInvoices(query: InvoiceQueryDto): Promise<{ items: PlatformInvoiceRow[]; total: number }> {
+    const conditions = [];
+    if (query.tenantId) conditions.push(eq(invoices.tenantId, query.tenantId));
+    if (query.status) conditions.push(eq(invoices.status, query.status));
+    const where = conditions.length > 0 ? and(...conditions) : undefined;
+
+    const rows = await db
+      .select({ invoice: invoices, tenantSlug: tenants.slug, tenantName: tenants.name })
+      .from(invoices)
+      .innerJoin(tenants, eq(invoices.tenantId, tenants.id))
+      .where(where)
+      .orderBy(desc(invoices.createdAt))
+      .limit(query.pageSize)
+      .offset((query.page - 1) * query.pageSize);
+    const totals = await db.select({ total: count() }).from(invoices).where(where);
+
+    return {
+      items: rows.map((r) => ({
+        id: r.invoice.id,
+        tenantId: r.invoice.tenantId,
+        tenantSlug: r.tenantSlug,
+        tenantName: r.tenantName,
+        subscriptionId: r.invoice.subscriptionId,
+        amount: kopecksToRubbles(r.invoice.amountKopecks),
+        status: r.invoice.status,
+        provider: r.invoice.provider,
+        providerInvoiceId: r.invoice.providerInvoiceId,
+        paidAt: r.invoice.paidAt?.toISOString() ?? null,
+        createdAt: r.invoice.createdAt.toISOString(),
+      })),
+      total: totals[0]?.total ?? 0,
+    };
+  }
+
+  /**
+   * Смена статуса подписки (B-SA2): только status + updatedAt — даты периода
+   * не трогаются (сдвиг дат — исключительная прерогатива renew). CANCELLED у
+   * подписки НЕ отменяет тенант (отмена точки — PATCH /platform/tenants/:id/status).
+   */
+  async changeSubscriptionStatus(id: string, status: SubscriptionStatusDto['status']): Promise<PlatformSubscriptionRow> {
+    const existing = await this.findSubscription(id);
+    await db.update(subscriptions).set({ status, updatedAt: new Date() }).where(eq(subscriptions.id, id));
+    await this.audit('subscription.status_changed', existing.tenantId, id, { status: existing.status }, { status });
+    await writeOutboxEvent(db, {
+      eventType: 'subscription.status_changed',
+      aggregateType: 'subscription',
+      aggregateId: existing.tenantId,
+      tenantId: existing.tenantId,
+      payload: { v: 1, subscriptionId: id, tenantId: existing.tenantId, status },
+    });
+    return this.fetchSubscriptionRow(id);
+  }
+
+  /**
+   * Продление подписки (B-SA2): период +30 дней от max(now, currentPeriodEnd),
+   * статус ACTIVE, graceUntil=null; создаётся PENDING-инвойс периода
+   * (сумма = amountKopecks подписки, provider mock).
+   */
+  async renewSubscription(id: string): Promise<PlatformSubscriptionRow> {
+    const existing = await this.findSubscription(id);
+    const base = existing.currentPeriodEnd.getTime() > Date.now() ? existing.currentPeriodEnd : new Date();
+    const periodEnd = new Date(base.getTime() + 30 * 24 * 3_600_000);
+
+    await db
+      .update(subscriptions)
+      .set({ status: 'ACTIVE', currentPeriodEnd: periodEnd, nextBillingAt: periodEnd, graceUntil: null, updatedAt: new Date() })
+      .where(eq(subscriptions.id, id));
+    await db.insert(invoices).values({
+      tenantId: existing.tenantId,
+      subscriptionId: id,
+      amountKopecks: existing.amountKopecks,
+      status: 'PENDING',
+      provider: 'mock',
+    });
+    await this.audit(
+      'subscription.renewed',
+      existing.tenantId,
+      id,
+      { status: existing.status, currentPeriodEnd: existing.currentPeriodEnd.toISOString() },
+      { status: 'ACTIVE', currentPeriodEnd: periodEnd.toISOString() },
+    );
+    await writeOutboxEvent(db, {
+      eventType: 'subscription.renewed',
+      aggregateType: 'subscription',
+      aggregateId: existing.tenantId,
+      tenantId: existing.tenantId,
+      payload: {
+        v: 1,
+        subscriptionId: id,
+        tenantId: existing.tenantId,
+        currentPeriodEnd: periodEnd.toISOString(),
+        amountKopecks: existing.amountKopecks,
+      },
+    });
+    return this.fetchSubscriptionRow(id);
+  }
+
+  private async findSubscription(id: string): Promise<typeof subscriptions.$inferSelect> {
+    const [row] = await db.select().from(subscriptions).where(eq(subscriptions.id, id)).limit(1);
+    if (!row) throw new AppError(ErrorCode.NOT_FOUND, 'Подписка не найдена');
+    return row;
+  }
+
+  private async fetchSubscriptionRow(id: string): Promise<PlatformSubscriptionRow> {
+    const [row] = await db
+      .select({ subscription: subscriptions, tenantSlug: tenants.slug, tenantName: tenants.name })
+      .from(subscriptions)
+      .innerJoin(tenants, eq(subscriptions.tenantId, tenants.id))
+      .where(eq(subscriptions.id, id))
+      .limit(1);
+    if (!row) throw new AppError(ErrorCode.NOT_FOUND, 'Подписка не найдена');
+    return toSubscriptionRow(row.subscription, row.tenantSlug, row.tenantName);
+  }
+
+  /** Семантический аудит с before/after (паритет PlatformUsersService.audit). */
+  private async audit(action: string, tenantId: string, entityId: string, before: unknown, after: unknown): Promise<void> {
+    try {
+      await recordAudit({
+        tenantId,
+        userId: requestContext.user()?.id ?? null,
+        action,
+        entityType: 'subscription',
+        entityId,
+        before,
+        after,
+        requestId: requestContext.requestId() ?? null,
+      });
+    } catch {
+      // Аудит не роняет ответ (образец AuditInterceptor).
+    }
   }
 
   async ensureSubscription(tenantId: string, plan: string): Promise<void> {
@@ -279,4 +435,22 @@ export class TenantsService {
       payload,
     });
   }
+}
+
+function toSubscriptionRow(
+  subscription: typeof subscriptions.$inferSelect,
+  tenantSlug: string,
+  tenantName: string,
+): PlatformSubscriptionRow {
+  return {
+    id: subscription.id,
+    tenantId: subscription.tenantId,
+    tenantSlug,
+    tenantName,
+    plan: subscription.plan,
+    amount: kopecksToRubbles(subscription.amountKopecks),
+    status: subscription.status,
+    currentPeriodEnd: subscription.currentPeriodEnd.toISOString(),
+    nextBillingAt: subscription.nextBillingAt.toISOString(),
+  };
 }

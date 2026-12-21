@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { paginationQuerySchema } from '../../../common/dto/pagination.dto';
 
 export const createTenantSchema = z.object({
   name: z.string().min(1).max(200),
@@ -55,8 +56,21 @@ export const auditQuerySchema = z.object({
 /** UUID-параметр :id — иначе невалидный uuid уходит в PG и даёт 500. */
 export const uuidParamSchema = z.string().uuid();
 
+/** Query списка платформенных инвойсов: фильтры + пагинация (контракт B-SA2). */
+export const invoiceQuerySchema = paginationQuerySchema.extend({
+  tenantId: z.string().uuid().optional(),
+  status: z.enum(['PENDING', 'PAID', 'VOID']).optional(),
+});
+
+/** Статус подписки: ACTIVE/PAST_DUE/CANCELLED (даты не меняются — только status). */
+export const subscriptionStatusPatchSchema = z.object({
+  status: z.enum(['ACTIVE', 'PAST_DUE', 'CANCELLED']),
+});
+
 export type CreateTenantDto = z.infer<typeof createTenantSchema>;
 export type TenantStatusDto = z.infer<typeof tenantStatusSchema>;
 export type TenantPlanDto = z.infer<typeof tenantPlanSchema>;
 export type SettingsPatchDto = z.infer<typeof settingsPatchSchema>;
 export type AuditQueryDto = z.infer<typeof auditQuerySchema>;
+export type InvoiceQueryDto = z.infer<typeof invoiceQuerySchema>;
+export type SubscriptionStatusDto = z.infer<typeof subscriptionStatusPatchSchema>;

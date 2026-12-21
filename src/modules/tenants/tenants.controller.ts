@@ -9,13 +9,17 @@ import { TenantsService } from './tenants.service';
 import {
   auditQuerySchema,
   createTenantSchema,
+  invoiceQuerySchema,
   settingsPatchSchema,
+  subscriptionStatusPatchSchema,
   tenantPlanSchema,
   tenantStatusSchema,
   uuidParamSchema,
   type AuditQueryDto,
   type CreateTenantDto,
+  type InvoiceQueryDto,
   type SettingsPatchDto,
+  type SubscriptionStatusDto,
   type TenantPlanDto,
   type TenantStatusDto,
 } from './dto/tenants.dto';
@@ -95,7 +99,7 @@ export class PlatformAuditController {
   }
 }
 
-/** Платформенные подписки (SUPER_ADMIN). */
+/** Платформенные подписки (SUPER_ADMIN): список, смена статуса, продление (B-SA2). */
 @Controller('platform/subscriptions')
 @Roles('SUPER_ADMIN')
 export class PlatformSubscriptionsController {
@@ -104,6 +108,34 @@ export class PlatformSubscriptionsController {
   @Get()
   async list() {
     return this.tenants.listSubscriptions();
+  }
+
+  /** Смена статуса подписки: даты периода не трогаются; CANCELLED ≠ отмена тенанта. */
+  @Patch(':id/status')
+  async setStatus(
+    @Param('id', zodPipe({ param: uuidParamSchema })) id: string,
+    @Body(zodPipe({ body: subscriptionStatusPatchSchema })) dto: SubscriptionStatusDto,
+  ) {
+    return this.tenants.changeSubscriptionStatus(id, dto.status);
+  }
+
+  /** Продление: +30д от max(now, currentPeriodEnd), ACTIVE + PENDING-инвойс периода. */
+  @Post(':id/renew')
+  async renew(@Param('id', zodPipe({ param: uuidParamSchema })) id: string) {
+    return this.tenants.renewSubscription(id);
+  }
+}
+
+/** Платформенные инвойсы (SUPER_ADMIN, B-SA2): список с фильтрами и пагинацией. */
+@Controller('platform/invoices')
+@Roles('SUPER_ADMIN')
+export class PlatformInvoicesController {
+  constructor(private readonly tenants: TenantsService) {}
+
+  @Get()
+  async list(@Query(zodPipe({ query: invoiceQuerySchema })) query: InvoiceQueryDto) {
+    const { items, total } = await this.tenants.listInvoices(query);
+    return { data: items, meta: pageMeta(query.page, query.pageSize, total) };
   }
 }
 

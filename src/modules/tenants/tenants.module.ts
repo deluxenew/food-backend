@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import {
   PlatformAuditController,
+  PlatformInvoicesController,
   PlatformSubscriptionsController,
   PlatformTenantsController,
   TenantPublicController,
@@ -10,7 +11,14 @@ import { TenantsService } from './tenants.service';
 import { TenantsRepository } from './tenants.repository';
 
 @Module({
-  controllers: [PlatformTenantsController, PlatformAuditController, PlatformSubscriptionsController, TenantPublicController, TenantSettingsController],
+  controllers: [
+    PlatformTenantsController,
+    PlatformAuditController,
+    PlatformSubscriptionsController,
+    PlatformInvoicesController,
+    TenantPublicController,
+    TenantSettingsController,
+  ],
   providers: [TenantsService, TenantsRepository],
   exports: [TenantsService],
 })

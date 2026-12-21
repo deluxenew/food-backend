@@ -21,6 +21,7 @@ import { sha256Hex } from '../common/security/hashing';
 import { tenants } from './schema/public/tenants';
 import { users } from './schema/public/users';
 import { subscriptions } from './schema/public/subscriptions';
+import { invoices } from './schema/public/invoices';
 import { notificationTemplates } from './schema/public/notification-templates';
 import { adCampaigns } from './schema/public/ad-campaigns';
 import { adCreatives } from './schema/public/ad-creatives';
@@ -1086,12 +1087,59 @@ export async function seedStatsForTenant(tenantId: string, days = 14): Promise<v
   }
 }
 
+/**
+ * Демо-инвойсы (B-SA2). Идемпотентны: только при пустой таблице `invoices`
+ * (после продлений таблица непустая — повторный seed ничего не дублирует).
+ * demo-shaurma — 2 PAID (прошлые периоды) + 1 PENDING (текущий);
+ * costroma-grill — 1 PENDING. Сумма = amountKopecks подписки, provider mock.
+ */
+async function seedDemoInvoices(): Promise<void> {
+  const existing = await db.select({ id: invoices.id }).from(invoices).limit(1);
+  if (existing.length > 0) return;
+
+  const day = 24 * 3_600_000;
+  const now = Date.now();
+  for (const spec of TENANT_SPECS) {
+    const [tenant] = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.slug, spec.slug)).limit(1);
+    if (!tenant) continue;
+    const [sub] = await db
+      .select({ id: subscriptions.id })
+      .from(subscriptions)
+      .where(eq(subscriptions.tenantId, tenant.id))
+      .limit(1);
+
+    const pending = (createdAtDaysAgo: number) => ({
+      tenantId: tenant.id,
+      subscriptionId: sub?.id ?? null,
+      amountKopecks: spec.subscriptionKopecks,
+      status: 'PENDING' as const,
+      provider: 'mock',
+      createdAt: new Date(now - createdAtDaysAgo * day),
+    });
+    const paid = (createdAtDaysAgo: number) => ({
+      tenantId: tenant.id,
+      subscriptionId: sub?.id ?? null,
+      amountKopecks: spec.subscriptionKopecks,
+      status: 'PAID' as const,
+      provider: 'mock',
+      createdAt: new Date(now - createdAtDaysAgo * day),
+      paidAt: new Date(now - (createdAtDaysAgo - 1) * day),
+    });
+
+    const values: Array<typeof invoices.$inferInsert> =
+      spec.slug === 'demo-shaurma' ? [paid(60), paid(30), pending(2)] : [pending(1)];
+    await db.insert(invoices).values(values);
+    logger.log(`Инвойсы ${spec.slug}: добавлено ${values.length}`);
+  }
+}
+
 /** Точка входа для CLI (npm run db:seed) и для e2e globalSetup. */
 export async function runSeed(): Promise<void> {
   await seedPublicData();
   for (const spec of TENANT_SPECS) {
     await seedTenant(spec);
   }
+  await seedDemoInvoices();
   logger.log('Seed завершён. Демо-доступы:');
   logger.log('  admin@platform.local / owner@demo.local / staff@demo.local / courier@demo.local — пароль ChangeMe123!');
   // Пул закрывается только CLI-запуском; globalSetup e2e закрывает сам в teardown.

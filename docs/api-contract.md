@@ -526,9 +526,9 @@ orders/queueItems (deadlock-free порядок локов).
 
 | Метод | Путь | Тело/Query | Ответ | Ошибки |
 |---|---|---|---|---|
-| GET | `/platform/subscriptions` | — | без изменений: **`tenantId` уже в каждой строке** — потребителю не нужен поиск id по slug (задача F-SA2/F-SA5 закрыта на стороне backend) | — |
+| GET | `/platform/subscriptions` | — | форма строки: `{id, tenantId, tenantSlug, tenantName, plan, amount, status, currentPeriodEnd, nextBillingAt}`. **Аддитивно: `id`** — id подписки для `:id` в PATCH/POST (без него операции недоступны); `tenantId` уже был — потребителю не нужен поиск тенанта по slug | — |
 | GET | `/platform/invoices` | `?tenantId=`, `?status=PENDING\|PAID\|VOID`, `page`/`pageSize` | `{data:[{id, tenantId, tenantSlug, tenantName, subscriptionId, amount, status, provider, providerInvoiceId, paidAt, createdAt}], meta}` — `amount` строка рублей («990.00») | 422 |
-| PATCH | `/platform/subscriptions/:id/status` | `{status: ACTIVE\|PAST_DUE\|CANCELLED}` | `{data: subscription}` — форма как в списке (`tenantId, tenantSlug, tenantName, plan, amount, status, currentPeriodEnd, nextBillingAt`) | 404 |
+| PATCH | `/platform/subscriptions/:id/status` | `{status: ACTIVE\|PAST_DUE\|CANCELLED}` | `{data: subscription}` — форма как в списке (`id, tenantId, tenantSlug, tenantName, plan, amount, status, currentPeriodEnd, nextBillingAt`) | 404 |
 | POST | `/platform/subscriptions/:id/renew` | — | `{data: subscription}` — период +30 дней от `max(now, currentPeriodEnd)`, статус `ACTIVE`, `graceUntil=null`, `nextBillingAt` = новый конец периода; создаётся PENDING-инвойс периода (сумма = `amountKopecks` подписки, provider `mock`) | 404 |
 
 - `CANCELLED` у подписки НЕ отменяет тенант — отмена точки отдельна:
