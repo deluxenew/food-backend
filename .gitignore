@@ -2,7 +2,7 @@ node_modules/
 dist/
 coverage/
 .env
-uploads/
+/uploads/
 *.log
 .DS_Store
 .idea/
