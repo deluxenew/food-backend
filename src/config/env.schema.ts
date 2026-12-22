@@ -4,7 +4,7 @@ import { z } from 'zod';
  * Zod-схема всех переменных окружения. Fail-fast: при старте процесс падает
  * с понятной ошибкой, если обязательная переменная отсутствует/невалидна.
  */
-export const envSchema = z.object({
+const envSchemaBase = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
 
@@ -61,6 +61,16 @@ export const envSchema = z.object({
   UPLOAD_DIR: z.string().default('./uploads'),
   /** Публичный базовый URL API — из него строятся абсолютные URL загруженных фото. */
   API_PUBLIC_URL: z.string().default('http://localhost:4000'),
+
+  /** Провайдер хранилища файлов: 'local' (диск UPLOAD_DIR) или 'yandex_cloud' (Object Storage). */
+  STORAGE_PROVIDER: z.enum(['local', 'yandex_cloud']).default('local'),
+  /** Бакет Яндекс.Облако Object Storage ( Shawarma-platform: shawarma-platform-files). */
+  YANDEX_CLOUD_BUCKET: z.string().min(1).optional(),
+  YANDEX_CLOUD_REGION: z.string().default('ru-central1'),
+  YANDEX_CLOUD_ENDPOINT: z.string().url().default('https://storage.yandexcloud.net'),
+  /** Ключ сервис-аккаунта platform-storage-service (роль storage.editor). */
+  YANDEX_CLOUD_ACCESS_KEY_ID: z.string().optional(),
+  YANDEX_CLOUD_SECRET_ACCESS_KEY: z.string().optional(),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   METRICS_ENABLED: z
     .string()
@@ -80,6 +90,20 @@ export const envSchema = z.object({
 
   /** Каталог SQL-миграций (в Docker: /app/migrations). */
   MIGRATIONS_DIR: z.string().default(''),
+});
+
+/**
+ * superRefine: при STORAGE_PROVIDER=yandex_cloud все YANDEX_CLOUD_* обязательны
+ * (иначе провайдер не сможет ни загрузить, ни подписать ссылку — fail-fast на старте).
+ */
+export const envSchema = envSchemaBase.superRefine((env, ctx) => {
+  if (env.STORAGE_PROVIDER !== 'yandex_cloud') return;
+  const required = ['YANDEX_CLOUD_BUCKET', 'YANDEX_CLOUD_ACCESS_KEY_ID', 'YANDEX_CLOUD_SECRET_ACCESS_KEY'] as const;
+  for (const name of required) {
+    if (!env[name]) {
+      ctx.addIssue({ code: 'custom', path: [name], message: `${name} обязателен при STORAGE_PROVIDER=yandex_cloud` });
+    }
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;

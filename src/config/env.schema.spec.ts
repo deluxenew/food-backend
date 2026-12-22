@@ -105,3 +105,36 @@ describe('parseTrustProxy (S11)', () => {
     expect(() => validateEnv({ ...BASE, TRUST_PROXY: 'yes' })).toThrowError(/TRUST_PROXY/);
   });
 });
+
+describe('validateEnv (хранилище: STORAGE_PROVIDER)', () => {
+  it('default STORAGE_PROVIDER=local → YANDEX_CLOUD_* не обязательны', () => {
+    const env = validateEnv({ ...BASE });
+    expect(env.STORAGE_PROVIDER).toBe('local');
+    expect(env.YANDEX_CLOUD_REGION).toBe('ru-central1');
+    expect(env.YANDEX_CLOUD_ENDPOINT).toBe('https://storage.yandexcloud.net');
+  });
+
+  it('yandex_cloud без ключей → падение (superRefine перечисляет отсутствующие)', () => {
+    expect(() => validateEnv({ ...BASE, STORAGE_PROVIDER: 'yandex_cloud' })).toThrowError(
+      /YANDEX_CLOUD_BUCKET[\s\S]*YANDEX_CLOUD_ACCESS_KEY_ID[\s\S]*YANDEX_CLOUD_SECRET_ACCESS_KEY/,
+    );
+  });
+
+  it('yandex_cloud с неполным набором → падение только по недостающим', () => {
+    expect(() =>
+      validateEnv({ ...BASE, STORAGE_PROVIDER: 'yandex_cloud', YANDEX_CLOUD_BUCKET: 'b', YANDEX_CLOUD_ACCESS_KEY_ID: 'k' }),
+    ).toThrowError(/YANDEX_CLOUD_SECRET_ACCESS_KEY/);
+  });
+
+  it('yandex_cloud с полным набором → ОК', () => {
+    const env = validateEnv({
+      ...BASE,
+      STORAGE_PROVIDER: 'yandex_cloud',
+      YANDEX_CLOUD_BUCKET: 'shawarma-platform-files',
+      YANDEX_CLOUD_ACCESS_KEY_ID: 'ak',
+      YANDEX_CLOUD_SECRET_ACCESS_KEY: 'sk',
+    });
+    expect(env.STORAGE_PROVIDER).toBe('yandex_cloud');
+    expect(env.YANDEX_CLOUD_BUCKET).toBe('shawarma-platform-files');
+  });
+});

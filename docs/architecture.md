@@ -41,6 +41,26 @@ Membership → PlanFeature). `SUPER_ADMIN` обходит membership-прове�
 `node:crypto` scrypt (N=32768, r=8, p=1, maxmem 64 MiB) — `src/common/security/password.ts`.
 Формат хэша: `scrypt$N$r$p$salt$hash`. bcrypt/argon2 запрещены (нативные модули).
 
+## Абстракция хранилища файлов
+
+`src/common/storage/` — интерфейс `StorageProvider` (upload/get/delete/exists/getPublicUrl/
+getSignedUrl) и две реализации:
+- `LocalStorageProvider` — диск `UPLOAD_DIR`, статика `/uploads` (main.ts, CORP cross-origin);
+  публичный URL `${API_PUBLIC_URL}/uploads/<key>`; «подписанных» ссылок нет — локальная статика публична;
+  ключи валидируются от path traversal («..» → VALIDATION_ERROR).
+- `YandexCloudStorageProvider` — Яндекс.Облако Object Storage через `@aws-sdk/client-s3`
+  (чистый JS, без нативной компиляции): `forcePathStyle: true`, `ACL: 'public-read'` на объектах,
+  публичный URL `<endpoint>/<bucket>/<key>`, signed URL через `@aws-sdk/s3-request-presigner`.
+
+Выбор провайдера — env `STORAGE_PROVIDER` (`local` | `yandex_cloud`) в `StorageModule`
+(фабрика `createStorageProvider`), DI-токен `STORAGE_PROVIDER`. При `yandex_cloud` env-схема
+(superRefine) требует бакет и ключи сервис-аккаунта — fail-fast на старте.
+Ключи файлов префиксуются тенантом: `tenant-<tenantId>/<category>/<uuid>.<ext>` — изоляция
+на уровне путей; все изображения публичны на чтение, запись/удаление — только через
+сервис-аккаунт платформы (клиенты не имеют ключей облака).
+Арх-правило (`test/architecture/storage-boundary.spec.ts`): контроллеры НЕ импортируют
+`src/common/storage/**` — провайдер инжектится только в DI-сервисы.
+
 ## ID и время
 
 - Все id — uuid v4 (`defaultRandom()` в drizzle, `uuid` в SQL-миграциях).

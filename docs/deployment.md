@@ -73,6 +73,23 @@ npm run db:seed                          # идемпотентный демо-�
 | `SWAGGER_ENABLED` | пусто (auto) | **S11**: Swagger `/api/docs` — в production выключен, в dev/test включён; `true`/`false` — явно |
 | `TRUST_PROXY` | пусто (не задавать) | **S11**: Express trust proxy — число hops / `true` / `false`. Только за доверенным реверс-прокси (nginx/traefik): `TRUST_PROXY=1` при одном прокси. При прямом доступе НЕ задавать — X-Forwarded-For подделывается и IP-лимиты (throttler, login brute-force) обходятся. Кривое значение → fail-fast при старте |
 | `MIGRATIONS_DIR` | — | путь к SQL в Docker |
+| `STORAGE_PROVIDER` | local | провайдер хранилища файлов: `local` (диск `UPLOAD_DIR`, статика `/uploads`) или `yandex_cloud` (Яндекс.Облако Object Storage) |
+| `YANDEX_CLOUD_BUCKET` | — | бакет Object Storage; **обязателен** при `STORAGE_PROVIDER=yandex_cloud` (fail-fast env-схемой) |
+| `YANDEX_CLOUD_REGION` / `YANDEX_CLOUD_ENDPOINT` | ru-central1 / https://storage.yandexcloud.net | регион и эндпоинт Object Storage |
+| `YANDEX_CLOUD_ACCESS_KEY_ID` / `YANDEX_CLOUD_SECRET_ACCESS_KEY` | — | авторизованный ключ сервис-аккаунта `platform-storage-service` (роль `storage.editor`); **обязательны** при `yandex_cloud` |
+
+### Яндекс.Облако Object Storage (STORAGE_PROVIDER=yandex_cloud)
+
+Предусловки (консоль [console.yandex.cloud](https://console.yandex.cloud), корпоративный аккаунт платформы):
+
+1. Бакет `shawarma-platform-files` (регион `ru-central1`).
+2. Публичное чтение: политика бакета — анонимный пользователь, действие `Objects:GetObject`
+   (изображения раздаются без авторизации; запись — только сервис-аккаунт).
+3. Сервис-аккаунт `platform-storage-service` с ролью `storage.editor` на бакет.
+4. Авторизованный ключ сервис-аккаунта → `YANDEX_CLOUD_ACCESS_KEY_ID` / `YANDEX_CLOUD_SECRET_ACCESS_KEY`
+   (секреты НЕ коммитятся; в `.env` и CI-secrets).
+5. Индивидуальные аккаунты облака для тенантов НЕ создаются: все тенанты работают через
+   корпоративный аккаунт платформы, изоляция — префиксы ключей `tenant-<tenantId>/...`.
 
 ## Наблюдаемость
 
