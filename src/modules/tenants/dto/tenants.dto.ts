@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { emailField } from '../../../common/dto/email';
 import { paginationQuerySchema } from '../../../common/dto/pagination.dto';
 
 export const createTenantSchema = z.object({
@@ -6,7 +7,7 @@ export const createTenantSchema = z.object({
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/, 'Слаг: латиница, цифры, дефис (3–48 символов)'),
   plan: z.enum(['FREE', 'BASIC', 'BUSINESS', 'PREMIUM']).default('FREE'),
   ownerName: z.string().min(1).max(200).optional(),
-  ownerEmail: z.string().email().max(200).optional(),
+  ownerEmail: emailField.optional(),
   ownerPassword: z.string().min(8).max(200).optional(),
 });
 

@@ -216,6 +216,31 @@ alg-substitution), issuer/audience отсутствовали, а dev-секре
   main.ts-гейты (Swagger/trust proxy) в e2e не-bootstrapятся (спеки строят app
   вручную) — проверено юнит-логикой хелперов.
 
+## Нормализация email и флуд customer-register (S12, P2)
+
+- **Нормализация на DTO-слое**: `emailField`/`identifierField` (`common/dto/email.ts`) —
+  trim + lowercase для всех email-полей auth/tenant-DTO (login, register,
+  customer-register, otp-request/verify, profile-update, password-request
+  identifier, admin createTenant ownerEmail). Без этого «John@x.com» и «john@x.com» —
+  два разных строки при одном ящике: обход занятости email регистром, дробление
+  счётчиков rate-limit'ов, ложные 401 при входе.
+- **Регистронезависимый поиск**: `UsersRepository.findByEmail` сравнивает через
+  `lower()` — легаси-аккаунты в смешанном регистре остаются доступными (вход и
+  проверка занятости работают).
+- **Уникальность на БД**: partial unique index по `lower(email)`
+  (миграция `public/007_email_lower_unique.sql`) — закрывает гонку
+  «John@x» vs «john@x» при одновременной регистрации (колонный UNIQUE строки
+  с разным регистром не видит). Колонный UNIQUE из 000_init оставлен.
+- **Throttle customer-register**: 5/мин на IP (`@Throttle`) — массовая
+  регистрация аккаунтов (спам-флуд) закрыта; сообщения 409 («Email уже
+  зарегистрирован») не изменились.
+- Доказано: юнит `common/dto/email.spec.ts` + `modules/auth/dto/auth.dto.spec.ts`
+  (нормализация всех схем, сохранение 422-сообщений); e2e
+  `email-normalization.e2e-spec.ts` (T1 хранение lowercase, T2 занятость в другом
+  регистре → 409, T3/T4 вход в любом регистре — один аккаунт, T5 profile-update,
+  T6 6-я регистрация → 429). Фикстурные регистрации в avatar-upload/profile-update
+  e2e: сброс throttle-счётчиков между тестами (лимит 5/мин строгий).
+
 ## Смена и установка пароля (O2)
 
 - `POST /auth/password-change` — только парольные аккаунты: scrypt-verify текущего

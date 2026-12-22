@@ -16,7 +16,7 @@
  */
 import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
@@ -119,6 +119,19 @@ describe('PATCH /auth/me — редактирование профиля (B1, e2
 
   afterAll(async () => {
     await app?.close();
+  });
+
+  // S12: на customer-register строгий лимит 5/мин на IP — регистрации здесь
+  // ФИКСТУРЫ (по 1–2 на тест). Чистим throttle:* перед каждым тестом, чтобы
+  // фикстурные регистрации не упирались в лимит (образец setupFiles).
+  beforeEach(async () => {
+    const { redis } = await import('../../src/database/redis');
+    let cursor = '0';
+    do {
+      const [next, keys] = await redis.scan(cursor, 'MATCH', 'throttle:*', 'COUNT', 200);
+      cursor = next;
+      if (keys.length) await redis.del(keys);
+    } while (cursor !== '0');
   });
 
   it('T1: смена name у аккаунта С паролем — без currentPassword → 200', async () => {

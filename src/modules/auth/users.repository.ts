@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db, type Database } from '../../database/connection';
 import { users, type userRoleEnum } from '../../database/schema/public/users';
 import { passwordResetTokens } from '../../database/schema/public/password-reset-tokens';
@@ -29,7 +29,15 @@ export class UsersRepository {
   }
 
   async findByEmail(email: string): Promise<UserRow | null> {
-    const rows = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    // S12: регистронезависимый поиск — легаси-email могли записаться в любом
+    // регистре (нормализация trim+lowercase на DTO введена только с S12).
+    // Уникальность при этом гарантирует partial unique index по lower(email)
+    // (migrations/public/007_email_lower_unique.sql).
+    const rows = await db
+      .select()
+      .from(users)
+      .where(sql`lower(${users.email}) = ${email.toLowerCase()}`)
+      .limit(1);
     return rows[0] ?? null;
   }
 

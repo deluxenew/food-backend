@@ -242,6 +242,9 @@ export class AuthController {
   /** Регистрация клиента витрины паролем (email + телефон + пароль). */
   @Public()
   @Post('customer-register')
+  // S12: строгий IP-лимит — массовая регистрация аккаунтов (спам/флуд) закрыта;
+  // легитимная регистрация — 1–2 попытки, 5/мин с запасом.
+  @Throttle({ default: { limit: 5, ttl: 60 } })
   async customerRegister(
     @Body(zodPipe({ body: customerRegisterSchema })) dto: CustomerRegisterDto,
     @Req() req: Request,

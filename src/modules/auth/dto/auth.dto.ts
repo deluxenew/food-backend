@@ -1,14 +1,15 @@
 import { z } from 'zod';
+import { emailField, identifierField } from '../../../common/dto/email';
 
-/** Email ИЛИ телефон + пароль. */
+/** Email ИЛИ телефон + пароль. S12: email нормализуется (trim + lowercase). */
 export const loginSchema = z.object({
-  email: z.string().email().max(200).optional(),
+  email: emailField.optional(),
   phone: z.string().regex(/^\+?[0-9]{10,15}$/).optional(),
   password: z.string().min(1).max(200),
 }).refine((v) => v.email || v.phone, { message: 'Нужен email или phone' });
 
 export const registerSchema = z.object({
-  email: z.string().email().max(200),
+  email: emailField,
   password: z.string().min(8, 'Пароль минимум 8 символов').max(200),
   name: z.string().min(1).max(200),
   phone: z.string().regex(/^\+?[0-9]{10,15}$/).optional(),
@@ -39,7 +40,7 @@ export const refreshSchema = z
 export const customerSchema = z.object({
   name: z.string().min(1).max(200),
   phone: z.string().regex(/^\+?[0-9]{10,15}$/),
-  email: z.string().email().max(200).optional(),
+  email: emailField.optional(),
 });
 
 /**
@@ -48,14 +49,14 @@ export const customerSchema = z.object({
  */
 export const customerRegisterSchema = z.object({
   name: z.string().min(1).max(200),
-  email: z.string().email().max(200),
+  email: emailField,
   phone: z.string().regex(/^\+?[0-9]{10,15}$/),
   password: z.string().min(8, 'Пароль минимум 8 символов').max(200),
 });
 
-/** Запрос сброса пароля: email или телефон (определяется по «@»). */
+/** Запрос сброса пароля: email или телефон (определяется по «@»). S12: email-идентификатор lowercase. */
 export const passwordRequestSchema = z.object({
-  identifier: z.string().min(1, 'Укажите email или телефон').max(200),
+  identifier: identifierField('Укажите email или телефон'),
 });
 
 /** Сброс пароля по токену из письма. */
@@ -85,9 +86,9 @@ export const passwordSetSchema = z.object({
  * (привязанный Telegram, иначе email аккаунта).
  */
 export const otpRequestSchema = z.object({
-  identifier: z.string().min(1, 'Укажите телефон или email').max(200),
+  identifier: identifierField('Укажите телефон или email'),
   tenant: z.string().regex(/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/, 'tenant: slug точки').optional(),
-  email: z.string().email().max(200).optional(),
+  email: emailField.optional(),
 });
 
 /**
@@ -96,11 +97,11 @@ export const otpRequestSchema = z.object({
  * аккаунта email берётся исключительно из аккаунта.
  */
 export const otpVerifySchema = z.object({
-  identifier: z.string().min(1, 'Укажите телефон или email').max(200),
+  identifier: identifierField('Укажите телефон или email'),
   code: z.string().regex(/^\d{6}$/, 'Код — 6 цифр'),
   tenant: z.string().regex(/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/, 'tenant: slug точки').optional(),
   name: z.string().min(1).max(200).optional(),
-  email: z.string().email().max(200).optional(),
+  email: emailField.optional(),
 });
 
 /**
@@ -112,7 +113,7 @@ export const otpVerifySchema = z.object({
 export const profileUpdateSchema = z
   .object({
     name: z.string().min(1).max(200).optional(),
-    email: z.string().email().max(200).optional(),
+    email: emailField.optional(),
     phone: z.string().regex(/^\+?[0-9]{10,15}$/).optional(),
     currentPassword: z.string().min(1).max(200).optional(),
   })

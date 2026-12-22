@@ -145,13 +145,19 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | POST | `/auth/customer-entry` | public | **deprecated (R1.2b): `410 GONE`** — вход по знанию телефона закрыт; используйте OTP |
 | POST | `/auth/otp-request` | public | запрос OTP-кода входа: `{identifier, tenant?, email?}` → `201 {channel, expiresAt}` (код — только в mock/dev ответе); ≤3/мин на identifier. **S1:** `email` учитывается только если аккаунт по identifier НЕ найден (новый гость); у существующего аккаунта код уходит на его каналы (Telegram/его email), нет каналов → 422 |
 | POST | `/auth/otp-verify` | public | проверка кода: `{identifier, code, tenant?, name?, email?}` → токены CUSTOMER (refresh — cookie, **S3**); неверный → 401, истёк/использован → 422, лимит → 429. **S1:** `email` — подсказка identity только для нового гостя; у существующего аккаунта email берётся из аккаунта |
-| POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → токены CUSTOMER (refresh — cookie, **S3**) |
+| POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → токены CUSTOMER (refresh — cookie, **S3**). **S12**: IP-лимит 5/мин на роуте (6-я → `429 RATE_LIMITED`) |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → **201** нейтральное сообщение; письмо на почту аккаунта. **S4:** неизвестный identifier / аккаунт без почты — тихий no-op с ТЕМ ЖЕ ответом (нет перечисления аккаунтов), email в ответе не раскрывается |
 | POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма. **S4:** consume атомарный (claim) — конкурентный сброс одного токена: ровно один 201, второй 401 TOKEN_INVALID |
 | POST | `/auth/password-change` | auth (парольный аккаунт, любая роль) | `{currentPassword, newPassword}` (min 8) → **201** `{data:{user}}`; смена пароля, чужие refresh-семьи гасятся |
 | POST | `/auth/password-set` | auth (только passwordless-гость) | `{newPassword}` (min 8) → **201** `{data:{user}}`; апгрейд до парольного аккаунта (`hasPassword=true`) |
 
 Все POST-маршруты отвечают **201** (дефолт Nest) — включая logout (пустое тело) и refresh. `PATCH /auth/me` — **200**.
+
+**S12 — нормализация email**: во всех auth/tenant-DTO email проходит `trim().toLowerCase()`
+(`common/dto/email.ts`); email-идентификаторы (password-request, otp-request/verify) — тоже.
+Поиск по email регистронезависим (`UsersRepository.findByEmail` через `lower()`), уникальность
+гарантирована partial unique index по `lower(email)` (миграция 007). Занятость в любом регистре →
+`409 CONFLICT` (сообщения не изменились).
 
 ### Профиль — `PATCH /auth/me` (B1)
 
