@@ -15,6 +15,11 @@ import { MailService } from '../../common/mail/mail.service';
 import { TelegramService } from '../notifications/telegram.service';
 import { AuthService } from './auth.service';
 import { UsersRepository } from './users.repository';
+import {
+  clearOtpVerifyFailures,
+  isOtpVerifyLimited,
+  registerOtpVerifyFailure,
+} from './otp-verify-limit';
 import type { TokenMeta } from './tokens.service';
 import type { TokenPairResponse } from './dto/auth.dto';
 import {
@@ -131,6 +136,12 @@ export class OtpService {
       throw new AppError(ErrorCode.VALIDATION_ERROR, 'Нужен tenant (slug точки)');
     }
     const { key, isEmail } = normalizeOtpIdentifier(identifierRaw);
+    // S13: агрегированный лимит на identifier (15 неудач/час) — проверка ДО
+    // чтения кода: новый код не сбрасывает защиту (иначе 3 запросов/мин ×
+    // 5 попыток на код = до 900 проверок/час на один identifier).
+    if (await isOtpVerifyLimited(key)) {
+      throw new AppError(ErrorCode.RATE_LIMITED, 'Слишком много неудачных проверок кода — попробуйте позже');
+    }
     const [row] = await db
       .select()
       .from(otpCodes)
@@ -145,6 +156,8 @@ export class OtpService {
     }
 
     if (!verifyOtpHash(code, row.codeSalt, row.codeHash)) {
+      // S13: неудача считается агрегированно на identifier (помимо per-code).
+      await registerOtpVerifyFailure(key);
       const [updated] = await db
         .update(otpCodes)
         .set({ attempts: sql`${otpCodes.attempts} + 1` })
@@ -165,6 +178,9 @@ export class OtpService {
     if (consumed.length === 0) {
       throw new AppError(ErrorCode.VALIDATION_ERROR, 'Код уже использован');
     }
+
+    // S13: успешная проверка — агрегированный счётчик неудач сбрасывается.
+    await clearOtpVerifyFailures(key);
 
     // Идентичность: телефон — нормализованный key. S1: email существующего
     // аккаунта берётся ТОЛЬКО из аккаунта (подсказка запроса игнорируется —

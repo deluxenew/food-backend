@@ -13,7 +13,7 @@ async function resetRateLimits(): Promise<void> {
   const url = process.env.REDIS_URL ?? 'redis://localhost:6379';
   const redis = new Redis(url, { maxRetriesPerRequest: 2, retryStrategy: () => null });
   try {
-    for (const pattern of ['throttle:*', 'login:bruteforce:*']) {
+    for (const pattern of ['throttle:*', 'login:bruteforce:*', 'otp:verify-fail:*']) {
       let cursor = '0';
       do {
         const [next, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
