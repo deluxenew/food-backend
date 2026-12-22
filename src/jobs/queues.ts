@@ -5,6 +5,7 @@ export const NOTIFICATIONS_QUEUE = 'notifications';
 export const AGGREGATION_QUEUE = 'aggregation';
 export const CLEANUP_QUEUE = 'cleanup';
 export const FILE_CLEANUP_QUEUE = 'file-cleanup';
+export const BILLING_MONITOR_QUEUE = 'billing-monitor';
 
 const connection = { url: configuration().REDIS_URL };
 
@@ -72,11 +73,33 @@ export const fileCleanupQueue = new Queue(FILE_CLEANUP_QUEUE, {
   },
 });
 
+/**
+ * Очередь мониторинга баланса Яндекс.Облака (фаза 5): repeat-джоба 09:00
+ * ежедневно. Баланс < 500 ₽ → telegram-алерт привязанным SUPER_ADMIN.
+ * Repeat-джоба ставится JobsModule только при заданном
+ * YANDEX_CLOUD_BILLING_TOKEN (без токена проверка всегда вернула бы null).
+ */
+export const billingMonitorQueue = new Queue(BILLING_MONITOR_QUEUE, {
+  connection,
+  defaultJobOptions: {
+    attempts: 2,
+    backoff: { type: 'fixed', delay: 30000 },
+    removeOnComplete: 30,
+    removeOnFail: 30,
+  },
+});
+
+/** Repeatable-джоба мониторинга биллинга: 09:00 ежедневно. */
+export async function scheduleBillingMonitor(): Promise<void> {
+  await billingMonitorQueue.add('billing-check', {}, { repeat: { pattern: '0 9 * * *' }, jobId: 'daily-billing-monitor' });
+}
+
 export async function closeQueues(): Promise<void> {
   await Promise.allSettled([
     notificationsQueue.close(),
     aggregationQueue.close(),
     cleanupQueue.close(),
     fileCleanupQueue.close(),
+    billingMonitorQueue.close(),
   ]);
 }

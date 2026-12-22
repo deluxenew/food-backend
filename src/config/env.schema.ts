@@ -71,6 +71,9 @@ const envSchemaBase = z.object({
   /** Ключ сервис-аккаунта platform-storage-service (роль storage.editor). */
   YANDEX_CLOUD_ACCESS_KEY_ID: z.string().optional(),
   YANDEX_CLOUD_SECRET_ACCESS_KEY: z.string().optional(),
+  /** Фаза 5: токен сервис-аккаунта с ролью billing.viewer — мониторинг баланса
+   *  Billing API (cron 09:00). Не задан → ежедневная проверка пропускается. */
+  YANDEX_CLOUD_BILLING_TOKEN: z.string().optional(),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   METRICS_ENABLED: z
     .string()

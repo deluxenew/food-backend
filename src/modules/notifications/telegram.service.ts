@@ -113,6 +113,81 @@ export class TelegramService {
   }
 
   /**
+   * Фаза 5: платформенный алерт (например, низкий баланс облачного биллинга)
+   * — всем привязанным SUPER_ADMIN. notification_log НЕ пишется: tenantId
+   * колонка NOT NULL (FK на тенантов), платформенным алертам тенанта нет.
+   * Идемпотентность обеспечивает расписание repeat-джобы (не чаще раза в день).
+   * Возвращает число отправленных; ошибки канала — warn в лог (алерт не критичен).
+   */
+  async sendPlatformAlert(text: string): Promise<number> {
+    const admins = await db
+      .select({ id: users.id, telegramChatId: users.telegramChatId })
+      .from(users)
+      .where(and(eq(users.role, 'SUPER_ADMIN'), eq(users.isActive, true), isNotNull(users.telegramChatId)));
+    let sent = 0;
+    for (const admin of admins) {
+      if (!admin.telegramChatId) continue;
+      try {
+        await this.transport.send(admin.telegramChatId, text);
+        sent += 1;
+      } catch (err) {
+        this.logger.warn(`Telegram platform alert failed (user ${admin.id}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (admins.length === 0) {
+      this.logger.warn('Платформенный алерт: ни один SUPER_ADMIN не привязан к Telegram');
+    }
+    return sent;
+  }
+
+  /**
+   * Фаза 5: outbox-процессор storage.quota_warning → TENANT_OWNER тенанта
+   * (привязанный telegram). Идемпотентность — notification_log
+   * (eventId, TELEGRAM, userId): SENT пропускаем, FAILED повторяем при редрайве.
+   */
+  async notifyStorageQuotaWarning(input: {
+    eventId: string;
+    tenantId: string;
+    payload: Record<string, unknown>;
+  }): Promise<{ sent: number; skipped: boolean }> {
+    const owners = await db
+      .select({ id: users.id, telegramChatId: users.telegramChatId })
+      .from(users)
+      .where(
+        and(
+          eq(users.tenantId, input.tenantId),
+          eq(users.role, 'TENANT_OWNER'),
+          eq(users.isActive, true),
+          isNotNull(users.telegramChatId),
+        ),
+      );
+    const recipients: Recipient[] = [];
+    for (const owner of owners) {
+      if (owner.telegramChatId) recipients.push({ userId: owner.id, chatId: owner.telegramChatId });
+    }
+    if (recipients.length === 0) return { sent: 0, skipped: true };
+
+    const percent = typeof input.payload.percent === 'number' ? input.payload.percent : 90;
+    const usedMb = typeof input.payload.usedBytes === 'number' ? Math.round(input.payload.usedBytes / (1024 * 1024)) : 0;
+    const maxMb = typeof input.payload.maxBytes === 'number' ? Math.round(input.payload.maxBytes / (1024 * 1024)) : 0;
+    const text = `Хранилище точки заполнено на ${percent}% (${usedMb} МБ из ${maxMb} МБ). Удалите лишние файлы или расширьте лимит.`;
+
+    let failures = 0;
+    for (const recipient of recipients) {
+      const outcome = await this.sendToRecipient(
+        { eventType: 'storage.quota_warning', eventId: input.eventId, tenantId: input.tenantId },
+        recipient,
+        text,
+      );
+      if (outcome === 'failed') failures += 1;
+    }
+    if (failures > 0) {
+      throw new Error(`Telegram: не отправлено ${failures} из ${recipients.length} (event ${input.eventId})`);
+    }
+    return { sent: recipients.length, skipped: false };
+  }
+
+  /**
    * /start из бота: проверить подпись/TTL и одноразовость (атомарный consume),
    * затем сохранить chatId пользователю из payload.
    */

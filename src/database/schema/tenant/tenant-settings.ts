@@ -22,5 +22,7 @@ export const tenantSettings = pgTable('tenant_settings', {
   cancelSettings: jsonb('cancel_settings').notNull().default({ cancelWindowMin: 5 }),
   /** R2.1a: {"enabled":true,"earnPercent":5,"maxRedeemPercent":50} — баллы лояльности. */
   loyaltySettings: jsonb('loyalty_settings').notNull().default({ enabled: true, earnPercent: 5, maxRedeemPercent: 50 }),
+  /** Фаза 5: квота хранилища (байты) — суммарный размер живых файлов тенанта. */
+  maxStorageBytes: bigint('max_storage_bytes', { mode: 'number' }).notNull().default(1024 * 1024 * 1024),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });

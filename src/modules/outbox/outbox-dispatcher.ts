@@ -49,7 +49,9 @@ interface QueuePosition {
  *  - /client (комната order:{orderId}) — только проекции whitelist-полей
  *    заказов, на которые сокет подписан (order:subscribe + proof владения);
  *    queue.updated раскладывается fan-out'ом → order:queue_position;
- *  - /platform (комната platform) — глобальные события (tenantId IS NULL).
+ *  - /platform (комната platform) — глобальные события (tenantId IS NULL);
+ *  - telegram: order.* → владельцы/клиент/курьер; storage.quota_warning →
+ *    владельцы тенанта (фаза 5: квота хранилища ≥ 90%).
  *
  * Уведомления ставятся в BullMQ с jobId evt-{id} (дедупликация; ':' в jobId BullMQ запрещает).
  * Маркировка dispatchedAt — после успешной обработки (at-least-once).
@@ -207,6 +209,17 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
     if (this.telegram && row.tenantId && (row.eventType === 'order.created' || row.eventType === 'order.status_changed')) {
       await this.telegram.handleOrderEvent({
         eventType: row.eventType,
+        eventId: String(row.id),
+        tenantId: row.tenantId,
+        payload,
+      });
+    }
+
+    // Фаза 5: storage.quota_warning → telegram-предупреждение владельцам тенанта
+    // (пересечение 90% квоты хранилища). Ошибка → break-on-error (повтор драйна);
+    // идемпотентность отправки — notification_log(eventId, TELEGRAM, userId).
+    if (this.telegram && row.tenantId && row.eventType === 'storage.quota_warning') {
+      await this.telegram.notifyStorageQuotaWarning({
         eventId: String(row.id),
         tenantId: row.tenantId,
         payload,

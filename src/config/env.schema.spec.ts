@@ -138,3 +138,26 @@ describe('validateEnv (хранилище: STORAGE_PROVIDER)', () => {
     expect(env.YANDEX_CLOUD_BUCKET).toBe('shawarma-platform-files');
   });
 });
+
+describe('validateEnv (фаза 5: YANDEX_CLOUD_BILLING_TOKEN)', () => {
+  it('токен не задан → undefined (монитор биллинга пропускается, схема валидна)', () => {
+    const env = validateEnv({ ...BASE });
+    expect(env.YANDEX_CLOUD_BILLING_TOKEN).toBeUndefined();
+  });
+
+  it('токен задан при local-провайдере → проходит как есть (не обязателен)', () => {
+    const env = validateEnv({ ...BASE, YANDEX_CLOUD_BILLING_TOKEN: 'billing-viewer-token' });
+    expect(env.YANDEX_CLOUD_BILLING_TOKEN).toBe('billing-viewer-token');
+  });
+
+  it('yandex_cloud без billing-токена → валидна (токен НЕ в списке обязательных superRefine)', () => {
+    const env = validateEnv({
+      ...BASE,
+      STORAGE_PROVIDER: 'yandex_cloud',
+      YANDEX_CLOUD_BUCKET: 'b',
+      YANDEX_CLOUD_ACCESS_KEY_ID: 'ak',
+      YANDEX_CLOUD_SECRET_ACCESS_KEY: 'sk',
+    });
+    expect(env.YANDEX_CLOUD_BILLING_TOKEN).toBeUndefined();
+  });
+});

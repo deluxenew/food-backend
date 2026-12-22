@@ -24,6 +24,8 @@ export interface SettingsResponse {
   currency: string;
   timezone: string;
   acceptsOrders: boolean;
+  /** Фаза 5: квота хранилища тенанта (байты) — только чтение (PATCH не принимает). */
+  maxStorageBytes: number;
 }
 
 /** Статистика заказов точки за последние 30 дней (исключая отменённые). */
@@ -105,5 +107,6 @@ function toSettingsResponse(settings: typeof tenantSettings.$inferSelect): Setti
     currency: settings.currency,
     timezone: settings.timezone,
     acceptsOrders: settings.acceptsOrders,
+    maxStorageBytes: settings.maxStorageBytes,
   };
 }

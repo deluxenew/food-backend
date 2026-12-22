@@ -2,9 +2,11 @@
  * Юнит: FilesService — провайдер хранилища — in-memory fake, withTenantTx
  * замокан fake-tx (цепочки insert/select/update записывают вызовы).
  * Покрытие: upload (ключ tenant-<tid>/<category>/<uuid>.<ext>, запись реестра,
- * валидация assertImageFile до обращения к хранилищу), list (фильтр категории),
- * getById (404), getUsage (сумма/счётчик), softDelete (404; update + outbox
- * file.deleted с ключом в payload).
+ * валидация assertImageFile до обращения к хранилищу, квота фаза 5:
+ * STORAGE_QUOTA_EXCEEDED + удаление сироты из провайдера, outbox
+ * storage.quota_warning при пересечении 90%, лимит 0 = отключён),
+ * list (фильтр категории), getById (404), getUsage (сумма/счётчик),
+ * softDelete (404; update + outbox file.deleted с ключом в payload).
  */
 import { describe, expect, it, vi } from 'vitest';
 
@@ -19,6 +21,10 @@ const mocks = vi.hoisted(() => ({
   inserted: [] as Array<Record<string, unknown>>,
   /** Строки, которые fake-select вернёт (настраивается тестом). */
   selectRows: [] as Array<Record<string, unknown>>,
+  /** Погово-вызовные ответы fake-select (квота-тесты: settings → usage). */
+  selectResponses: [] as Array<Array<Record<string, unknown>>>,
+  /** Индекс текущего вызова select (при настроенных selectResponses). */
+  selectCall: 0,
   /** Строки, которые fake-update вернёт из returning(). */
   updateRows: [] as Array<Record<string, unknown>>,
 }));
@@ -32,6 +38,15 @@ vi.mock('../../database/with-tenant-tx', () => ({
 }));
 
 function makeFakeTx(): unknown {
+  /** Ответ select: по вызовам (selectResponses), иначе общий selectRows. */
+  const nextRows = (): Array<Record<string, unknown>> => {
+    if (mocks.selectResponses.length > 0) {
+      const rows = mocks.selectResponses[mocks.selectCall] ?? [];
+      mocks.selectCall += 1;
+      return rows;
+    }
+    return mocks.selectRows;
+  };
   return {
     insert: (_table: unknown) => ({
       values: (values: Record<string, unknown>) => {
@@ -47,8 +62,10 @@ function makeFakeTx(): unknown {
     select: (_fields?: unknown) => ({
       from: (_table: unknown) => ({
         where: (_cond: unknown) => ({
-          orderBy: (_expr: unknown) => ({ limit: async () => mocks.selectRows }),
-          limit: async () => mocks.selectRows,
+          orderBy: (_expr: unknown) => ({ limit: async () => nextRows() }),
+          limit: async () => nextRows(),
+          // Фаза 5: блокировка строки настроек при загрузке (FOR UPDATE).
+          for: (_power: unknown) => ({ limit: async () => nextRows() }),
         }),
       }),
     }),
@@ -105,6 +122,8 @@ function reset(): void {
   mocks.txCalls.length = 0;
   mocks.inserted.length = 0;
   mocks.selectRows.length = 0;
+  mocks.selectResponses.length = 0;
+  mocks.selectCall = 0;
   mocks.updateRows.length = 0;
 }
 
@@ -230,5 +249,74 @@ describe('FilesService', () => {
       tenantId: 't-1',
       payload: { key: 'tenant-t-1/menu/a.png', tenantId: 't-1' },
     });
+  });
+
+  // Фаза 5: квота хранилища (tenant_settings.max_storage_bytes).
+  it('upload: превышение квоты → STORAGE_QUOTA_EXCEEDED {usedBytes, maxBytes, attemptedBytes}; сирота удаляется из провайдера', async () => {
+    reset();
+    // settings (FOR UPDATE) → usage: 90 байт из 100; файл больше 10 байт → превышение.
+    mocks.selectResponses = [[{ maxStorageBytes: 100 }], [{ usedBytes: '90' }]];
+    const service = makeService();
+    await expect(
+      service.upload('t-1', 'menu', { buffer: TINY_PNG, mimetype: 'image/png', size: TINY_PNG.length }, 'photo.png'),
+    ).rejects.toMatchObject({
+      code: ErrorCode.STORAGE_QUOTA_EXCEEDED,
+      details: { usedBytes: 90, maxBytes: 100, attemptedBytes: TINY_PNG.length },
+    });
+    // Объект загружен ДО проверки квоты — на провале транзакции удалён (без сирот).
+    expect(mocks.objects.size).toBe(0);
+    // В реестр ничего не записано (insert не состоялся).
+    expect(mocks.inserted).toHaveLength(0);
+  });
+
+  it('upload: пересечение 90% квоты (снизу вверх) → outbox storage.quota_warning в той же транзакции', async () => {
+    reset();
+    // 850 из 1000 (85% < 90%); файл ~70 байт → ≥ 90% — переход порога вверх.
+    mocks.selectResponses = [[{ maxStorageBytes: 1000 }], [{ usedBytes: '850' }]];
+    const service = makeService();
+    const record = await service.upload('t-1', 'menu', { buffer: TINY_PNG, mimetype: 'image/png', size: TINY_PNG.length }, 'photo.png');
+    expect(record.id).toBe('file-1');
+    // Два insert в одной транзакции: реестр files + outbox-предупреждение.
+    expect(mocks.inserted).toHaveLength(2);
+    expect(mocks.inserted[0]).toMatchObject({ category: 'menu', sizeBytes: TINY_PNG.length });
+    expect(mocks.inserted[1]).toMatchObject({
+      eventType: 'storage.quota_warning',
+      aggregateType: 'storage',
+      aggregateId: 't-1',
+      tenantId: 't-1',
+    });
+    const payload = mocks.inserted[1]?.payload as { usedBytes: number; maxBytes: number; percent: number };
+    expect(payload.usedBytes).toBe(850 + TINY_PNG.length);
+    expect(payload.maxBytes).toBe(1000);
+    expect(payload.percent).toBe(Math.floor(((850 + TINY_PNG.length) / 1000) * 100));
+  });
+
+  it('upload: предупреждение НЕ дублируется (уже ≥90% до загрузки, лимит не исчерпан)', async () => {
+    reset();
+    // 1900 из 2000 (95% — уже выше порога); файл проходит по лимиту, перехода нет.
+    mocks.selectResponses = [[{ maxStorageBytes: 2000 }], [{ usedBytes: '1900' }]];
+    const service = makeService();
+    await service.upload('t-1', 'menu', { buffer: TINY_PNG, mimetype: 'image/png', size: TINY_PNG.length });
+    // Только insert реестра; outbox-предупреждения нет.
+    expect(mocks.inserted).toHaveLength(1);
+    expect(mocks.inserted[0]).not.toHaveProperty('eventType');
+  });
+
+  it('upload: maxStorageBytes = 0 → квота отключена (загрузка проходит при любом usage)', async () => {
+    reset();
+    mocks.selectResponses = [[{ maxStorageBytes: 0 }], [{ usedBytes: '9999999999' }]];
+    const service = makeService();
+    const record = await service.upload('t-1', 'other', { buffer: TINY_PNG, mimetype: 'image/png', size: TINY_PNG.length });
+    expect(record.id).toBe('file-1');
+    // Лимит отключён → предупреждение 90% не пишется.
+    expect(mocks.inserted).toHaveLength(1);
+  });
+
+  it('upload: строка настроек отсутствует → дефолтная квота 1 ГиБ (загрузка проходит)', async () => {
+    reset();
+    mocks.selectResponses = [[], [{ usedBytes: '0' }]];
+    const service = makeService();
+    const record = await service.upload('t-1', 'menu', { buffer: TINY_PNG, mimetype: 'image/png', size: TINY_PNG.length });
+    expect(record.id).toBe('file-1');
   });
 });

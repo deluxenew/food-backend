@@ -8,8 +8,14 @@ import { STORAGE_PROVIDER } from '../../common/storage/storage.module';
 import type { StorageProvider } from '../../common/storage/storage-provider';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { files, type FILE_CATEGORIES } from '../../database/schema/tenant/files';
+import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import type { FileCategoryDto } from './dto/files.dto';
+
+/** Квота хранилища по умолчанию — 1 ГиБ (миграция 012, колонка max_storage_bytes). */
+export const DEFAULT_MAX_STORAGE_BYTES = 1024 * 1024 * 1024;
+/** Порог предупреждения о заполнении хранилища (0.9 = 90%). */
+export const QUOTA_WARN_FRACTION = 0.9;
 
 /** Запись реестра файла — то, что отдаётся API (key провайдера НЕ наружу). */
 export interface FileRecord {
@@ -55,7 +61,16 @@ function toRecord(row: FileRow): FileRecord {
 export class FilesService {
   constructor(@Inject(STORAGE_PROVIDER) private readonly storage: StorageProvider) {}
 
-  /** Загрузка: валидация → storage.upload → insert в реестр (одна транзакция). */
+  /**
+   * Загрузка: валидация → storage.upload → квота+insert в реестр (транзакция).
+   *
+   * Квота (фаза 5): строка tenant_settings блокируется (FOR UPDATE) — проверки
+   * квоты параллельных загрузок одного тенанта сериализованы; used + размер
+   * файла > max_storage_bytes → 422 STORAGE_QUOTA_EXCEEDED {usedBytes, maxBytes}.
+   * При любом провале транзакции объект удаляется из провайдера (без сирот).
+   * Пересечение порога 90% (снизу вверх) → outbox storage.quota_warning
+   * (telegram-уведомление владельцам тенанта, диспетчер).
+   */
   async upload(
     tenantId: string,
     category: FileCategoryDto,
@@ -66,21 +81,65 @@ export class FilesService {
     const key = `tenant-${tenantId}/${category}/${randomUUID()}.${ext}`;
     const url = await this.storage.upload(validated.buffer, key, validated.mimetype);
 
-    return withTenantTx(tenantId, async (tx) => {
-      const [row] = await tx
-        .insert(files)
-        .values({
-          tenantId,
-          category,
-          key,
-          originalName: originalName?.slice(0, 255) ?? null,
-          contentType: validated.mimetype,
-          sizeBytes: validated.size,
-          url,
-        })
-        .returning();
-      return toRecord(row!);
-    });
+    try {
+      return await withTenantTx(tenantId, async (tx) => {
+        // Квота: lock строки настроек тенанта (сериализация параллельных загрузок).
+        const [settings] = await tx
+          .select({ maxStorageBytes: tenantSettings.maxStorageBytes })
+          .from(tenantSettings)
+          .where(eq(tenantSettings.tenantId, tenantId))
+          .for('update')
+          .limit(1);
+        const maxBytes = settings?.maxStorageBytes ?? DEFAULT_MAX_STORAGE_BYTES;
+
+        // SUM(bigint) → ::bigint: pg отдаёт string (без ::int — переполнение
+        // при квоте > 2 ГиБ); Number() нормализует для арифметики квоты.
+        const [usage] = await tx
+          .select({ usedBytes: sql<string>`COALESCE(SUM(${files.sizeBytes}), 0)::bigint` })
+          .from(files)
+          .where(and(eq(files.tenantId, tenantId), isNull(files.deletedAt)))
+          .limit(1);
+        const usedBytes = Number(usage?.usedBytes ?? 0);
+
+        if (maxBytes > 0 && usedBytes + validated.size > maxBytes) {
+          throw new AppError(
+            ErrorCode.STORAGE_QUOTA_EXCEEDED,
+            'Превышен лимит хранилища тенанта',
+            { usedBytes, maxBytes, attemptedBytes: validated.size },
+          );
+        }
+
+        const [row] = await tx
+          .insert(files)
+          .values({
+            tenantId,
+            category,
+            key,
+            originalName: originalName?.slice(0, 255) ?? null,
+            contentType: validated.mimetype,
+            sizeBytes: validated.size,
+            url,
+          })
+          .returning();
+
+        // Пересечение 90% квоты (снизу вверх) — одно предупреждение на переход.
+        const newUsed = usedBytes + validated.size;
+        if (maxBytes > 0 && usedBytes < QUOTA_WARN_FRACTION * maxBytes && newUsed >= QUOTA_WARN_FRACTION * maxBytes) {
+          await writeOutboxEvent(tx, {
+            eventType: 'storage.quota_warning',
+            aggregateType: 'storage',
+            aggregateId: tenantId,
+            tenantId,
+            payload: { v: 1, tenantId, usedBytes: newUsed, maxBytes, percent: Math.floor((newUsed / maxBytes) * 100) },
+          });
+        }
+        return toRecord(row!);
+      });
+    } catch (err) {
+      // Квота/инфраструктура: объект уже в провайдере — убираем, чтобы не плодить сироты.
+      await this.storage.delete(key).catch(() => undefined);
+      throw err;
+    }
   }
 
   /** Список живых файлов тенанта (опциональный фильтр категории), новые первыми. */

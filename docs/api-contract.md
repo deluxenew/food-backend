@@ -483,8 +483,12 @@ orders/queueItems (deadlock-free порядок локов).
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
 | GET | `/tenant/info` | **public** | публичная инфа о точке для витрины: имя/статус/план/телефон + настройки (logo, colors, hours, зона, тарифы) |
-| GET | `/tenant/settings` | auth (участник) | настройки точки |
+| GET | `/tenant/settings` | auth (участник) | настройки точки (в т.ч. `maxStorageBytes` — квота хранилища, фаза 5) |
 | PATCH | `/tenant/settings` | TENANT_OWNER, MANAGER | патч настроек (логотип, часы, зона, тарифы) |
+
+`maxStorageBytes` (число байт, дефолт 1 ГиБ, `0` = безлиммит) присутствует
+в ответе настроек, но **read-only**: `settingsPatchSchema` его не принимает
+(PATCH не меняет квоту; см. «Квота хранилища» в разделе файлов).
 
 `workingHours` — jsonb; контракт чтения/проверки часов — **массив окон**
 `[{ "day": "mon", "open": "10:00", "close": "23:00" }, ...]` (день mon..sun, 'HH:MM',
@@ -511,6 +515,17 @@ Storage). Ключ в провайдере — `tenant-<tenantId>/<category>/<uu
 Валидация загрузки — общий `assertImageFile`: jpeg/png/webp (magic bytes), ≤5 МБ
 (413 FILE_TOO_LARGE / 415 FILE_TYPE_INVALID / 422 без файла или кривой категории).
 Файлы публичны на чтение (local: `/uploads/<key>`; YC: `<endpoint>/<bucket>/<key>`).
+
+**Квота хранилища (фаза 5).** У тенанта `tenant_settings.max_storage_bytes`
+(миграция 012, дефолт 1 ГиБ = 1073741824; `0` = безлиммит). Проверка в
+`upload`: строка настроек берётся `FOR UPDATE` (параллельные загрузки
+сериализуются), сумма живых файлов + новый файл > лимит →
+**422 STORAGE_QUOTA_EXCEEDED** `{ details: { usedBytes, maxBytes, attemptedBytes } }`;
+объект, уже загруженный в провайдера, удаляется (без сирот). При переходе
+`usedBytes/maxBytes ≥ 90%` (снизу вверх, в той же транзакции) пишется outbox
+`storage.quota_warning` → telegram-предупреждение владельцам тенанта
+(идемпотентно по eventId через notification_log). `maxStorageBytes` в
+`GET/PATCH /tenant/settings` — только чтение (PATCH не принимает квоту).
 
 ### Аналитика
 

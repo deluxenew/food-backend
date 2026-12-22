@@ -77,6 +77,7 @@ npm run db:seed                          # идемпотентный демо-�
 | `YANDEX_CLOUD_BUCKET` | — | бакет Object Storage; **обязателен** при `STORAGE_PROVIDER=yandex_cloud` (fail-fast env-схемой) |
 | `YANDEX_CLOUD_REGION` / `YANDEX_CLOUD_ENDPOINT` | ru-central1 / https://storage.yandexcloud.net | регион и эндпоинт Object Storage |
 | `YANDEX_CLOUD_ACCESS_KEY_ID` / `YANDEX_CLOUD_SECRET_ACCESS_KEY` | — | авторизованный ключ сервис-аккаунта `platform-storage-service` (роль `storage.editor`); **обязательны** при `yandex_cloud` |
+| `YANDEX_CLOUD_BILLING_TOKEN` | — (монитор выключен) | фаза 5: токен сервис-аккаунта с ролью `billing.viewer` — ежедневный мониторинг баланса Billing API (cron 09:00). Не задан → проверка пропускается |
 
 ### Яндекс.Облако Object Storage (STORAGE_PROVIDER=yandex_cloud)
 
@@ -90,6 +91,25 @@ npm run db:seed                          # идемпотентный демо-�
    (секреты НЕ коммитятся; в `.env` и CI-secrets).
 5. Индивидуальные аккаунты облака для тенантов НЕ создаются: все тенанты работают через
    корпоративный аккаунт платформы, изоляция — префиксы ключей `tenant-<tenantId>/...`.
+
+### Мониторинг баланса и квота хранилища (фаза 5)
+
+- **Баланс облака (платформа).** При заданном `YANDEX_CLOUD_BILLING_TOKEN`
+  JobsModule поднимает очередь `billing-monitor`: repeat-джоба **09:00 ежедневно**
+  читает `GET https://billing.api.cloud.yandex.net/billing/v1/billingAccounts`
+  (Bearer-токен сервис-аккаунта с ролью `billing.viewer`, timeout 10с) и при
+  суммарном балансе **< 500 ₽** шлёт telegram-алерт привязанным SUPER_ADMIN
+  (прямая отправка, без строки notification_log: у платформы нет тенанта).
+  Баланс недоступен/не разобран → только warn-лог, БЕЗ алерта и БЕЗ retry
+  («нет данных» ≠ «баланс 0»). Без токена джоба не ставится — мониторинг выключен.
+  Автосписания/авто-пополнения НЕТ — только оповещение владельца.
+- **Квота тенанта.** `tenant_settings.max_storage_bytes` (миграция 012,
+  дефолт 1 ГиБ, `0` = безлиммит). `POST /tenant/files/upload` проверяет квоту
+  (строка настроек `FOR UPDATE`): превышение → 422 `STORAGE_QUOTA_EXCEEDED`
+  `{usedBytes, maxBytes, attemptedBytes}`, загруженный объект удаляется.
+  Пересечение 90% (снизу вверх) → outbox `storage.quota_warning` →
+  telegram-предупреждение владельцам тенанта (идемпотентно по eventId).
+  Квота read-only в API (PATCH `/tenant/settings` её не принимает).
 
 ### Миграция legacy-файлов (`npm run migrate:files`)
 

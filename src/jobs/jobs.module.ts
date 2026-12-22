@@ -2,19 +2,24 @@ import { Inject, Module, OnApplicationBootstrap } from '@nestjs/common';
 import { Worker } from 'bullmq';
 import { NotificationsModule } from '../modules/notifications/notifications.module';
 import { NotificationsService } from '../modules/notifications/notifications.service';
+import { TelegramService } from '../modules/notifications/telegram.service';
 import { AnalyticsModule } from '../modules/analytics/analytics.module';
 import { AnalyticsService } from '../modules/analytics/analytics.service';
 import { StorageModule, STORAGE_PROVIDER } from '../common/storage/storage.module';
 import type { StorageProvider } from '../common/storage/storage-provider';
+import { configuration } from '../config/configuration';
 import { createNotificationsWorker } from './processors/notifications.processor';
 import { createAggregationWorker } from './processors/aggregation.processor';
 import { createCleanupWorker } from './processors/cleanup.processor';
 import { createFileCleanupWorker } from './processors/file-cleanup.processor';
-import { scheduleNightlyAggregation, scheduleCleanup, closeQueues } from './queues';
+import { createBillingMonitorWorker } from './processors/billing.processor';
+import { createYandexBillingClient } from './yandex-billing';
+import { scheduleNightlyAggregation, scheduleCleanup, scheduleBillingMonitor, closeQueues } from './queues';
 
 /**
  * JobsModule: воркеры BullMQ + repeatable-джобы (агрегация 03:00, очистка 04:30,
- * file-cleanup — физическое удаление объектов хранилища по outbox file.deleted).
+ * file-cleanup — физическое удаление объектов хранилища по outbox file.deleted,
+ * billing-monitor 09:00 — баланс Яндекс.Облака < 500 ₽ → telegram SUPER_ADMIN).
  * Используется и в API-процессе (worker.ts), и в едином процессе.
  */
 @Module({
@@ -26,6 +31,7 @@ export class JobsModule implements OnApplicationBootstrap {
   constructor(
     private readonly notifications: NotificationsService,
     private readonly analytics: AnalyticsService,
+    private readonly telegram: TelegramService,
     @Inject(STORAGE_PROVIDER) private readonly storage: StorageProvider,
   ) {}
 
@@ -36,6 +42,19 @@ export class JobsModule implements OnApplicationBootstrap {
     this.workers.push(createFileCleanupWorker(this.storage));
     await scheduleNightlyAggregation();
     await scheduleCleanup();
+    // Фаза 5: мониторинг баланса Яндекс.Облака — repeat-джоба ставится только
+    // при заданном YANDEX_CLOUD_BILLING_TOKEN: без токена проверка всегда
+    // вернула бы null (пустая джоба не нужна).
+    if (configuration().YANDEX_CLOUD_BILLING_TOKEN) {
+      const billing = createYandexBillingClient();
+      this.workers.push(
+        createBillingMonitorWorker({
+          fetchBalanceRub: () => billing.fetchBalanceRub(),
+          sendAlert: (text) => this.telegram.sendPlatformAlert(text),
+        }),
+      );
+      await scheduleBillingMonitor();
+    }
   }
 
   async onApplicationShutdown(): Promise<void> {

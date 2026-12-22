@@ -71,11 +71,18 @@ function makeGateways(): {
   };
 }
 
-function buildDispatcher(gateways: ReturnType<typeof makeGateways>): OutboxDispatcher {
+/** Telegram-стаб для тестов маршрутизации квота-события (структурный тип). */
+interface TelegramStub {
+  handleOrderEvent: ReturnType<typeof vi.fn>;
+  notifyStorageQuotaWarning: ReturnType<typeof vi.fn>;
+}
+
+function buildDispatcher(gateways: ReturnType<typeof makeGateways>, telegram?: TelegramStub): OutboxDispatcher {
   return new OutboxDispatcher(
     gateways.client as unknown as ClientGateway,
     gateways.staff as unknown as StaffGateway,
     gateways.platform as unknown as PlatformGateway,
+    telegram as unknown as ConstructorParameters<typeof OutboxDispatcher>[3],
   );
 }
 
@@ -246,5 +253,53 @@ describe('outbox-dispatcher (юнит)', () => {
     expect(mocks.enqueueFileCleanup).not.toHaveBeenCalled();
     // Событие всё равно обработано и помечено dispatched.
     expect(dispatchedUpdates).toHaveLength(1);
+  });
+
+  it('storage.quota_warning → telegram.notifyStorageQuotaWarning (eventId/tenantId/payload) + dispatched', async () => {
+    const row = makeRow(11, {
+      eventType: 'storage.quota_warning',
+      aggregateType: 'storage',
+      aggregateId: TENANT_ID,
+      payload: { v: 1, tenantId: TENANT_ID, usedBytes: 920, maxBytes: 1000, percent: 92 },
+    });
+    selectRows([row]);
+    const gateways = makeGateways();
+    const telegram: TelegramStub = {
+      handleOrderEvent: vi.fn(),
+      notifyStorageQuotaWarning: vi.fn().mockResolvedValue({ sent: 1, skipped: false }),
+    };
+
+    await drain(buildDispatcher(gateways, telegram));
+
+    expect(telegram.notifyStorageQuotaWarning).toHaveBeenCalledWith({
+      eventId: '11',
+      tenantId: TENANT_ID,
+      payload: row.payload,
+    });
+    // Заказ-процессор не дёргается; email/push-шаблон для storage.quota_warning не картирован.
+    expect(telegram.handleOrderEvent).not.toHaveBeenCalled();
+    expect(mocks.enqueueNotification).not.toHaveBeenCalled();
+    expect(dispatchedUpdates).toHaveLength(1);
+    expect(dispatchedUpdates[0]?.dispatchedAt).toBeInstanceOf(Date);
+  });
+
+  it('storage.quota_warning: ошибка telegram → событие НЕ помечено dispatched (повтор на следующем драйн)', async () => {
+    const row = makeRow(12, {
+      eventType: 'storage.quota_warning',
+      aggregateType: 'storage',
+      aggregateId: TENANT_ID,
+      payload: { percent: 90 },
+    });
+    selectRows([row]);
+    const gateways = makeGateways();
+    const telegram: TelegramStub = {
+      handleOrderEvent: vi.fn(),
+      notifyStorageQuotaWarning: vi.fn().mockRejectedValue(new Error('telegram down')),
+    };
+
+    await drain(buildDispatcher(gateways, telegram));
+
+    expect(telegram.notifyStorageQuotaWarning).toHaveBeenCalledOnce();
+    expect(dispatchedUpdates).toHaveLength(0);
   });
 });
