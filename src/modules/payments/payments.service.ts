@@ -85,6 +85,8 @@ export class PaymentsService {
     const orderId = input.orderId;
 
     // Идемпотентность по ключу (тот же ключ → тот же интент).
+    // S2: найденный интент выдаётся ТОЛЬКО владельцу его заказа — до возврата
+    // проверяем владение (чужой Idempotency-Key не раскрывает чужой платёж).
     if (input.idempotencyKey) {
       const existing = await withTenantTx(tenantId, async (tx) =>
         tx
@@ -93,7 +95,10 @@ export class PaymentsService {
           .where(and(eq(payments.tenantId, tenantId), eq(payments.idempotencyKey, input.idempotencyKey!)))
           .limit(1),
       );
-      if (existing[0]) return toResponse(existing[0], null);
+      if (existing[0]) {
+        await assertOrderAccess(tenantId, existing[0].orderId, access);
+        return toResponse(existing[0], null);
+      }
     }
 
     let paymentRow: typeof payments.$inferSelect;
@@ -138,7 +143,10 @@ export class PaymentsService {
             .where(and(eq(payments.tenantId, tenantId), eq(payments.idempotencyKey, input.idempotencyKey!)))
             .limit(1),
         );
-        if (existing[0]) return toResponse(existing[0], null);
+        if (existing[0]) {
+          await assertOrderAccess(tenantId, existing[0].orderId, access);
+          return toResponse(existing[0], null);
+        }
       }
       throw err;
     }
@@ -291,6 +299,23 @@ export class PaymentsService {
       payload: { v: 1, paymentId, providerPaymentId, orderId: row?.orderId ?? null },
     });
   }
+}
+
+/**
+ * S2: загрузить заказ и проверить владение перед выдачей существующего
+ * платежа по Idempotency-Key (защита от чужого ключа → чужой интент).
+ */
+async function assertOrderAccess(tenantId: string, orderId: string | null, access: PaymentAccessProof): Promise<void> {
+  if (!orderId) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+  await withTenantTx(tenantId, async (tx) => {
+    const [order] = await tx
+      .select({ customerAccessTokenHash: orders.customerAccessTokenHash })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
+      .limit(1);
+    if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+    assertOrderOwnership(order.customerAccessTokenHash, access);
+  });
 }
 
 /** S2: проверка владения заказом гостем — sha256(token) против хеш-колонки (S15: constant time). */

@@ -1,7 +1,6 @@
 import 'reflect-metadata';
 import express from 'express';
 import helmet from 'helmet';
-import path from 'node:path';
 import pino from 'pino';
 import pinoHttp from 'pino-http';
 import { NestFactory } from '@nestjs/core';
@@ -12,6 +11,7 @@ import { AppModule } from './app.module';
 import { configuration } from './config/configuration';
 import { parseTrustProxy, resolveSwaggerEnabled } from './config/env.schema';
 import { buildAllowedOrigins, isOriginAllowed } from './common/http/cors-origins';
+import { mountUploadsStatic } from './common/http/uploads-static';
 import { healthRouter } from './health/health.router';
 
 const UUID_PATTERN = /^[0-9a-f-]{36}$/i;
@@ -79,18 +79,9 @@ async function bootstrap(): Promise<void> {
   // Health вне /api-префикса и версионирования (ops-эндпоинты).
   app.use('/health', healthRouter);
 
-  // Загруженные фото (POST /admin/menu/uploads): статика ВНЕ /api-префикса.
-  // CORP: cross-origin — helmet по умолчанию same-origin, и картинки меню
-  // с другого origin (домен фронтенда) не загрузились бы в браузере.
-  app.use(
-    '/uploads',
-    express.static(path.resolve(env.UPLOAD_DIR), {
-      fallthrough: true,
-      setHeaders: (res) => {
-        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      },
-    }),
-  );
+  // Загруженные фото (файлы тенантов, аватары): статика ВНЕ /api-префикса,
+  // CORP: cross-origin для всех ответов /uploads (см. uploads-static.ts).
+  mountUploadsStatic(app.getHttpAdapter().getInstance() as express.Express, env.UPLOAD_DIR);
 
   // Swagger: /api/docs. S11: в production по умолчанию ВЫКЛЮЧЕН (SWAGGER_ENABLED).
   const swaggerEnabled = resolveSwaggerEnabled(env);

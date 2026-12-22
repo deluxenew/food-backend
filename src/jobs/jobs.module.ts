@@ -28,10 +28,12 @@ import { scheduleNightlyAggregation, scheduleCleanup, scheduleBillingMonitor, cl
 export class JobsModule implements OnApplicationBootstrap {
   private workers: Worker[] = [];
 
+  // Явные @Inject: tsx (esbuild) не эмитит design:paramtypes для @Module(),
+  // поэтому без токенов worker:dev падает с UndefinedDependencyException.
   constructor(
-    private readonly notifications: NotificationsService,
-    private readonly analytics: AnalyticsService,
-    private readonly telegram: TelegramService,
+    @Inject(NotificationsService) private readonly notifications: NotificationsService,
+    @Inject(AnalyticsService) private readonly analytics: AnalyticsService,
+    @Inject(TelegramService) private readonly telegram: TelegramService,
     @Inject(STORAGE_PROVIDER) private readonly storage: StorageProvider,
   ) {}
 

@@ -7,7 +7,7 @@
  *      свой токен → 200, чужой → 403.
  * T2 — персонал (JWT) создаёт CASH-платёж по любому заказу → 201.
  * T3 — идемпотентность: тот же Idempotency-Key → тот же интент (id совпадает);
- *      другой ключ → другой интент.
+ *      другой ключ → другой интент; T3b — чужой ключ → 403 (ownership до возврата).
  * T4 — webhook с валидной подписью mock-провайдера помечает платёж PAID;
  *      подпись не совпадает → 401.
  */
@@ -150,6 +150,46 @@ describe('S2: доступ к платежам (e2e)', () => {
       .send({ orderId: order.id, method: 'ONLINE', provider: 'mock' })
       .expect(201);
     expect((other.body as { data: { id: string } }).data.id).not.toBe((first.body as { data: { id: string } }).data.id);
+  });
+
+  it('T3b: чужой Idempotency-Key не раскрывает чужой интент (ownership до возврата)', async () => {
+    const pid = await productId();
+    const victim = await createGuestOrder(pid);
+    const attacker = await createGuestOrder(pid);
+    const key = randomUUID();
+
+    // Жертва создаёт интент со своим ключом.
+    const created = await http()
+      .post(`${API}/payments?token=${victim.token}`)
+      .set(tenantHeader())
+      .set('Idempotency-Key', key)
+      .send({ orderId: victim.id, method: 'ONLINE', provider: 'mock' })
+      .expect(201);
+
+    // Атакующий со СВОИМ заказом/токеном, но чужим ключом → 403, не интент жертвы.
+    await http()
+      .post(`${API}/payments?token=${attacker.token}`)
+      .set(tenantHeader())
+      .set('Idempotency-Key', key)
+      .send({ orderId: attacker.id, method: 'ONLINE', provider: 'mock' })
+      .expect(403);
+
+    // Без токена (аноним) с чужим ключом → 403.
+    await http()
+      .post(`${API}/payments`)
+      .set(tenantHeader())
+      .set('Idempotency-Key', key)
+      .send({ orderId: attacker.id, method: 'ONLINE', provider: 'mock' })
+      .expect(403);
+
+    // Владелец по-прежнему получает тот же интент (идемпотентность не сломана).
+    const replay = await http()
+      .post(`${API}/payments?token=${victim.token}`)
+      .set(tenantHeader())
+      .set('Idempotency-Key', key)
+      .send({ orderId: victim.id, method: 'ONLINE', provider: 'mock' })
+      .expect(201);
+    expect((replay.body as { data: { id: string } }).data.id).toBe((created.body as { data: { id: string } }).data.id);
   });
 
   it('T4: webhook mock — валидная подпись → PAID; битая подпись → 401', async () => {
