@@ -107,8 +107,15 @@ export class AuthController {
     return deliverPair(res, await this.auth.login(dto, tokenMeta(req)));
   }
 
+  /**
+   * S6: саморегистрация — публичный роут, DoS-вектор: 3/час на IP (Redis-хранилище).
+   * Сбой провижининга после INSERT компенсируется удалением сироты tenant+user
+   * (TenantsService.registerOwner), поэтому повторные попытки не «загрязняют»
+   * public.tenants занятыми slug'ами.
+   */
   @Public()
   @Post('register')
+  @Throttle({ default: { limit: 3, ttl: 3600 } })
   async register(
     @Body(zodPipe({ body: registerSchema })) dto: RegisterDto,
     @Req() req: Request,

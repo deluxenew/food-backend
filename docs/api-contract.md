@@ -133,7 +133,7 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
 | POST | `/auth/login` | public | email+пароль → `{accessToken, user}`; refresh — httpOnly-cookie `refresh_token` (**S3**). **S5 (brute-force)**: 5 неудач на identifier → lock 15 мин → `429 RATE_LIMITED` (даже с верным паролем); IP-лимит 10/мин на роуте; неизвестный аккаунт — dummy-scrypt (время ответа уравнено), ответ везде `401` |
-| POST | `/auth/register` | public | регистрация staff-пользователя тенанта (refresh — cookie, **S3**) |
+| POST | `/auth/register` | public | регистрация staff-пользователя тенанта (refresh — cookie, **S3**). **S6 (DoS)**: IP-лимит 3/час на роуте (4-я → `429 RATE_LIMITED`); сбой провижининга компенсируется удалением сироты tenant+user+schema |
 | POST | `/auth/refresh` | public | refresh по cookie (тело `{refreshToken}` — легаси-фолбэк) → `{accessToken}` + новая cookie (ротация семьи; исходы — см. «Авторизация»). **S3-CSRF:** обязателен заголовок `X-Requested-With`; присланный `Origin` должен быть в CORS-whitelist, иначе 403 |
 | POST | `/auth/logout` | public | отзыв refresh-семьи по cookie (тело — легаси); cookie гасится, ответ — **201 с пустым телом**. **S3-CSRF:** те же требования (заголовок + Origin), иначе 403 |
 | GET | `/auth/me` | auth | текущий пользователь |

@@ -1,5 +1,5 @@
-import { Injectable } from '@nestjs/common';
-import { and, count, desc, eq } from 'drizzle-orm';
+import { Injectable, Logger } from '@nestjs/common';
+import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { provisionSchema } from '../../database/tenant-schema.service';
 import { subscriptions } from '../../database/schema/public/subscriptions';
@@ -56,6 +56,8 @@ export interface PlatformInvoiceRow {
 
 @Injectable()
 export class TenantsService {
+  private readonly logger = new Logger(TenantsService.name);
+
   constructor(private readonly repository: TenantsRepository, private readonly settings: PlatformSettingsService) {}
 
   /**
@@ -92,9 +94,33 @@ export class TenantsService {
       return { tenant: mapTenant(tenant!), ownerId: user!.id };
     });
 
-    await provisionSchema(schemaName);
-    await finalizeProvisioning(tenant.id, tenant.name);
+    try {
+      await provisionSchema(schemaName);
+      await finalizeProvisioning(tenant.id, tenant.name);
+    } catch (error) {
+      // S6: компенсационное удаление сироты tenant+user+schema. Публичный роут
+      // без него — вектор «загрязнения»: повторные попытки регистрации оставляют
+      // строки в public.tenants (занятый слаг, мусор в таблице, ресурсы).
+      // Best-effort: ошибка очистки не маскирует исходную ошибку провижининга.
+      await this.rollbackRegistration(tenant.id, ownerId, schemaName);
+      throw error;
+    }
     return { tenant, ownerUserId: ownerId };
+  }
+
+  /** Best-effort очистка сироты после сбоя провижининга/дефолтов (S6). */
+  private async rollbackRegistration(tenantId: string, ownerId: string, schemaName: string): Promise<void> {
+    try {
+      await db.delete(users).where(eq(users.id, ownerId));
+      await db.delete(tenants).where(eq(tenants.id, tenantId));
+      // schemaName валидирован (tenant_[a-z0-9_]{1,48}) — identifier экранирует drizzle.
+      await db.execute(sql`DROP SCHEMA IF EXISTS ${sql.identifier(schemaName)} CASCADE`);
+    } catch (error) {
+      this.logger.error(
+        { tenantId, ownerId, schemaName, err: error },
+        'S6: компенсационная очистка сироты регистрации не завершена',
+      );
+    }
   }
 
   /** Провижининг тенанта платформой (SUPER_ADMIN). */
