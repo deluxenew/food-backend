@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Patch, Post, Req, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Get, Patch, Post, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
 import multer from 'multer';
@@ -6,6 +6,7 @@ import type { Request, Response } from 'express';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { Public } from '../../common/decorators/public.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { CookieCsrfGuard } from '../../common/guards/cookie-csrf.guard';
 import { zodPipe } from '../../common/pipes/zod-validation.pipe';
 import {
   clearRefreshCookie,
@@ -114,8 +115,10 @@ export class AuthController {
    * S3: refresh по httpOnly-cookie `refresh_token` (браузерный путь).
    * Тело `{refreshToken}` — легаси-фолбэк для не-браузерных клиентов.
    * Ответ: {accessToken} + новая cookie (ротация семьи).
+   * CSRF-защита cookie-эндпоинта: обязателен X-Requested-With + Origin-whitelist.
    */
   @Public()
+  @UseGuards(CookieCsrfGuard)
   @Post('refresh')
   async refresh(
     @Body(zodPipe({ body: refreshSchema })) dto: RefreshDto,
@@ -134,8 +137,10 @@ export class AuthController {
   /**
    * S3: logout гасит refresh-семью по httpOnly-cookie (тело — легаси-фолбэк).
    * Cookie гасится всегда; без токена — идемпотентный no-op.
+   * CSRF-защита cookie-эндпоинта: обязателен X-Requested-With + Origin-whitelist.
    */
   @Public()
+  @UseGuards(CookieCsrfGuard)
   @Post('logout')
   async logout(
     @Body(zodPipe({ body: refreshSchema })) dto: RefreshDto,

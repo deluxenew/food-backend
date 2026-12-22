@@ -182,7 +182,7 @@ describe('платформенные пользователи (B-SA1, e2e)', () 
       .send({ isActive: false })
       .expect(200);
     expect((off.body as { data: { isActive: boolean } }).data.isActive).toBe(false);
-    await http().post(`${API}/auth/refresh`).send({ refreshToken: tokens.refreshToken }).expect(401);
+    await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: tokens.refreshToken }).expect(401);
 
     const on = await http()
       .patch(`${API}/platform/users/${user.id}/status`)

@@ -361,7 +361,7 @@ describe('O2: смена и установка пароля (e2e)', () => {
     );
 
     // Logout текущей семьи: её refresh мёртв, access-JWT ещё валиден.
-    await http().post(`${API}/auth/logout`).send({ refreshToken: session.refreshToken }).expect(201);
+    await http().post(`${API}/auth/logout`).set('X-Requested-With', 'e2e').send({ refreshToken: session.refreshToken }).expect(201);
 
     await http()
       .post(`${API}/auth/password-change`)
@@ -372,7 +372,7 @@ describe('O2: смена и установка пароля (e2e)', () => {
     // Фолбэк сработал: чужая семья тоже погашена.
     const rows = await tokenRows(session.userId);
     expect(rows.filter((r) => r.familyId === otherFamilyId).every((r) => r.revokedAt !== null)).toBe(true);
-    const refresh = await http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken });
+    const refresh = await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: pair.refreshToken });
     expect(refresh.status).toBe(401);
   });
 });

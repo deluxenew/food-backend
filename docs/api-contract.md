@@ -53,8 +53,9 @@
   и НЕ возвращают refreshToken в JSON-теле (иначе XSS вычитывает его из ответа).
   `POST /auth/refresh` и `POST /auth/logout` читают токен из cookie; тело
   `{refreshToken}` — легаси-фолбэк для не-браузерных клиентов (опционально, тело может
-  отсутствовать). `SameSite=Lax` закрывает CSRF: браузер не прикладывает cookie
-  к cross-site POST. Logout идемпотентен: cookie гасится всегда, без токена — no-op.
+  отсутствовать). **S3-CSRF:** на оба эндпоинта обязателен заголовок
+  `X-Requested-With`; если прислан `Origin` — он должен быть в CORS-whitelist
+  (иначе 403 FORBIDDEN). Logout идемпотентен: cookie гасится всегда, без токена — no-op.
 - `POST /auth/logout` — отзыв refresh-семьи (cookie или легаси-тело).
 - Гость: **OTP-вход (R1.2b)** — `POST /auth/otp-request` (код 6 цифр в Telegram привязанному
   аккаунту, иначе на email; TTL 5 мин, ≤5 попыток, ≤3 запроса/мин на identifier) →
@@ -133,8 +134,8 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 |---|---|---|---|
 | POST | `/auth/login` | public | email+пароль → `{accessToken, user}`; refresh — httpOnly-cookie `refresh_token` (**S3**) |
 | POST | `/auth/register` | public | регистрация staff-пользователя тенанта (refresh — cookie, **S3**) |
-| POST | `/auth/refresh` | public | refresh по cookie (тело `{refreshToken}` — легаси-фолбэк) → `{accessToken}` + новая cookie (ротация семьи; исходы — см. «Авторизация») |
-| POST | `/auth/logout` | public | отзыв refresh-семьи по cookie (тело — легаси); cookie гасится, ответ — **201 с пустым телом** |
+| POST | `/auth/refresh` | public | refresh по cookie (тело `{refreshToken}` — легаси-фолбэк) → `{accessToken}` + новая cookie (ротация семьи; исходы — см. «Авторизация»). **S3-CSRF:** обязателен заголовок `X-Requested-With`; присланный `Origin` должен быть в CORS-whitelist, иначе 403 |
+| POST | `/auth/logout` | public | отзыв refresh-семьи по cookie (тело — легаси); cookie гасится, ответ — **201 с пустым телом**. **S3-CSRF:** те же требования (заголовок + Origin), иначе 403 |
 | GET | `/auth/me` | auth | текущий пользователь |
 | PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1); для CUSTOMER карточка `customers` синхронизируется в той же транзакции (B2) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
 | POST | `/auth/avatar` | auth (любая роль, включая CUSTOMER) | загрузить свой аватар (O1): multipart-поле `file` (jpeg/png/webp ≤5 МБ, magic bytes — та же валидация, что у фото меню) → **201** `{data:{user}}` с обновлённым `avatarUrl`; правила — см. «Аватар» ниже |

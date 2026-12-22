@@ -147,7 +147,7 @@ describe('R1.3a: управление персоналом (e2e)', () => {
     if (!match) throw new Error('Set-Cookie refresh_token не установлен');
     const refreshToken = decodeURIComponent(match[1]!);
     await http().post(`${API}/tenant/staff/${userId}/deactivate`).set(auth(ownerToken)).expect(201);
-    await http().post(`${API}/auth/refresh`).send({ refreshToken }).expect(401);
+    await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken }).expect(401);
 
     await http().post(`${API}/tenant/staff/${userId}/reactivate`).set(auth(ownerToken)).expect(201);
   });

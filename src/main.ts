@@ -10,6 +10,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { randomUUID } from 'node:crypto';
 import { AppModule } from './app.module';
 import { configuration } from './config/configuration';
+import { buildAllowedOrigins, isOriginAllowed } from './common/http/cors-origins';
 import { healthRouter } from './health/health.router';
 
 const UUID_PATTERN = /^[0-9a-f-]{36}$/i;
@@ -40,23 +41,13 @@ async function bootstrap(): Promise<void> {
   app.use(helmet());
 
   // CORS: платформенный домен + поддомены тенантов + явный whitelist.
-  const allowedOrigins = new Set<string>([`https://${env.PLATFORM_DOMAIN}`]);
-  for (const extra of env.CORS_EXTRA_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)) {
-    allowedOrigins.add(extra);
-  }
+  // Предикат общий с CSRF-guard'ом cookie-эндпоинтов (S3) — cors-origins.ts.
+  const allowedOrigins = buildAllowedOrigins(env);
   app.enableCors({
     origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
       // Сервер-серверные запросы (curl, health-проверки) без Origin.
       if (!origin) return callback(null, true);
-      if (allowedOrigins.has(origin)) return callback(null, true);
-      // Поддомены тенантов: *.${TENANT_DOMAIN_SUFFIX}.
-      if (env.TENANT_DOMAIN_SUFFIX && env.TENANT_DOMAIN_SUFFIX !== 'localhost' && origin.endsWith(`.${env.TENANT_DOMAIN_SUFFIX}`)) {
-        return callback(null, true);
-      }
-      // Dev: любой localhost-порт.
-      if (env.NODE_ENV === 'development' && /^http:\/\/localhost(:\d+)?$/.test(origin)) {
-        return callback(null, true);
-      }
+      if (isOriginAllowed(origin, allowedOrigins, env)) return callback(null, true);
       return callback(new Error('CORS: origin не разрешён'), false);
     },
     credentials: true,

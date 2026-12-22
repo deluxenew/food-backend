@@ -38,16 +38,31 @@ JS-доступной cookie — XSS вычитывал долгоживущий
   (login/register/customer-register/otp-verify/refresh) ставят httpOnly-cookie
   `refresh_token` и возвращают только accessToken (+user).
 - Флаги cookie: `HttpOnly` (document.cookie не видит), `SameSite=Lax` (браузер не
-  прикладывает cookie к cross-site POST → CSRF на refresh/logout закрыт),
-  `Path=/`, `Secure` в production, `MaxAge=REFRESH_TTL_DAYS` (дефолт 7 дней).
+  прикладывает cookie к cross-site POST), `Path=/`, `Secure` в production,
+  `MaxAge=REFRESH_TTL_DAYS` (дефолт 7 дней). NOTE: `SameSite=None` из ТЗ не
+  применялся — фронтенд и API в dev на одном site (localhost, разные порты =
+  same-site), а cross-site-сценарий закрывается CSRF-guard'ом ниже;
+  `SameSite=None` потребовал бы обязательного `Secure` и ломал бы dev по http.
+  Отклонение задокументировано осознанно.
 - `POST /auth/refresh` / `POST /auth/logout`: токен читается из cookie; тело
   `{refreshToken}` — легаси-фолбэк для не-браузерных клиентов (опционально, тело
   может отсутствовать вовсе). Logout идемпотентен: cookie гасится всегда.
 - CORS `credentials: true` уже включён; фронтенд шлёт запросы с
-  `credentials: 'include'` (см. frontend docs/security.md).
-- Доказано e2e `auth-refresh-cookie.e2e-spec.ts` (T1–T4) и юнит
-  `refresh-cookie.spec.ts`; обновлены refresh-race/staff-flow/password-change e2e
-  (токен доставётся из Set-Cookie).
+  `credentials: 'include'` и заголовком `X-Requested-With` (см. frontend
+  docs/security.md).
+- **CSRF-guard cookie-эндпоинтов** (`src/common/guards/cookie-csrf.guard.ts`,
+  S3-доводка): на refresh/logout обязательны (1) кастомный заголовок
+  `X-Requested-With` (непустое значение — чужой origin не ставит кастомный
+  заголовок без CORS-preflight, а whitelist preflight не пропустит) и
+  (2) если прислан `Origin` — он обязан быть в Origin-whitelist (тот же
+  предикат, что в CORS main.ts: `src/common/http/cors-origins.ts` —
+  платформенный домен, CORS_EXTRA_ORIGINS, поддомены тенантов, dev-localhost
+  только в development). Иначе 403 FORBIDDEN. Не-браузерные клиенты Origin не
+  присылают, но заголовок из п.1 обязаны нести все.
+- Доказано e2e `auth-refresh-cookie.e2e-spec.ts` (T1–T6: cookie-ротация,
+  CSRF без заголовка → 403, чужой Origin → 403, whitelist-origin → 201) и юнит
+  `refresh-cookie.spec.ts`, `cors-origins.spec.ts`; обновлены refresh-race/
+  staff-flow/platform-users/password-change e2e (заголовок на refresh/logout).
 
 ## Сброс пароля (S4)
 

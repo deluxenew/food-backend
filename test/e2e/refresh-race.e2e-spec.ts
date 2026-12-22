@@ -74,8 +74,8 @@ describe('гонка refresh-ротации (e2e)', () => {
 
     // Два НЕзависимых запроса одновременно (отдельные агенты, не переиспользуемые).
     const [first, second] = await Promise.all([
-      http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken }),
-      http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken }),
+      http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: pair.refreshToken }),
+      http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: pair.refreshToken }),
     ]);
 
     // Победитель гонки получает 201 (дефолтный код для POST в Nest).
@@ -99,36 +99,36 @@ describe('гонка refresh-ротации (e2e)', () => {
     expect((meRes.body as MeResponse).data.user.email).toBe(EMAIL);
 
     // Новый refresh ротруется дальше (вторая генерация цепочки).
-    const rotatedRes = await http().post(`${API}/auth/refresh`).send({ refreshToken: newToken }).expect(201);
+    const rotatedRes = await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: newToken }).expect(201);
     expect(refreshCookieOf(rotatedRes)).not.toBe(newToken);
   });
 
   it('T3+T4: устаревший токен → TOKEN_INVALID; logout гасит family → TOKEN_REUSED', async () => {
     const pair = await loginPair();
-    const refreshed = await http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken }).expect(201);
+    const refreshed = await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: pair.refreshToken }).expect(201);
     const currentToken = refreshCookieOf(refreshed);
 
     // Устаревший токен (уже ротирован, replacedBy заполнен): отклонение,
     // family жива — текущая пара продолжает работать.
-    const stale = await http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken });
+    const stale = await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: pair.refreshToken });
     expect(stale.status).toBe(401);
     expect((stale.body as ErrorBody).error.code).toBe('TOKEN_INVALID');
 
     // Токен победителя ещё активен (family не пострадала от устаревшего предъявления).
-    const stillWorks = await http().post(`${API}/auth/refresh`).send({ refreshToken: currentToken });
+    const stillWorks = await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: currentToken });
     expect(stillWorks.status).toBe(201);
     const afterLogoutToken = refreshCookieOf(stillWorks);
 
     // T4: logout гасит всю family.
-    await http().post(`${API}/auth/logout`).send({ refreshToken: afterLogoutToken }).expect(201);
+    await http().post(`${API}/auth/logout`).set('X-Requested-With', 'e2e').send({ refreshToken: afterLogoutToken }).expect(201);
 
     // Предъявление погашенного токена — настоящий reuse → TOKEN_REUSED.
-    const afterLogout = await http().post(`${API}/auth/refresh`).send({ refreshToken: afterLogoutToken });
+    const afterLogout = await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: afterLogoutToken });
     expect(afterLogout.status).toBe(401);
     expect((afterLogout.body as ErrorBody).error.code).toBe('TOKEN_REUSED');
 
     // И предъявление старого токена из той же family тоже отклоняется.
-    const oldAfterLogout = await http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken });
+    const oldAfterLogout = await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken: pair.refreshToken });
     expect(oldAfterLogout.status).toBe(401);
   });
 });
