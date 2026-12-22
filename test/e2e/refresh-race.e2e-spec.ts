@@ -21,7 +21,7 @@ const PASSWORD = 'ChangeMe123!';
 const EMAIL = 'owner@demo.local';
 
 interface PairResponse {
-  data: { accessToken: string; refreshToken: string };
+  data: { accessToken: string };
 }
 
 interface ErrorBody {
@@ -38,9 +38,20 @@ function http(): request.Agent {
   return request(app.getHttpServer());
 }
 
+/** S3: refresh-токен живёт в httpOnly-cookie — достаём его из Set-Cookie. */
+function refreshCookieOf(res: request.Response): string {
+  const raw = res.headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const cookie of list) {
+    const match = /^refresh_token=([^;]+)/.exec(cookie);
+    if (match) return decodeURIComponent(match[1]!);
+  }
+  throw new Error('Set-Cookie refresh_token не установлен');
+}
+
 async function loginPair(): Promise<{ accessToken: string; refreshToken: string }> {
   const res = await http().post(`${API}/auth/login`).send({ email: EMAIL, password: PASSWORD }).expect(201);
-  return (res.body as PairResponse).data;
+  return { accessToken: (res.body as PairResponse).data.accessToken, refreshToken: refreshCookieOf(res) };
 }
 
 describe('гонка refresh-ротации (e2e)', () => {
@@ -78,25 +89,24 @@ describe('гонка refresh-ротации (e2e)', () => {
     // family НЕ гасится, сессия победителя остаётся живой.
     expect((loser.body as ErrorBody).error.code).toBe('TOKEN_INVALID');
 
-    // T2: победитель получает новую пару; цепочка ротации продолжается.
-    const newPair = (winner.body as PairResponse).data;
-    expect(newPair.refreshToken).toBeTruthy();
-    expect(newPair.refreshToken).not.toBe(pair.refreshToken);
+    // T2: победитель получает новую пару (refresh — в cookie); цепочка продолжается.
+    const newToken = refreshCookieOf(winner);
+    expect(newToken).toBeTruthy();
+    expect(newToken).not.toBe(pair.refreshToken);
 
     // Новый access работает (email тот же).
-    const meRes = await http().get(`${API}/auth/me`).set('Authorization', `Bearer ${newPair.accessToken}`).expect(200);
+    const meRes = await http().get(`${API}/auth/me`).set('Authorization', `Bearer ${(winner.body as PairResponse).data.accessToken}`).expect(200);
     expect((meRes.body as MeResponse).data.user.email).toBe(EMAIL);
 
     // Новый refresh ротруется дальше (вторая генерация цепочки).
-    const rotatedRes = await http().post(`${API}/auth/refresh`).send({ refreshToken: newPair.refreshToken }).expect(201);
-    const rotatedPair = (rotatedRes.body as PairResponse).data;
-    expect(rotatedPair.refreshToken).not.toBe(newPair.refreshToken);
+    const rotatedRes = await http().post(`${API}/auth/refresh`).send({ refreshToken: newToken }).expect(201);
+    expect(refreshCookieOf(rotatedRes)).not.toBe(newToken);
   });
 
   it('T3+T4: устаревший токен → TOKEN_INVALID; logout гасит family → TOKEN_REUSED', async () => {
     const pair = await loginPair();
     const refreshed = await http().post(`${API}/auth/refresh`).send({ refreshToken: pair.refreshToken }).expect(201);
-    const current = (refreshed.body as PairResponse).data;
+    const currentToken = refreshCookieOf(refreshed);
 
     // Устаревший токен (уже ротирован, replacedBy заполнен): отклонение,
     // family жива — текущая пара продолжает работать.
@@ -105,15 +115,15 @@ describe('гонка refresh-ротации (e2e)', () => {
     expect((stale.body as ErrorBody).error.code).toBe('TOKEN_INVALID');
 
     // Токен победителя ещё активен (family не пострадала от устаревшего предъявления).
-    const stillWorks = await http().post(`${API}/auth/refresh`).send({ refreshToken: current.refreshToken });
+    const stillWorks = await http().post(`${API}/auth/refresh`).send({ refreshToken: currentToken });
     expect(stillWorks.status).toBe(201);
-    const afterLogoutSource = (stillWorks.body as PairResponse).data;
+    const afterLogoutToken = refreshCookieOf(stillWorks);
 
     // T4: logout гасит всю family.
-    await http().post(`${API}/auth/logout`).send({ refreshToken: afterLogoutSource.refreshToken }).expect(201);
+    await http().post(`${API}/auth/logout`).send({ refreshToken: afterLogoutToken }).expect(201);
 
     // Предъявление погашенного токена — настоящий reuse → TOKEN_REUSED.
-    const afterLogout = await http().post(`${API}/auth/refresh`).send({ refreshToken: afterLogoutSource.refreshToken });
+    const afterLogout = await http().post(`${API}/auth/refresh`).send({ refreshToken: afterLogoutToken });
     expect(afterLogout.status).toBe(401);
     expect((afterLogout.body as ErrorBody).error.code).toBe('TOKEN_REUSED');
 

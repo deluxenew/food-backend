@@ -139,8 +139,13 @@ describe('R1.3a: управление персоналом (e2e)', () => {
       .expect(409);
 
     // Деактивация: refresh-семьи гаснут → /auth/refresh 401.
+    // S3: refresh-токен приходит в httpOnly-cookie (достаем из Set-Cookie).
     const loginRes = await http().post(`${API}/auth/login`).send({ email, password: 'NewStaff123!' }).expect(201);
-    const refreshToken = (loginRes.body as { data: { refreshToken: string } }).data.refreshToken;
+    const raw = loginRes.headers['set-cookie'];
+    const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    const match = cookies.map((c) => /^refresh_token=([^;]+)/.exec(c)).find(Boolean);
+    if (!match) throw new Error('Set-Cookie refresh_token не установлен');
+    const refreshToken = decodeURIComponent(match[1]!);
     await http().post(`${API}/tenant/staff/${userId}/deactivate`).set(auth(ownerToken)).expect(201);
     await http().post(`${API}/auth/refresh`).send({ refreshToken }).expect(401);
 

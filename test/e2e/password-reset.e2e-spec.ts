@@ -22,7 +22,7 @@ const NEW_PASSWORD = 'NewSecret123!';
 interface AuthResponse {
   data: {
     accessToken: string;
-    refreshToken: string;
+    // S3: refresh-токен не возвращается в теле — только httpOnly-cookie.
     user: { id: string; role: string; email: string | null; phone: string | null; tenantSlug: string | null };
   };
 }

@@ -43,7 +43,6 @@ interface ErrorBody {
 interface UserBody {
   data: {
     accessToken?: string;
-    refreshToken?: string;
     user: {
       id: string;
       role: string;
@@ -80,6 +79,17 @@ function uniqueEmail(prefix: string): string {
   return `${prefix}-${randomUUID().replace(/-/g, '')}@example.com`;
 }
 
+/** S3: refresh-токен живёт в httpOnly-cookie — достаём из Set-Cookie. */
+function refreshCookieOf(res: request.Response): string {
+  const raw = res.headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const cookie of list) {
+    const match = /^refresh_token=([^;]+)/.exec(cookie);
+    if (match) return decodeURIComponent(match[1]!);
+  }
+  throw new Error('Set-Cookie refresh_token не установлен');
+}
+
 async function registerCustomer(prefix: string): Promise<Session> {
   const email = uniqueEmail(prefix);
   const phone = uniquePhone();
@@ -90,7 +100,7 @@ async function registerCustomer(prefix: string): Promise<Session> {
   const body = (res.body as UserBody).data;
   return {
     token: body.accessToken!,
-    refreshToken: body.refreshToken!,
+    refreshToken: refreshCookieOf(res),
     userId: body.user.id,
     tenantId: body.user.tenantId,
     email,
@@ -113,7 +123,7 @@ async function guestEntry(prefix: string): Promise<Session> {
   const body = (res.body as UserBody).data;
   return {
     token: body.accessToken!,
-    refreshToken: body.refreshToken!,
+    refreshToken: refreshCookieOf(res),
     userId: body.user.id,
     tenantId: body.user.tenantId,
     email: body.user.email,

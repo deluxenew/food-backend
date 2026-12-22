@@ -29,7 +29,8 @@ interface OrderResponse {
 }
 
 interface LoginResponse {
-  data: { accessToken: string; refreshToken: string; user: { role: string } };
+  // S3: refresh-токен не возвращается в теле — только httpOnly-cookie.
+  data: { accessToken: string; user: { role: string } };
 }
 
 let app: INestApplication;

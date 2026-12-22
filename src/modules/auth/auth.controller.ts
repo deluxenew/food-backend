@@ -1,12 +1,17 @@
-import { Body, Controller, Get, Patch, Post, Req, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Get, Patch, Post, Req, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
 import multer from 'multer';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { Public } from '../../common/decorators/public.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { zodPipe } from '../../common/pipes/zod-validation.pipe';
+import {
+  clearRefreshCookie,
+  readRefreshCookie,
+  setRefreshCookie,
+} from '../../common/http/refresh-cookie';
 import {
   customerRegisterSchema,
   customerSchema,
@@ -32,6 +37,7 @@ import {
   type ProfileUpdateDto,
   type RefreshDto,
   type RegisterDto,
+  type TokenPairResponse,
 } from './dto/auth.dto';
 import { AuthService } from './auth.service';
 import { OtpService } from './otp.service';
@@ -39,6 +45,17 @@ import { PasswordResetService } from './password-reset.service';
 
 function tokenMeta(req: Request): { userAgent?: string; ip?: string } {
   return { userAgent: req.headers['user-agent'], ip: req.ip };
+}
+
+/**
+ * S3: выдача пары токенов — refresh уходит в httpOnly-cookie, из JSON-тела
+ * исключается (иначе XSS читает долгоживущий токен из ответа).
+ * Возвращает тело без refreshToken для конверта {data}.
+ */
+function deliverPair(res: Response, pair: TokenPairResponse): Omit<TokenPairResponse, 'refreshToken'> {
+  setRefreshCookie(res, pair.refreshToken);
+  const { refreshToken: _refreshToken, ...body } = pair;
+  return body;
 }
 
 /**
@@ -75,26 +92,59 @@ export class AuthController {
 
   @Public()
   @Post('login')
-  async login(@Body(zodPipe({ body: loginSchema })) dto: LoginDto, @Req() req: Request) {
-    return this.auth.login(dto, tokenMeta(req));
+  async login(
+    @Body(zodPipe({ body: loginSchema })) dto: LoginDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return deliverPair(res, await this.auth.login(dto, tokenMeta(req)));
   }
 
   @Public()
   @Post('register')
-  async register(@Body(zodPipe({ body: registerSchema })) dto: RegisterDto, @Req() req: Request) {
-    return this.auth.register(dto, tokenMeta(req));
+  async register(
+    @Body(zodPipe({ body: registerSchema })) dto: RegisterDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return deliverPair(res, await this.auth.register(dto, tokenMeta(req)));
   }
 
+  /**
+   * S3: refresh по httpOnly-cookie `refresh_token` (браузерный путь).
+   * Тело `{refreshToken}` — легаси-фолбэк для не-браузерных клиентов.
+   * Ответ: {accessToken} + новая cookie (ротация семьи).
+   */
   @Public()
   @Post('refresh')
-  async refresh(@Body(zodPipe({ body: refreshSchema })) dto: RefreshDto, @Req() req: Request) {
-    return this.auth.refresh(dto.refreshToken, tokenMeta(req));
+  async refresh(
+    @Body(zodPipe({ body: refreshSchema })) dto: RefreshDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const token = readRefreshCookie(req) ?? dto.refreshToken;
+    if (!token) {
+      throw new AppError(ErrorCode.UNAUTHORIZED, 'Нужен refresh-токен (cookie или тело запроса)');
+    }
+    const pair = await this.auth.refresh(token, tokenMeta(req));
+    setRefreshCookie(res, pair.refreshToken);
+    return { accessToken: pair.accessToken };
   }
 
+  /**
+   * S3: logout гасит refresh-семью по httpOnly-cookie (тело — легаси-фолбэк).
+   * Cookie гасится всегда; без токена — идемпотентный no-op.
+   */
   @Public()
   @Post('logout')
-  async logout(@Body(zodPipe({ body: refreshSchema })) dto: RefreshDto): Promise<void> {
-    await this.auth.logout(dto.refreshToken);
+  async logout(
+    @Body(zodPipe({ body: refreshSchema })) dto: RefreshDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<void> {
+    const token = readRefreshCookie(req) ?? dto.refreshToken;
+    clearRefreshCookie(res);
+    if (token) await this.auth.logout(token);
   }
 
   @Get('me')
@@ -139,8 +189,9 @@ export class AuthController {
   async customerEntry(
     @Body(zodPipe({ body: customerSchema })) dto: CustomerDto,
     @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
   ) {
-    return this.auth.customerEntry(requireTenantSlug(req), dto, tokenMeta(req));
+    return deliverPair(res, await this.auth.customerEntry(requireTenantSlug(req), dto, tokenMeta(req)));
   }
 
   /**
@@ -158,9 +209,16 @@ export class AuthController {
   @Public()
   @Post('otp-verify')
   @Throttle({ default: { limit: 10, ttl: 60 } })
-  async otpVerify(@Body(zodPipe({ body: otpVerifySchema })) dto: OtpVerifyDto, @Req() req: Request) {
+  async otpVerify(
+    @Body(zodPipe({ body: otpVerifySchema })) dto: OtpVerifyDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
     const tenant = dto.tenant ?? optionalTenantSlug(req);
-    return this.otp.verify(dto.identifier, dto.code, tenant, { name: dto.name, email: dto.email ?? null }, tokenMeta(req));
+    return deliverPair(
+      res,
+      await this.otp.verify(dto.identifier, dto.code, tenant, { name: dto.name, email: dto.email ?? null }, tokenMeta(req)),
+    );
   }
 
   /** Регистрация клиента витрины паролем (email + телефон + пароль). */
@@ -169,8 +227,9 @@ export class AuthController {
   async customerRegister(
     @Body(zodPipe({ body: customerRegisterSchema })) dto: CustomerRegisterDto,
     @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
   ) {
-    return this.auth.customerRegister(requireTenantSlug(req), dto, tokenMeta(req));
+    return deliverPair(res, await this.auth.customerRegister(requireTenantSlug(req), dto, tokenMeta(req)));
   }
 
   /** Запрос ссылки сброса пароля (email или телефон) — письмо на почту аккаунта. */

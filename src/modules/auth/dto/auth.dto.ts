@@ -20,9 +20,17 @@ export const registerSchema = z.object({
   }),
 });
 
-export const refreshSchema = z.object({
-  refreshToken: z.string().min(32).max(200),
-});
+/**
+ * S3: refresh-токен по умолчанию приходит в httpOnly-cookie `refresh_token`.
+ * Поле в теле — легаси-фолбэк для не-браузерных клиентов (опционально);
+ * браузерный фронтенд его больше не отправляет. Тело запроса может
+ * отсутствовать вовсе (fetch POST без body) — .default({}) страхует.
+ */
+export const refreshSchema = z
+  .object({
+    refreshToken: z.string().min(32).max(200).optional(),
+  })
+  .default({});
 
 /**
  * Гостевой/OTP-lite вход клиента: телефон + имя, без пароля.

@@ -47,7 +47,15 @@
     (достаточно одного тихого ретрая);
   - токен погашен и не заменён (reuse/украденный) → `401 TOKEN_REUSED` + отзыв всей семьи;
   - неактивный/истёкший/отсутствующий → `401 TOKEN_INVALID`.
-- `POST /auth/logout` — отзыв refresh-токена.
+- **S3: refresh-токен — только httpOnly-cookie `refresh_token`.** Все эндпоинты выдачи пары
+  (login/register/customer-register/otp-verify/refresh) ставят cookie
+  (`HttpOnly; SameSite=Lax; Path=/; Secure в production; MaxAge=REFRESH_TTL_DAYS`)
+  и НЕ возвращают refreshToken в JSON-теле (иначе XSS вычитывает его из ответа).
+  `POST /auth/refresh` и `POST /auth/logout` читают токен из cookie; тело
+  `{refreshToken}` — легаси-фолбэк для не-браузерных клиентов (опционально, тело может
+  отсутствовать). `SameSite=Lax` закрывает CSRF: браузер не прикладывает cookie
+  к cross-site POST. Logout идемпотентен: cookie гасится всегда, без токена — no-op.
+- `POST /auth/logout` — отзыв refresh-семьи (cookie или легаси-тело).
 - Гость: **OTP-вход (R1.2b)** — `POST /auth/otp-request` (код 6 цифр в Telegram привязанному
   аккаунту, иначе на email; TTL 5 мин, ≤5 попыток, ≤3 запроса/мин на identifier) →
   `POST /auth/otp-verify` → access+refresh для роли `CUSTOMER`. Тенант — slug из тела
@@ -123,17 +131,17 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
-| POST | `/auth/login` | public | email+пароль → `{accessToken, refreshToken, user}` |
-| POST | `/auth/register` | public | регистрация staff-пользователя тенанта |
-| POST | `/auth/refresh` | public | refresh → новая пара (ротация семьи; исходы — см. «Авторизация») |
-| POST | `/auth/logout` | public | отзыв refresh-токена; тело `{refreshToken}`, ответ — **201 с пустым телом** |
+| POST | `/auth/login` | public | email+пароль → `{accessToken, user}`; refresh — httpOnly-cookie `refresh_token` (**S3**) |
+| POST | `/auth/register` | public | регистрация staff-пользователя тенанта (refresh — cookie, **S3**) |
+| POST | `/auth/refresh` | public | refresh по cookie (тело `{refreshToken}` — легаси-фолбэк) → `{accessToken}` + новая cookie (ротация семьи; исходы — см. «Авторизация») |
+| POST | `/auth/logout` | public | отзыв refresh-семьи по cookie (тело — легаси); cookie гасится, ответ — **201 с пустым телом** |
 | GET | `/auth/me` | auth | текущий пользователь |
 | PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1); для CUSTOMER карточка `customers` синхронизируется в той же транзакции (B2) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
 | POST | `/auth/avatar` | auth (любая роль, включая CUSTOMER) | загрузить свой аватар (O1): multipart-поле `file` (jpeg/png/webp ≤5 МБ, magic bytes — та же валидация, что у фото меню) → **201** `{data:{user}}` с обновлённым `avatarUrl`; правила — см. «Аватар» ниже |
 | POST | `/auth/customer-entry` | public | **deprecated (R1.2b): `410 GONE`** — вход по знанию телефона закрыт; используйте OTP |
 | POST | `/auth/otp-request` | public | запрос OTP-кода входа: `{identifier, tenant?, email?}` → `201 {channel, expiresAt}` (код — только в mock/dev ответе); ≤3/мин на identifier. **S1:** `email` учитывается только если аккаунт по identifier НЕ найден (новый гость); у существующего аккаунта код уходит на его каналы (Telegram/его email), нет каналов → 422 |
-| POST | `/auth/otp-verify` | public | проверка кода: `{identifier, code, tenant?, name?, email?}` → пара токенов CUSTOMER; неверный → 401, истёк/использован → 422, лимит → 429. **S1:** `email` — подсказка identity только для нового гостя; у существующего аккаунта email берётся из аккаунта |
-| POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
+| POST | `/auth/otp-verify` | public | проверка кода: `{identifier, code, tenant?, name?, email?}` → токены CUSTOMER (refresh — cookie, **S3**); неверный → 401, истёк/использован → 422, лимит → 429. **S1:** `email` — подсказка identity только для нового гостя; у существующего аккаунта email берётся из аккаунта |
+| POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → токены CUSTOMER (refresh — cookie, **S3**) |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
 | POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |
 | POST | `/auth/password-change` | auth (парольный аккаунт, любая роль) | `{currentPassword, newPassword}` (min 8) → **201** `{data:{user}}`; смена пароля, чужие refresh-семьи гасятся |

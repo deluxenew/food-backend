@@ -28,6 +28,27 @@
 - Access-JWT несёт claim `familyId` (id текущей refresh-семьи; старые токены без него
   обрабатываются безопасным фолбэком).
 
+## Refresh-токен — httpOnly-cookie (S3, P0)
+
+Раньше пара токенов возвращалась в JSON-теле, а фронтенд хранил refreshToken в
+JS-доступной cookie — XSS вычитывал долгоживущий токен и угонял refresh-семью.
+Исправление (`src/common/http/refresh-cookie.ts`):
+
+- **Тело больше не содержит refreshToken**: все эндпоинты выдачи пары
+  (login/register/customer-register/otp-verify/refresh) ставят httpOnly-cookie
+  `refresh_token` и возвращают только accessToken (+user).
+- Флаги cookie: `HttpOnly` (document.cookie не видит), `SameSite=Lax` (браузер не
+  прикладывает cookie к cross-site POST → CSRF на refresh/logout закрыт),
+  `Path=/`, `Secure` в production, `MaxAge=REFRESH_TTL_DAYS` (дефолт 7 дней).
+- `POST /auth/refresh` / `POST /auth/logout`: токен читается из cookie; тело
+  `{refreshToken}` — легаси-фолбэк для не-браузерных клиентов (опционально, тело
+  может отсутствовать вовсе). Logout идемпотентен: cookie гасится всегда.
+- CORS `credentials: true` уже включён; фронтенд шлёт запросы с
+  `credentials: 'include'` (см. frontend docs/security.md).
+- Доказано e2e `auth-refresh-cookie.e2e-spec.ts` (T1–T4) и юнит
+  `refresh-cookie.spec.ts`; обновлены refresh-race/staff-flow/password-change e2e
+  (токен доставётся из Set-Cookie).
+
 ## Смена и установка пароля (O2)
 
 - `POST /auth/password-change` — только парольные аккаунты: scrypt-verify текущего
