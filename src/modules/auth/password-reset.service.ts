@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq, gt, isNull, ne } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { passwordResetTokens } from '../../database/schema/public/password-reset-tokens';
 import { configuration } from '../../config/configuration';
@@ -19,10 +19,21 @@ function hashToken(token: string): string {
 }
 
 /**
+ * S4: ЕДИНЫЙ нейтральный ответ запроса сброса — одинаков для неизвестного
+ * аккаунта, аккаунта без email и успешной отправки (защита от перечисления
+ * аккаунтов и утечки email; раньше были явные 404/422 и email в сообщении).
+ */
+const NEUTRAL_RESET_MESSAGE =
+  'Если аккаунт с такими email или телефоном существует, ссылка для сброса пароля отправлена на почту аккаунта.';
+
+/**
  * Восстановление пароля клиента через email.
  * Идентификатор запроса — email или телефон (связка почта-телефон в аккаунте):
  * по email или телефону находим пользователя и шлём ссылку сброса на его почту.
- * Токен одноразовый, хранится как sha256-хеш, живёт PASSWORD_RESET_TTL_MINUTES.
+ * Токен одноразовый, хранится как sha256-хэш, живёт PASSWORD_RESET_TTL_MINUTES.
+ *
+ * S4: ответ запроса нейтрален и не раскрывает существование аккаунта;
+ * consume токена сброса атомарный (claim-ом UPDATE ... RETURNING).
  */
 @Injectable()
 export class PasswordResetService {
@@ -34,9 +45,9 @@ export class PasswordResetService {
   ) {}
 
   /**
-   * Запрос ссылки сброса. При отсутствии аккаунта или привязанной почты
-   * отвечаем понятной ошибкой (демо-проект: приоритет — обратная связь;
-   * про перебор аккаунтов см. комментарий внутри).
+   * Запрос ссылки сброса. S4: неизвестный идентификатор или аккаунт без почты —
+   * тихий no-op с ТОЖЕ САМЫМ нейтральным ответом (нет перечисления аккаунтов,
+   * нет утечки email: сообщение не содержит адрес и не отличает исходы).
    */
   async requestReset(identifier: string): Promise<{ message: string }> {
     const raw = identifier.trim();
@@ -45,16 +56,9 @@ export class PasswordResetService {
       ? await this.users.findByEmail(raw)
       : await this.users.findByPhone(normalizePhone(raw));
 
-    // ВНИМАНИЕ: явные ошибки раскрывают факт существования аккаунта. Для
-    // продакшена здесь стоит возвращать нейтральный 200 и не слать ничего.
-    if (!user) {
-      throw new AppError(ErrorCode.NOT_FOUND, 'Аккаунт не найден. Проверьте email или телефон.');
-    }
-    if (!user.email) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'К аккаунту не привязана электронная почта — восстановите доступ через поддержку.',
-      );
+    // Нет аккаунта или нет привязанной почты — ничего не шлём, ответ нейтрален.
+    if (!user?.email) {
+      return { message: NEUTRAL_RESET_MESSAGE };
     }
 
     const token = randomBytes(48).toString('base64url');
@@ -79,18 +83,29 @@ export class PasswordResetService {
         `Если вы не запрашивали сброс, просто проигнорируйте это письмо.`,
     });
 
-    return { message: `Ссылка для сброса пароля отправлена на ${user.email}.` };
+    return { message: NEUTRAL_RESET_MESSAGE };
   }
 
-  /** Сброс пароля по токену из письма. Гасит сессии пользователя. */
+  /**
+   * Сброс пароля по токену из письма. Гасит сессии пользователя.
+   * S4: consume атомарный — claim-ом `UPDATE ... WHERE usedAt IS NULL
+   * AND expiresAt > now RETURNING`: конкурентные сбросы одного токена
+   * выигрывают ровно один раз (раньше был race select-then-update).
+   */
   async resetPassword(token: string, newPassword: string): Promise<{ message: string }> {
-    const rows = await db
-      .select()
-      .from(passwordResetTokens)
-      .where(eq(passwordResetTokens.tokenHash, hashToken(token)))
-      .limit(1);
-    const row = rows[0];
-    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) {
+    const claimed = await db
+      .update(passwordResetTokens)
+      .set({ usedAt: new Date() })
+      .where(
+        and(
+          eq(passwordResetTokens.tokenHash, hashToken(token)),
+          isNull(passwordResetTokens.usedAt),
+          gt(passwordResetTokens.expiresAt, new Date()),
+        ),
+      )
+      .returning({ id: passwordResetTokens.id, userId: passwordResetTokens.userId });
+    const row = claimed[0];
+    if (!row) {
       throw new AppError(ErrorCode.TOKEN_INVALID, 'Ссылка сброса недействительна или истекла');
     }
 
@@ -100,7 +115,6 @@ export class PasswordResetService {
     }
 
     await this.users.setPassword(user.id, await this.password.hash(newPassword));
-    await db.update(passwordResetTokens).set({ usedAt: new Date() }).where(eq(passwordResetTokens.id, row.id));
     // Остальные токены сброса этого пользователя больше не действуют.
     await db
       .delete(passwordResetTokens)

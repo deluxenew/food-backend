@@ -142,8 +142,8 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | POST | `/auth/otp-request` | public | запрос OTP-кода входа: `{identifier, tenant?, email?}` → `201 {channel, expiresAt}` (код — только в mock/dev ответе); ≤3/мин на identifier. **S1:** `email` учитывается только если аккаунт по identifier НЕ найден (новый гость); у существующего аккаунта код уходит на его каналы (Telegram/его email), нет каналов → 422 |
 | POST | `/auth/otp-verify` | public | проверка кода: `{identifier, code, tenant?, name?, email?}` → токены CUSTOMER (refresh — cookie, **S3**); неверный → 401, истёк/использован → 422, лимит → 429. **S1:** `email` — подсказка identity только для нового гостя; у существующего аккаунта email берётся из аккаунта |
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → токены CUSTOMER (refresh — cookie, **S3**) |
-| POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
-| POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |
+| POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → **201** нейтральное сообщение; письмо на почту аккаунта. **S4:** неизвестный identifier / аккаунт без почты — тихий no-op с ТЕМ ЖЕ ответом (нет перечисления аккаунтов), email в ответе не раскрывается |
+| POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма. **S4:** consume атомарный (claim) — конкурентный сброс одного токена: ровно один 201, второй 401 TOKEN_INVALID |
 | POST | `/auth/password-change` | auth (парольный аккаунт, любая роль) | `{currentPassword, newPassword}` (min 8) → **201** `{data:{user}}`; смена пароля, чужие refresh-семьи гасятся |
 | POST | `/auth/password-set` | auth (только passwordless-гость) | `{newPassword}` (min 8) → **201** `{data:{user}}`; апгрейд до парольного аккаунта (`hasPassword=true`) |
 

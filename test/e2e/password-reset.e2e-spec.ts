@@ -92,10 +92,12 @@ describe('регистрация клиента и восстановление 
     const userId = (reg.body as AuthResponse).data.user.id;
 
     // Запрос ссылки по телефону — письмо уходит на почту аккаунта.
+    // S4: ответ нейтрален — email аккаунта в сообщении НЕ раскрывается.
     mailedTokens = [];
     const req1 = await http().post(`${API}/auth/password-request`).send({ identifier: phone });
     expect(req1.status).toBe(201);
-    expect((req1.body as { data: { message: string } }).data.message).toContain(email);
+    const message1 = (req1.body as { data: { message: string } }).data.message;
+    expect(message1).not.toContain(email);
     expect(mailedTokens).toHaveLength(1);
 
     // В БД только sha256-хеш, ровно одна строка на пользователя.
@@ -136,15 +138,46 @@ describe('регистрация клиента и восстановление 
     expect((newLogin.body as AuthResponse).data.user.role).toBe('CUSTOMER');
   });
 
-  it('неизвестный идентификатор при сбросе — 404, мусорный токен — 401', async () => {
+  it('S4: неизвестный идентификатор — нейтральный 201 без писем; мусорный токен — 401', async () => {
+    mailedTokens = [];
     const unknown = await http()
       .post(`${API}/auth/password-request`)
       .send({ identifier: `nobody-${Date.now()}@probe.local` });
-    expect(unknown.status).toBe(404);
+    // Перечисление закрыто: статус/сообщение НЕ отличаются от успешного запроса.
+    expect(unknown.status).toBe(201);
+    expect((unknown.body as { data: { message: string } }).data.message).toContain('аккаунт');
+    expect(mailedTokens).toHaveLength(0);
 
     const badToken = await http()
       .post(`${API}/auth/password-reset`)
       .send({ token: 'invalid-but-long-' + 'x'.repeat(40), password: 'Xx123456!' });
     expect(badToken.status).toBe(401);
+  });
+
+  it('S4: конкурентный сброс одного токена — ровно один 201, второй 401 (атомарный claim)', async () => {
+    const phone = '+7600' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
+    const email = `e2e-race-${Date.now()}@probe.local`;
+    const reg = await http()
+      .post(`${API}/auth/customer-register?tenant=${TENANT}`)
+      .send({ name: 'Гоня Цикл', email, phone, password: 'Start123!' });
+    expect(reg.status).toBe(201);
+
+    mailedTokens = [];
+    await http().post(`${API}/auth/password-request`).send({ identifier: email }).expect(201);
+    const token = mailedTokens[0];
+
+    // Две одновременно идущие мутации одного токена: claim выигрывает один.
+    const [first, second] = await Promise.all([
+      http().post(`${API}/auth/password-reset`).send({ token, password: 'RaceA123!' }),
+      http().post(`${API}/auth/password-reset`).send({ token, password: 'RaceB123!' }),
+    ]);
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual([201, 401]);
+
+    // Проигравший не применил свой пароль: вход работает только паролем победителя.
+    const winnerPassword = first.status === 201 ? 'RaceA123!' : 'RaceB123!';
+    const loserPassword = first.status === 201 ? 'RaceB123!' : 'RaceA123!';
+    await http().post(`${API}/auth/login`).send({ email, password: winnerPassword }).expect(201);
+    await http().post(`${API}/auth/login`).send({ email, password: loserPassword }).expect(401);
   });
 });
