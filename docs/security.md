@@ -131,6 +131,25 @@ JS-доступной cookie — XSS вычитывал долгоживущий
   `tenant-register-throttle.e2e-spec.ts` (T1: 4-я регистрация/час → 429;
   T2: успешная регистрация → 201).
 
+## Рекламные креативы: stored XSS (S7, P1)
+
+`imageUrl`/`ctaUrl` рекламных креативов рендерятся в `href`/`img` на витрине.
+`z.string().url()` пропускает `javascript:`/`data:`/`vbscript:` (валидные URL
+с точки зрения парсинга) — отравленный креатив исполнил бы скрипт в браузере
+жертвы. Меры:
+
+- **Backend**: protocol-refine в `creativeCreateSchema`
+  (`src/modules/ads/dto/ads.dto.ts`) — только `http:`/`https:`-протоколы,
+  иначе `422 VALIDATION_ERROR`.
+- **Frontend** (defense-in-depth): `safeExternalUrl()` (`app/utils/safe-url.ts`)
+  в `BannerCreative`/`PopupCreative` — пропускает внутренние relative-маршруты
+  (`/path`, mock-кампании) и http/https; `javascript:`/`data:`/protocol-relative
+  (`//host`) → ссылка не рендерится; `rel="noopener noreferrer"` на ссылках
+  `target="_blank"`.
+- Доказано юнит `ads.dto.spec.ts` (backend), `safe-url.spec.ts` +
+  `ads-creative-xss.spec.ts` (frontend, рендер компонентов) и e2e
+  `platform-ads.e2e-spec.ts` T9 (javascript:/data: → 422; https проходит).
+
 ## Смена и установка пароля (O2)
 
 - `POST /auth/password-change` — только парольные аккаунты: scrypt-verify текущего

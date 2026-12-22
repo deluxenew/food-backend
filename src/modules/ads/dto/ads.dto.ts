@@ -23,12 +23,32 @@ export const campaignUpdateSchema = campaignCreateSchema.partial();
 /** UUID-параметры маршрутов платформы (B-SA4): :id кампании, :creativeId. */
 export const uuidParamSchema = z.string().uuid();
 
+/**
+ * S7: внешний URL только http/https. z.string().url() пропускает javascript:/
+ * data:/vbscript: (валидные URL по парсингу) — а ctaUrl/imageUrl рендерятся
+ * в href/img на витрине → stored XSS. Protocol-refine закрывает вектор.
+ */
+const externalUrlSchema = z
+  .string()
+  .url()
+  .refine(
+    (value) => {
+      try {
+        const protocol = new URL(value).protocol;
+        return protocol === 'http:' || protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    'URL должен быть http или https',
+  );
+
 export const creativeCreateSchema = z.object({
   title: z.string().min(1).max(200),
   description: z.string().max(500).nullable().optional(),
-  imageUrl: z.string().url().nullable().optional(),
+  imageUrl: externalUrlSchema.nullable().optional(),
   ctaText: z.string().max(100).nullable().optional(),
-  ctaUrl: z.string().url().nullable().optional(),
+  ctaUrl: externalUrlSchema.nullable().optional(),
   sortOrder: z.number().int().optional(),
 });
 

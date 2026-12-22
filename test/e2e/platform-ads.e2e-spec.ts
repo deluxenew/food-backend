@@ -12,6 +12,7 @@
  * T6 — ошибки: неизвестная кампания/креатив → 404; невалидный uuid → 422.
  * T7 — аудит: campaign.deleted / creative.deleted.
  * T8 — доступ: токен владельца точки → 403.
+ * T9 — S7: javascript:/data: ctaUrl/imageUrl → 422; https проходит.
  */
 import { eq, like } from 'drizzle-orm';
 import express from 'express';
@@ -192,5 +193,36 @@ describe('реклама платформы: удаление и статист�
     await http().get(`${API}/platform/ads/stats`).set(auth(ownerToken)).expect(403);
     await http().delete(`${API}/platform/ads/${randomUUID()}`).set(auth(ownerToken)).expect(403);
     await http().delete(`${API}/platform/ads/${randomUUID()}/creatives/${randomUUID()}`).set(auth(ownerToken)).expect(403);
+  });
+
+  it('T9: S7 — javascript:/data: ctaUrl и imageUrl → 422; https проходит', async () => {
+    const created = await http()
+      .post(`${API}/platform/ads`)
+      .set(auth(adminToken))
+      .send({ name: 'E2E Ads XSS', type: 'BANNER', placement: 'CART' })
+      .expect(201);
+    const campaignId = (created.body as { data: { id: string } }).data.id;
+
+    // Stored XSS-векторы отклоняются на валидации DTO.
+    await http()
+      .post(`${API}/platform/ads/${campaignId}/creatives`)
+      .set(auth(adminToken))
+      .send({ title: 'XSS', ctaUrl: 'javascript:alert(1)' })
+      .expect(422);
+    await http()
+      .post(`${API}/platform/ads/${campaignId}/creatives`)
+      .set(auth(adminToken))
+      .send({ title: 'XSS', imageUrl: 'data:text/html,<script>alert(1)</script>' })
+      .expect(422);
+
+    // Легитимный URL проходит (refine не слишком строгий).
+    await http()
+      .post(`${API}/platform/ads/${campaignId}/creatives`)
+      .set(auth(adminToken))
+      .send({ title: 'OK', ctaUrl: 'https://example.com/promo' })
+      .expect(201);
+
+    // Каскадная очистка кампании (afterAll тоже покрыт pattern 'E2E Ads %').
+    await http().delete(`${API}/platform/ads/${campaignId}`).set(auth(adminToken)).expect(200);
   });
 });

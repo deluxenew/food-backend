@@ -494,6 +494,9 @@ orders/queueItems (deadlock-free порядок локов).
 Глобальная кампания «My Home 3D» ведёт на **внешний продукт** (D): `ctaUrl` —
 абсолютный URL (`MY_HOME_3D_URL`, дефолт `https://myhome3d.ru`), НЕ `/menu`;
 `imageUrl = null`. Креативы кампании идемпотентно обновляются при повторном seed.
+`imageUrl`/`ctaUrl` креативов — только протоколы `http:`/`https:` (**S7**):
+`javascript:`/`data:`/`vbscript:` отклоняются валидацией DTO → `422 VALIDATION_ERROR`
+(stored XSS-вектор через href на витрине).
 
 ### Платформа — реклама: удаление и статистика (SUPER_ADMIN, B-SA4)
 
