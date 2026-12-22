@@ -36,25 +36,35 @@ export interface OtpChannelInput {
   identifierIsEmail: boolean;
   /** chatId привязанного аккаунта (users.telegramChatId), если есть. */
   telegramChatId: string | null;
-  /** Email аккаунта, если пользователь найден. */
+  /** S1: аккаунт по identifier найден (существующий пользователь). */
+  accountFound: boolean;
+  /** Email аккаунта, если пользователь найден и почта привязана. */
   userEmail: string | null;
-  /** Явный email из запроса (новый гость). */
+  /** Явный email из запроса — учитывается ТОЛЬКО для нового гостя (S1). */
   explicitEmail?: string | null;
 }
 
 /**
- * Канал кода: telegram — если аккаунт привязан; иначе email (явный из запроса,
- * или аккаунта, или сам identifier-email). Нет канала — 422 (нечего отправить).
+ * Канал кода (S1 — защита от подмены email при OTP-захвате):
+ *  - аккаунт найден → ТОЛЬКО его собственные каналы: привязанный Telegram,
+ *    иначе email аккаунта. `explicitEmail` из запроса ИГНОРИРУЕТСЯ (иначе
+ *    атакующий отправляет код себе и угоняет passwordless-аккаунт жертвы);
+ *  - аккаунта нет (новый гость) → явный email из запроса либо сам
+ *    identifier-email;
+ * нет канала — 422 (нечего отправить). Сообщение нейтрально: факт
+ * существования аккаунта по нему не раскрывается.
  */
 export function resolveOtpChannel(input: OtpChannelInput): { channel: OtpChannel; target: string } {
   if (input.telegramChatId) {
     return { channel: 'telegram', target: input.telegramChatId };
   }
-  const email = input.explicitEmail ?? input.userEmail ?? (input.identifierIsEmail ? input.identifier : null);
+  const email = input.accountFound
+    ? input.userEmail
+    : (input.explicitEmail ?? (input.identifierIsEmail ? input.identifier : null));
   if (!email) {
     throw new AppError(
       ErrorCode.VALIDATION_ERROR,
-      'Не указан email для получения кода. Укажите email или привяжите Telegram.',
+      'Нет канала для отправки кода: привяжите email или Telegram к аккаунту либо укажите email нового гостя.',
     );
   }
   return { channel: 'email', target: email.trim().toLowerCase() };

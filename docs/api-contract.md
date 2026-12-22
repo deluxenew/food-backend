@@ -51,7 +51,10 @@
 - Гость: **OTP-вход (R1.2b)** — `POST /auth/otp-request` (код 6 цифр в Telegram привязанному
   аккаунту, иначе на email; TTL 5 мин, ≤5 попыток, ≤3 запроса/мин на identifier) →
   `POST /auth/otp-verify` → access+refresh для роли `CUSTOMER`. Тенант — slug из тела
-  или `?tenant=`. Парольный аккаунт после кода → `401` (вход с паролем); существующий
+  или `?tenant=`. **S1:** `email` в обоих запросах работает только для нового гостя;
+  у существующего аккаунта канал кода и email берётся исключительно из аккаунта
+  (подсказка запроса игнорируется — защита от угона passwordless-аккаунта). Парольный
+  аккаунт после кода → `401` (вход с паролем); существующий
   гость → токены; новый телефон/email → создание CUSTOMER + карточка (append-only, A2).
   Неверный код → `401`; истёк/использован → `422`; лимит попыток → `429`.
   Легаси `POST /auth/customer-entry` (вход по одному знанию телефона) → **`410 GONE`**.
@@ -128,8 +131,8 @@ TTL ключей — 24 ч; брошенный «в процессе» запр�
 | PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1); для CUSTOMER карточка `customers` синхронизируется в той же транзакции (B2) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |
 | POST | `/auth/avatar` | auth (любая роль, включая CUSTOMER) | загрузить свой аватар (O1): multipart-поле `file` (jpeg/png/webp ≤5 МБ, magic bytes — та же валидация, что у фото меню) → **201** `{data:{user}}` с обновлённым `avatarUrl`; правила — см. «Аватар» ниже |
 | POST | `/auth/customer-entry` | public | **deprecated (R1.2b): `410 GONE`** — вход по знанию телефона закрыт; используйте OTP |
-| POST | `/auth/otp-request` | public | запрос OTP-кода входа: `{identifier, tenant?, email?}` → `201 {channel, expiresAt}` (код — только в mock/dev ответе); ≤3/мин на identifier |
-| POST | `/auth/otp-verify` | public | проверка кода: `{identifier, code, tenant?, name?, email?}` → пара токенов CUSTOMER; неверный → 401, истёк/использован → 422, лимит → 429 |
+| POST | `/auth/otp-request` | public | запрос OTP-кода входа: `{identifier, tenant?, email?}` → `201 {channel, expiresAt}` (код — только в mock/dev ответе); ≤3/мин на identifier. **S1:** `email` учитывается только если аккаунт по identifier НЕ найден (новый гость); у существующего аккаунта код уходит на его каналы (Telegram/его email), нет каналов → 422 |
+| POST | `/auth/otp-verify` | public | проверка кода: `{identifier, code, tenant?, name?, email?}` → пара токенов CUSTOMER; неверный → 401, истёк/использован → 422, лимит → 429. **S1:** `email` — подсказка identity только для нового гостя; у существующего аккаунта email берётся из аккаунта |
 | POST | `/auth/customer-register` | public | клиент витрины паролем: email+телефон+пароль (+`?tenant=slug`) → пара токенов CUSTOMER |
 | POST | `/auth/password-request` | public | `{identifier}` (email или телефон) → запрос ссылки сброса (письмо на почту аккаунта) |
 | POST | `/auth/password-reset` | public | `{token, password}` → сброс пароля по токену из письма |

@@ -70,14 +70,23 @@ export const passwordSetSchema = z.object({
   newPassword: z.string().min(8, 'Пароль минимум 8 символов').max(200),
 });
 
-/** R1.2b: запрос OTP-кода {identifier, tenant?, email?} — tenant резолвится также из ?tenant=. */
+/**
+ * R1.2b: запрос OTP-кода {identifier, tenant?, email?} — tenant резолвится также из ?tenant=.
+ * S1: email учитывается ТОЛЬКО если аккаунт по identifier не найден (новый гость);
+ * для существующего аккаунта код уходит исключительно на его каналы
+ * (привязанный Telegram, иначе email аккаунта).
+ */
 export const otpRequestSchema = z.object({
   identifier: z.string().min(1, 'Укажите телефон или email').max(200),
   tenant: z.string().regex(/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/, 'tenant: slug точки').optional(),
   email: z.string().email().max(200).optional(),
 });
 
-/** R1.2b: проверка OTP-кода {identifier, code, tenant?, name?, email?}. */
+/**
+ * R1.2b: проверка OTP-кода {identifier, code, tenant?, name?, email?}.
+ * S1: email — подсказка identity ТОЛЬКО для нового гостя; у существующего
+ * аккаунта email берётся исключительно из аккаунта.
+ */
 export const otpVerifySchema = z.object({
   identifier: z.string().min(1, 'Укажите телефон или email').max(200),
   code: z.string().regex(/^\d{6}$/, 'Код — 6 цифр'),

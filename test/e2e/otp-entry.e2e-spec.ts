@@ -20,8 +20,10 @@ import request from 'supertest';
 import { AppModule } from '../../src/app.module';
 import { db } from '../../src/database/connection';
 import { users } from '../../src/database/schema/public/users';
+import { tenants } from '../../src/database/schema/public/tenants';
 import { otpCodes } from '../../src/database/schema/public/otp-codes';
 import { hashOtpCode } from '../../src/modules/auth/otp-code';
+import { MailService } from '../../src/common/mail/mail.service';
 import { resetConfiguration } from '../../src/config/configuration';
 import { eq } from 'drizzle-orm';
 
@@ -43,6 +45,14 @@ interface ErrorBody {
 }
 
 let app: INestApplication;
+/** S1: перехват «отправленных» писем (подмена MailService) — адресата кода. */
+const sentMails: { to: string; subject: string }[] = [];
+const mailCapture = {
+  async send(mail: { to: string; subject: string; text: string }): Promise<{ sent: boolean }> {
+    sentMails.push({ to: mail.to, subject: mail.subject });
+    return { sent: true };
+  },
+};
 
 function http(): request.Agent {
   return request(app.getHttpServer());
@@ -89,7 +99,10 @@ describe('R1.2b: OTP-вход клиента (e2e)', () => {
     process.env.SMTP_ENABLED = 'false';
     resetConfiguration();
 
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(MailService)
+      .useValue(mailCapture)
+      .compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('api');
     app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1', prefix: 'v' });
@@ -200,5 +213,75 @@ describe('R1.2b: OTP-вход клиента (e2e)', () => {
       .send({ name: 'Легаси', phone: randomPhone() });
     expect(res.status).toBe(410);
     expect((res.body as ErrorBody).error.code).toBe('GONE');
+  });
+
+  it('T7 (S1): подмена email у существующего гостя — код НЕ уходит атакующему, verify не угоняет', async () => {
+    await clearThrottle();
+    const phone = randomPhone();
+    const victimEmail = uniqueEmail('otp-s1-victim');
+    const attackerEmail = uniqueEmail('otp-s1-attacker');
+
+    // Жертва: гостевой аккаунт phone + email (создан легитимным OTP-входом:
+    // email передаётся и в request, и в verify — как делает фронтенд).
+    const first = await requestCode(phone, victimEmail);
+    const created = await http()
+      .post(`${API}/auth/otp-verify`)
+      .send({ identifier: phone, code: first.code!, tenant: SLUG, name: 'Жертва', email: victimEmail });
+    expect(created.status).toBe(201);
+    const victimId = (created.body as AuthBody).data.user.id;
+    expect((created.body as AuthBody).data.user.email).toBe(victimEmail);
+
+    // Атака: запрос кода на телефон жертвы с ЧУЖИМ explicitEmail.
+    sentMails.length = 0;
+    const issued = await requestCode(phone, attackerEmail);
+    expect(issued.channel).toBe('email');
+    // Код ушёл ТОЛЬКО на почту аккаунта жертвы — атакующий его не получил.
+    expect(sentMails.map((m) => m.to)).toEqual([victimEmail]);
+
+    // В проде атакующий не знает код (он ушёл жертве) → verify дал бы 401.
+    // В тест-окружении код открыт в ответе, но identity НЕ подменяется:
+    // подсказка email атакующего при verify игнорируется — email из аккаунта.
+    const attempt = await http()
+      .post(`${API}/auth/otp-verify`)
+      .send({ identifier: phone, code: issued.code!, tenant: SLUG, email: attackerEmail });
+    expect(attempt.status).toBe(201);
+    const data = (attempt.body as AuthBody).data;
+    expect(data.user.id).toBe(victimId);
+    expect(data.user.email).toBe(victimEmail); // НЕ attackerEmail
+    expect(sentMails.map((m) => m.to)).not.toContain(attackerEmail);
+  });
+
+  it('T8 (S1): у существующего гостя нет каналов (email/telegram) → 422, код не отправляется', async () => {
+    await clearThrottle();
+    const phone = randomPhone();
+    const attackerEmail = uniqueEmail('otp-s1-t8');
+
+    // Прямая вставка passwordless-гостя без email (легитимный путь так не создать).
+    const [tenant] = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.slug, SLUG)).limit(1);
+    await db.insert(users).values({
+      phone,
+      email: null,
+      passwordHash: null,
+      name: 'Без каналов',
+      role: 'CUSTOMER',
+      tenantId: tenant!.id,
+    });
+
+    sentMails.length = 0;
+    const res = await http()
+      .post(`${API}/auth/otp-request`)
+      .send({ identifier: phone, tenant: SLUG, email: attackerEmail });
+    expect(res.status).toBe(422);
+    expect(sentMails).toHaveLength(0); // ничего не отправлено, explicitEmail проигнорирован
+  });
+
+  it('T9 (S1): новый identifier — explicitEmail работает как раньше (код на явный email)', async () => {
+    await clearThrottle();
+    const phone = randomPhone();
+    const explicit = uniqueEmail('otp-s1-t9');
+    sentMails.length = 0;
+    const issued = await requestCode(phone, explicit);
+    expect(issued.channel).toBe('email');
+    expect(sentMails.map((m) => m.to)).toEqual([explicit]);
   });
 });

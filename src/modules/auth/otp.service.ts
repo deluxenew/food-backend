@@ -66,6 +66,9 @@ export class OtpService {
       identifier: key,
       identifierIsEmail: isEmail,
       telegramChatId: user?.telegramChatId ?? null,
+      // S1: существующий аккаунт → код только на его каналы; explicitEmail
+      // учитывается лишь для нового гостя (accountFound=false).
+      accountFound: user != null,
       userEmail: user?.email ?? null,
       explicitEmail,
     });
@@ -163,10 +166,13 @@ export class OtpService {
       throw new AppError(ErrorCode.VALIDATION_ERROR, 'Код уже использован');
     }
 
-    // Идентичность: телефон — нормализованный key; email — key или подсказка из запроса.
+    // Идентичность: телефон — нормализованный key. S1: email существующего
+    // аккаунта берётся ТОЛЬКО из аккаунта (подсказка запроса игнорируется —
+    // иначе атакующий привязал бы свой email к чужому аккаунту через код);
+    // для нового гостя — подсказка запроса.
     const existing = isEmail ? await this.users.findByEmail(key) : await this.users.findByPhone(key);
     const phone = isEmail ? (existing?.phone ?? null) : key;
-    const email = isEmail ? key : (existing?.email ?? opts.email ?? null);
+    const email = isEmail ? key : existing ? existing.email : (opts.email ?? null);
     return this.auth.completeOtpCustomer(
       tenantSlug,
       { phone, email, name: opts.name ?? existing?.name ?? 'Гость' },

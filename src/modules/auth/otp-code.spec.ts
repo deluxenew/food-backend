@@ -31,40 +31,77 @@ describe('normalizeOtpIdentifier (R1.2b)', () => {
   });
 });
 
-describe('resolveOtpChannel (R1.2b)', () => {
+describe('resolveOtpChannel (R1.2b + S1: защита от подмены email)', () => {
   it('telegram приоритетнее email, когда аккаунт привязан', () => {
     expect(
       resolveOtpChannel({
         identifier: '+79001112233',
         identifierIsEmail: false,
         telegramChatId: 'chat-1',
+        accountFound: true,
         userEmail: 'a@b.local',
       }),
     ).toEqual({ channel: 'telegram', target: 'chat-1' });
   });
 
-  it('fallback-цепочка email: явный → аккаунта → сам identifier', () => {
+  it('S1: существующий аккаунт — explicitEmail из запроса ИГНОРИРУЕТСЯ, код на почту аккаунта', () => {
+    // Атакующий подставил свой email вместо почты жертвы — target не меняется.
     expect(
       resolveOtpChannel({
         identifier: '+79001112233',
         identifierIsEmail: false,
         telegramChatId: null,
+        accountFound: true,
         userEmail: 'acc@b.local',
+        explicitEmail: 'New@B.local',
+      }).target,
+    ).toBe('acc@b.local');
+  });
+
+  it('S1: у существующего аккаунта нет каналов (email/telegram) → 422, explicitEmail игнорируется', () => {
+    expect(() =>
+      resolveOtpChannel({
+        identifier: '+79001112233',
+        identifierIsEmail: false,
+        telegramChatId: null,
+        accountFound: true,
+        userEmail: null,
+        explicitEmail: 'attacker@evil.local',
+      }),
+    ).toThrowError(/канал/);
+  });
+
+  it('новый гость: явный email работает, иначе identifier-email', () => {
+    expect(
+      resolveOtpChannel({
+        identifier: '+79001112233',
+        identifierIsEmail: false,
+        telegramChatId: null,
+        accountFound: false,
+        userEmail: null,
         explicitEmail: 'New@B.local',
       }).target,
     ).toBe('new@b.local');
     expect(
-      resolveOtpChannel({ identifier: '+79001112233', identifierIsEmail: false, telegramChatId: null, userEmail: 'acc@b.local' })
-        .target,
-    ).toBe('acc@b.local');
-    expect(
-      resolveOtpChannel({ identifier: 'User@B.local', identifierIsEmail: true, telegramChatId: null, userEmail: null }).target,
+      resolveOtpChannel({
+        identifier: 'User@B.local',
+        identifierIsEmail: true,
+        telegramChatId: null,
+        accountFound: false,
+        userEmail: null,
+      }).target,
     ).toBe('user@b.local');
   });
 
-  it('нет канала доставки → 422', () => {
+  it('нет канала доставки → 422 (новый гость по телефону без email)', () => {
     expect(() =>
-      resolveOtpChannel({ identifier: '+79001112233', identifierIsEmail: false, telegramChatId: null, userEmail: null }),
+      resolveOtpChannel({
+        identifier: '+79001112233',
+        identifierIsEmail: false,
+        telegramChatId: null,
+        accountFound: false,
+        userEmail: null,
+      }),
     ).toThrowError(/email/);
   });
 });
