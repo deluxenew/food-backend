@@ -450,16 +450,20 @@ describe('админ-меню (e2e)', () => {
     expect((res.body as { data: { id: string; deleted: boolean } }).data).toEqual({ id: categoryId, deleted: true });
   });
 
-  it('загрузка фото: png → 201 с абсолютным URL; txt → 415; >5 МБ → 413', async () => {
+  it('загрузка фото: png → 201 с записью реестра (category=menu); txt → 415; >5 МБ → 413', async () => {
     const ok = await demoAdmin()
       .post(`${API}/admin/menu/uploads`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .attach('file', TINY_PNG, 'pixel.png')
       .expect(201);
-    const url = (ok.body as { data: { url: string } }).data.url;
-    expect(url).toMatch(/^https?:\/\//);
-    expect(url).toContain('/uploads/');
-    expect(url.endsWith('.png')).toBe(true);
+    const data = (ok.body as { data: { id: string; category: string; url: string } }).data;
+    expect(data.id).toBeTruthy();
+    expect(data.category).toBe('menu');
+    expect(data.url).toMatch(/^https?:\/\//);
+    expect(data.url).toContain('/uploads/');
+    // Фаза 3: ключ реестра tenant-<tid>/menu/<uuid>.png (статика /uploads/<key>).
+    expect(data.url).toContain('/menu/');
+    expect(data.url.endsWith('.png')).toBe(true);
 
     const badType = await demoAdmin()
       .post(`${API}/admin/menu/uploads`)
@@ -482,6 +486,77 @@ describe('админ-меню (e2e)', () => {
       .attach('file', Buffer.alloc(5 * 1024 * 1024 + 1, 1), 'big.png');
     expect(tooBig.status).toBe(413);
     expect(tooBig.body.error.code).toBe('FILE_TOO_LARGE');
+  });
+
+  it('imageId товара: фото → imageId → imageUrl; чужой uuid → 422; null очищает', async () => {
+    // Самодостаточная категория: shared categoryId мягко удалён предыдущим тестом.
+    const cat = await demoAdmin()
+      .post(`${API}/admin/menu/categories`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'Е2E-ImageId', slug: `e2e-img-${randomUUID().slice(0, 8)}` })
+      .expect(201);
+    const imageCategoryId = (cat.body as { data: { id: string } }).data.id;
+
+    const up = await demoAdmin()
+      .post(`${API}/admin/menu/uploads`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .attach('file', TINY_PNG, 'product-photo.png')
+      .expect(201);
+    const file = (up.body as { data: { id: string; url: string } }).data;
+
+    const created = await demoAdmin()
+      .post(`${API}/admin/menu/products`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({
+        categoryId: imageCategoryId,
+        name: 'Товар с imageId',
+        slug: `e2e-img-${randomUUID().slice(0, 8)}`,
+        priceKopecks: 15000,
+        imageId: file.id,
+      })
+      .expect(201);
+    const createdData = (created.body as { data: { id: string; imageUrl: string | null } }).data;
+    expect(createdData.imageUrl).toBe(file.url);
+
+    // imageId приоритетнее imageUrl (legacy): оба переданы → побеждает imageId.
+    const patched = await demoAdmin()
+      .patch(`${API}/admin/menu/products/${createdData.id}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ imageUrl: 'http://legacy.test/old.png', imageId: file.id })
+      .expect(200);
+    expect((patched.body as { data: { imageUrl: string | null } }).data.imageUrl).toBe(file.url);
+
+    // PATCH imageId: null → очистить картинку.
+    const cleared = await demoAdmin()
+      .patch(`${API}/admin/menu/products/${createdData.id}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ imageId: null })
+      .expect(200);
+    expect((cleared.body as { data: { imageUrl: string | null } }).data.imageUrl).toBeNull();
+
+    // Нет такого файла (uuid валиден, строки нет) → 422 VALIDATION_ERROR {imageId}.
+    const missing = await demoAdmin()
+      .post(`${API}/admin/menu/products`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({
+        categoryId: imageCategoryId,
+        name: 'Товар с чужим imageId',
+        slug: `e2e-img-${randomUUID().slice(0, 8)}`,
+        priceKopecks: 15000,
+        imageId: randomUUID(),
+      });
+    expect(missing.status).toBe(422);
+    expect(missing.body.error.code).toBe('VALIDATION_ERROR');
+    expect(missing.body.error.details.imageId).toBeTruthy();
+
+    await demoAdmin()
+      .delete(`${API}/admin/menu/products/${createdData.id}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .expect(200);
+    await demoAdmin()
+      .delete(`${API}/admin/menu/categories/${imageCategoryId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .expect(200);
   });
 });
 

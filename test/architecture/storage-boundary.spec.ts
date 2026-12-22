@@ -3,7 +3,7 @@
  *
  * Правило: контроллеры (src/modules, *.controller.ts) НЕ импортируют
  * src/common/storage/** (StorageModule/провайдеры/StorageProvider).
- * Доступ к хранилищу — только через DI-сервисы (FilesService, MenuUploadService,
+ * Доступ к хранилищу — только через DI-сервисы (FilesService,
  * AvatarUploadService и т.п.), которые инжектят токен STORAGE_PROVIDER.
  * Контроллер работает с сервисом — провайдер остаётся детали реализации.
  */

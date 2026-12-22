@@ -18,7 +18,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { requireTenantId } from '../../common/tenant-required';
 import { zodPipe } from '../../common/pipes/zod-validation.pipe';
 import { MenuService } from './menu.service';
-import { MenuUploadService } from './menu-upload.service';
+import { FilesService } from '../files/files.service';
 import {
   availabilitySchema,
   categoryCreateSchema,
@@ -67,7 +67,7 @@ export class PublicMenuController {
 export class AdminMenuController {
   constructor(
     private readonly menu: MenuService,
-    private readonly uploads: MenuUploadService,
+    private readonly files: FilesService,
   ) {}
 
   @Get('categories')
@@ -183,15 +183,19 @@ export class AdminMenuController {
     return this.menu.deleteModifierOption(requireId(tenant), modifierId, optionId);
   }
 
-  /** Загрузка фото меню: multipart-поле "file", jpeg/png/webp, до 5 МБ. */
+  /**
+   * Загрузка фото меню: multipart-поле "file", jpeg/png/webp, до 5 МБ.
+   * Фаза 3: через FilesService (category 'menu') — объект в провайдере
+   * хранилища + запись реестра. Ответ — запись реестра `{id, category, url, …}`;
+   * `id` используется как `imageId` в POST/PATCH /admin/menu/products.
+   */
   @Post('uploads')
   @UseInterceptors(uploadPhotoInterceptor)
   async uploadPhoto(
     @CurrentTenant() tenant: { id: string } | undefined,
     @UploadedFile() file: Express.Multer.File | undefined,
   ) {
-    const url = await this.uploads.saveUpload(requireId(tenant), file);
-    return { url };
+    return this.files.upload(requireId(tenant), 'menu', file, file?.originalname);
   }
 }
 

@@ -61,6 +61,16 @@ getSignedUrl) и две реализации:
 Арх-правило (`test/architecture/storage-boundary.spec.ts`): контроллеры НЕ импортируют
 `src/common/storage/**` — провайдер инжектится только в DI-сервисы.
 
+Потребители провайдера (фаза 3):
+- `FilesService` (`modules/files`) — фото меню и менеджер файлов тенанта: объект в
+  провайдере + строка реестра (tenant-схема, `withTenantTx`); ключ `tenant-<tid>/<category>/…`.
+  `POST /admin/menu/uploads` больше не пишет на диск напрямую (`MenuUploadService` удалён);
+  `imageId` товара резолвится в `imageUrl` в той же транзакции, что и запись товара.
+- `AvatarUploadService` (`modules/auth`) — аватары: стабильный ключ `avatars/<userId>.<ext>`
+  БЕЗ тенантового префикса и БЕЗ строки реестра (контент public-пользователя;
+  `public.users.tenantId` nullable — SUPER_ADMIN без тенанта; перезапись фиксированного слота).
+  Отклонение от спеки (`tenant-<tid>/avatar/<userId>.<ext>`) задокументировано в security.md.
+
 ## ID и время
 
 - Все id — uuid v4 (`defaultRandom()` в drizzle, `uuid` в SQL-миграциях).

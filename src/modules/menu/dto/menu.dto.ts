@@ -22,6 +22,14 @@ export const categoryCreateSchema = z.object({
 
 export const categoryPatchSchema = categoryCreateSchema.partial();
 
+/**
+ * Ссылка на файл из реестра (менеджер файлов, `/tenant/files`): резолвится
+ * в imageUrl товара внутри той же транзакции. Patch-семантика: отсутствует —
+ * не менять; null — очистить; uuid — URL живого файла (нет/чужой/удалён →
+ * 422 VALIDATION_ERROR `{imageId}`). Приоритет над `imageUrl` (legacy-путь).
+ */
+export const imageIdSchema = z.string().uuid().nullable().optional();
+
 export const productCreateSchema = z.object({
   categoryId: z.string().uuid(),
   name: z.string().min(1).max(200),
@@ -30,6 +38,7 @@ export const productCreateSchema = z.object({
   priceKopecks: z.number().int().nonnegative(),
   oldPriceKopecks: z.number().int().nonnegative().nullable().optional(),
   imageUrl: z.string().max(500).optional(),
+  imageId: imageIdSchema,
   isAvailable: z.boolean().default(true),
   preparationTimeMin: z.number().int().min(1).max(180).default(10),
   weightGrams: z.number().int().positive().nullable().optional(),

@@ -4,6 +4,7 @@ import type { SignOptions } from 'jsonwebtoken';
 import { configuration } from '../../config/configuration';
 import { JWT_AUDIENCE, JWT_ISSUER } from '../../common/auth/jwt-options';
 import { MailService } from '../../common/mail/mail.service';
+import { StorageModule } from '../../common/storage/storage.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { AvatarUploadService } from './avatar-upload.service';
@@ -33,6 +34,7 @@ import { OtpService } from './otp.service';
     }),
     TenantsModule,
     NotificationsModule,
+    StorageModule,
   ],
   controllers: [AuthController],
   providers: [AuthService, OtpService, PasswordService, PasswordResetService, TokensService, UsersRepository, AvatarUploadService, MailService],

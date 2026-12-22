@@ -9,6 +9,7 @@ import { modifierOptions } from '../../database/schema/tenant/modifier-options';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { kopecksToRubbles } from '../../common/money/money';
 import { writeOutboxEvent } from '../outbox/outbox.service';
+import { FilesService } from '../files/files.service';
 import type {
   CategoryCreateDto,
   CategoryPatchDto,
@@ -104,6 +105,8 @@ export interface PublicMenuCategory {
 
 @Injectable()
 export class MenuService {
+  constructor(private readonly files: FilesService) {}
+
   /** Публичное меню (только доступные позиции), кэш Redis 60с. */
   async getMenu(tenantId: string): Promise<PublicMenuCategory[]> {
     const cached = await redis.get(menuCacheKey(tenantId));
@@ -244,6 +247,22 @@ export class MenuService {
     );
   }
 
+  /**
+   * Картинка товара: imageId — ссылка на живой файл реестра (резолв URL в той
+   * же транзакции; нет/чужой/удалён → 422 VALIDATION_ERROR `{imageId}`),
+   * null — очистить, undefined — оставить переданный imageUrl (legacy-путь).
+   */
+  private async resolveImageUrl(
+    tx: TenantTx,
+    tenantId: string,
+    imageId: string | null | undefined,
+    directUrl: string | undefined,
+  ): Promise<string | null | undefined> {
+    if (imageId === undefined) return directUrl;
+    if (imageId === null) return null;
+    return this.files.resolveUrlInTx(tx, tenantId, imageId);
+  }
+
   async createProduct(tenantId: string, dto: ProductCreateDto) {
     return withTenantTx(tenantId, async (tx) => {
       // Категория должна существовать и быть НЕ удалённой.
@@ -256,9 +275,13 @@ export class MenuService {
 
       assertOldPrice(dto.priceKopecks, dto.oldPriceKopecks);
 
+      // imageId (ссылка на реестр файлов) приоритетнее imageUrl; null — очистить.
+      const { imageId, ...rest } = dto;
+      const imageUrl = await this.resolveImageUrl(tx, tenantId, imageId, rest.imageUrl);
+
       let row: (typeof products.$inferSelect) | undefined;
       try {
-        [row] = await tx.insert(products).values({ ...dto, tenantId }).returning();
+        [row] = await tx.insert(products).values({ ...rest, imageUrl, tenantId }).returning();
       } catch (error) {
         if (isUniqueViolation(error)) throw slugConflict('Товар', dto.slug);
         throw error;
@@ -330,11 +353,16 @@ export class MenuService {
       const effectiveOld = dto.oldPriceKopecks !== undefined ? dto.oldPriceKopecks : existing.oldPriceKopecks;
       assertOldPrice(effectivePrice, effectiveOld);
 
+      // imageId (ссылка на реестр файлов) приоритетнее imageUrl; patch-семантика:
+      // undefined — не менять, null — очистить (резолв в той же транзакции).
+      const { imageId, ...rest } = dto;
+      const imageUrl = await this.resolveImageUrl(tx, tenantId, imageId, rest.imageUrl);
+
       let rows: (typeof products.$inferSelect)[];
       try {
         rows = await tx
           .update(products)
-          .set({ ...dto, updatedAt: new Date() })
+          .set({ ...rest, imageUrl, updatedAt: new Date() })
           .where(and(eq(products.id, id), eq(products.tenantId, tenantId), isNull(products.deletedAt)))
           .returning();
       } catch (error) {

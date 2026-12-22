@@ -1,24 +1,17 @@
 /**
- * Юнит: AvatarUploadService (O1) — хранение аватаров в реальном fs
- * (временный каталог, конфигурация замокана):
- *  - валидный png → файл UPLOAD_DIR/avatars/<userId>.png, URL /uploads/avatars/...;
- *  - перезагрузка другим расширением → старый файл удаляется;
- *  - перезагрузка тем же расширением → файл просто перезаписан;
- *  - API_PUBLIC_URL задан → абсолютный URL;
- *  - невалидный файл (нет/формат) → ошибка валидации, файл НЕ пишется.
+ * Юнит: AvatarUploadService (O1, фаза 3) — хранение аватаров через
+ * StorageProvider (реальный LocalStorageProvider во временном каталоге):
+ *  - валидный png → UPLOAD_DIR/avatars/<userId>.png, URL /uploads/avatars/…;
+ *  - перезагрузка другим расширением → старый объект удаляется;
+ *  - API_PUBLIC_URL задан → абсолютный URL (getPublicUrl провайдера);
+ *  - невалидный файл (нет/подделка формата) → ошибка валидации, файл НЕ пишется;
+ *  - previousUrl с чужим именем не ломает перезагрузку (best-effort delete).
  */
-import { mkdtemp, readdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-const configMock = vi.hoisted(() => ({ uploadDir: '', apiBase: '' }));
-
-vi.mock('../../config/configuration', () => ({
-  configuration: () => ({ UPLOAD_DIR: configMock.uploadDir, API_PUBLIC_URL: configMock.apiBase }),
-  resetConfiguration: () => {},
-}));
-
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { LocalStorageProvider } from '../../common/storage/local.storage';
 import { AvatarUploadService } from './avatar-upload.service';
 import { ErrorCode } from '../../common/errors/app-error';
 
@@ -34,15 +27,18 @@ function jpegFile(): { buffer: Buffer; mimetype: string; size: number } {
 
 const USER_ID = '550e8400-e29b-41d4-a716-0000000000aa';
 
-describe('AvatarUploadService (O1)', () => {
+describe('AvatarUploadService (O1, StorageProvider)', () => {
   let dir: string;
   let service: AvatarUploadService;
 
   beforeEach(async () => {
     dir = await mkdtemp(path.join(tmpdir(), 'avatar-upload-unit-'));
-    configMock.uploadDir = dir;
-    configMock.apiBase = '';
-    service = new AvatarUploadService();
+    // Пустой базовый URL → относительные URL (как до выноса в провайдер).
+    service = new AvatarUploadService(new LocalStorageProvider(dir, ''));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
   });
 
   async function avatarsDir(): Promise<string[]> {
@@ -67,8 +63,8 @@ describe('AvatarUploadService (O1)', () => {
   });
 
   it('API_PUBLIC_URL задан → абсолютный URL', async () => {
-    configMock.apiBase = 'http://api.test/';
-    const url = await service.saveAvatar(USER_ID, pngFile());
+    const absolute = new AvatarUploadService(new LocalStorageProvider(dir, 'http://api.test/'));
+    const url = await absolute.saveAvatar(USER_ID, pngFile());
     expect(url).toBe(`http://api.test/uploads/avatars/${USER_ID}.png`);
   });
 
@@ -83,13 +79,7 @@ describe('AvatarUploadService (O1)', () => {
     expect(await avatarsDir()).toEqual([]);
   });
 
-  it('previousUrl с чужим именем не ломает перезагрузку (best-effort unlink)', async () => {
-    await writeFile(path.join(dir, 'avatars', 'stale.jpg'), 'x').catch(async () => {
-      // каталога может ещё не быть — создаём явно
-      const { mkdir } = await import('node:fs/promises');
-      await mkdir(path.join(dir, 'avatars'), { recursive: true });
-      await writeFile(path.join(dir, 'avatars', 'stale.jpg'), 'x');
-    });
+  it('previousUrl с чужим именем не ломает перезагрузку (best-effort delete)', async () => {
     const url = await service.saveAvatar(USER_ID, pngFile(), '/uploads/avatars/stale.jpg');
     expect(url).toBe(`/uploads/avatars/${USER_ID}.png`);
     expect(await avatarsDir()).toEqual([`${USER_ID}.png`]);

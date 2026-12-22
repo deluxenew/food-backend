@@ -90,6 +90,8 @@ const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../auth/staff-invite-code', // staff → чистый хелпер кода инвайта
   '../loyalty/loyalty-processor', // диспетчер outbox → начисление баллов за COMPLETED (R2.1a)
   '../client-data/own-customer', // loyalty → резолв своей карточки клиента (дедупликация R1.4b)
+  '../files/files.module', // menu → FilesModule (DI FilesService: uploads фото меню)
+  '../files/files.service', // menu → FilesService (upload/resolveUrlInTx для imageId)
 ]);
 
 describe('архитектурные границы', () => {

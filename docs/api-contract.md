@@ -205,11 +205,12 @@ Multipart-загрузка собственного аватара — **люб�
   (`POST /admin/menu/uploads`): **JPEG/PNG/WebP ≤5 МБ**, magic bytes должны
   соответствовать заявленному mimetype. Нет файла → `422 VALIDATION_ERROR`;
   >5 МБ → `413 FILE_TOO_LARGE`; иной тип/magic-bytes → `415 FILE_TYPE_INVALID`.
-- Хранение: `UPLOAD_DIR/avatars/<userId>.<ext>` — имя фиксировано на
-  пользователя; повторная загрузка перезаписывает слот, файл СТАРОГО
-  расширения удаляется. Статика отдаётся ВНЕ `/api`-префикса по пути
-  `/uploads/...` с заголовком `Cross-Origin-Resource-Policy: cross-origin`
-  (как фото меню).
+- Хранение (фаза 3 — через `StorageProvider`): local-провайдер — `UPLOAD_DIR/avatars/<userId>.<ext>`
+  (`yandex_cloud` — объект `avatars/<userId>.<ext>` в бакете, публичный URL `<endpoint>/<bucket>/…`);
+  имя фиксировано на пользователя; повторная загрузка перезаписывает слот, файл СТАРОГО
+  расширения удаляется (best-effort). Тенантового префикса и строки в реестре `files` НЕТ:
+  аватар — контент public-пользователя (SUPER_ADMIN вообще без tenantId). Статика local-провайдера
+  отдаётся ВНЕ `/api`-префикса по пути `/uploads/...` с заголовком `Cross-Origin-Resource-Policy: cross-origin`.
 - Ответ: `201 {data:{user}}` — UserResponse с обновлённым
   `avatarUrl: string | null` (URL вида `/uploads/avatars/<userId>.<ext>`;
   до загрузки — `null`; фронтенд рисует fallback по инициалам).
@@ -295,8 +296,8 @@ Multipart-загрузка собственного аватара — **люб�
 | DELETE | `/admin/menu/categories/:id` | soft-delete; есть живые товары → `409 CONFLICT` `{productsCount}`; иначе `200 {data:{id,deleted:true}}` |
 | GET | `/admin/menu/products` | список товаров (без удалённых) |
 | GET | `/admin/menu/products/:id` | сырая строка товара + `modifiers[]` с `options[]` (копейки числом); чужой/удалённый → 404 |
-| POST | `/admin/menu/products` | создать товар; категория должна быть живая (иначе 422); `oldPriceKopecks ≤ priceKopecks` → 422; дубль slug → `409 CONFLICT` `{slug}`; `icon` — `set:name` ≤64, `null`/отсутствует допустимы |
-| PATCH | `/admin/menu/products/:id` | обновить товар (oldPrice проверяется по эффективным значениям); `icon`: отсутствует — не менять, `null` — очистить |
+| POST | `/admin/menu/products` | создать товар; категория должна быть живая (иначе 422); `oldPriceKopecks ≤ priceKopecks` → 422; дубль slug → `409 CONFLICT` `{slug}`; `icon` — `set:name` ≤64, `null`/отсутствует допустимы; `imageId` (uuid) — URL живого файла реестра (`/tenant/files`), резолвится в `imageUrl` в той же транзакции, приоритетнее `imageUrl` (нет/чужой/удалён → `422 VALIDATION_ERROR` `{imageId}`) |
+| PATCH | `/admin/menu/products/:id` | обновить товар (oldPrice проверяется по эффективным значениям); `icon`: отсутствует — не менять, `null` — очистить; `imageId`: отсутствует — не менять, `null` — очистить картинку, uuid — URL живого файла (нет/чужой/удалён → `422` `{imageId}`) |
 | DELETE | `/admin/menu/products/:id` | soft-delete (`deletedAt`); история заказов не трогается; `200 {data:{id,deleted:true}}` |
 | PUT | `/admin/menu/products/:id/availability` | вкл/выкл доступность |
 | POST | `/admin/menu/products/:id/modifiers` | добавить модификатор товару → **агрегат** `{...modifier, options: []}` |
@@ -305,7 +306,7 @@ Multipart-загрузка собственного аватара — **люб�
 | POST | `/admin/menu/modifiers/:id/options` | создать опцию; дефолтных больше `maxSelect` → 422; ответ — агрегат `{...modifier, options: [...]}` (включая новую) |
 | PATCH | `/admin/menu/modifiers/:modifierId/options/:optionId` | обновить опцию (цепочка владения option→modifier→tenant; чужая → 404; лимит дефолтов → 422); ответ — агрегат `{...modifier, options: [...]}` |
 | DELETE | `/admin/menu/modifiers/:modifierId/options/:optionId` | удалить опцию (цепочка владения; чужая → 404); `{data:{id,deleted:true}}` |
-| POST | `/admin/menu/uploads` | multipart-поле `file` (jpeg/png/webp, ≤5 МБ) → `201 {data:{url}}` абсолютный; >5 МБ → `413 FILE_TOO_LARGE`; иной тип → `415 FILE_TYPE_INVALID`; magic-bytes не совпадают с заявленным mimetype → `415 FILE_TYPE_INVALID` |
+| POST | `/admin/menu/uploads` | multipart-поле `file` (jpeg/png/webp, ≤5 МБ) → `201 {data:{id, category, url, contentType, sizeBytes, originalName, createdAt}}` — запись реестра файлов тенанта (category `menu`; `id` используется как `imageId` в POST/PATCH товаров); URL абсолютный; >5 МБ → `413 FILE_TOO_LARGE`; иной тип → `415 FILE_TYPE_INVALID`; magic-bytes не совпадают с заявленным mimetype → `415 FILE_TYPE_INVALID` |
 
 > **Единый контракт мутаций модификаторов/опций**: все четыре мутации (POST/PATCH
 > модификатора, POST/PATCH опции) возвращают **агрегат** — полную строку модификатора
@@ -314,7 +315,7 @@ Multipart-загрузка собственного аватара — **люб�
 
 > Admin-CRUD принимает `priceKopecks` (целое) и возвращает сырые строки БД с `priceKopecks` числом — см. раздел «Деньги» ниже.
 > Все мутации инвалидируют кэш `menu:{tenantId}` (витрина отражает изменения сразу) и пишут outbox-событие `menu.updated` (aggregateType `menu`, только `/staff`-комната).
-> Загруженные фото отдаются статикой `/uploads/<tenantId>/<uuid>.<ext>` ВНЕ `/api`-префикса, с заголовком `Cross-Origin-Resource-Policy: cross-origin`; базовый URL — `API_PUBLIC_URL` (env).
+> Загруженные фото меню отдаются статикой `/uploads/tenant-<tenantId>/menu/<uuid>.<ext>` ВНЕ `/api`-префикса, с заголовком `Cross-Origin-Resource-Policy: cross-origin`; базовый URL — `API_PUBLIC_URL` (env). Аватары — `/uploads/avatars/<userId>.<ext>` (стабильный ключ, см. раздел «Аватар»).
 
 ### Заказы — `/orders`
 

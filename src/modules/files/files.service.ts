@@ -6,7 +6,7 @@ import type { MulterFile } from '../../common/uploads/image-file';
 import { assertImageFile } from '../../common/uploads/image-file';
 import { STORAGE_PROVIDER } from '../../common/storage/storage.module';
 import type { StorageProvider } from '../../common/storage/storage-provider';
-import { withTenantTx } from '../../database/with-tenant-tx';
+import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { files, type FILE_CATEGORIES } from '../../database/schema/tenant/files';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import type { FileCategoryDto } from './dto/files.dto';
@@ -111,6 +111,26 @@ export class FilesService {
       }
       return toRecord(row);
     });
+  }
+
+  /**
+   * URL живого файла реестра для вставки в другие таблицы (imageId товара
+   * меню → imageUrl). Изоляция та же, что у getById: id + tenantId + не удалён.
+   * Нет/чужой/удалён → 422 VALIDATION_ERROR (details.imageId): ссылка на
+   * чужой файл недопустима (запрет «проноса» картинок между тенантами).
+   * Вызывается внутри ЧУЖОЙ транзакции (tx из меню-сервиса) — атомарность
+   * резолва и записи товара в одной транзакции.
+   */
+  async resolveUrlInTx(tx: TenantTx, tenantId: string, fileId: string): Promise<string> {
+    const [row] = await tx
+      .select()
+      .from(files)
+      .where(and(eq(files.id, fileId), eq(files.tenantId, tenantId), isNull(files.deletedAt)))
+      .limit(1);
+    if (!row) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, 'Файл не найден или удалён', { imageId: fileId });
+    }
+    return row.url;
   }
 
   /** Сводка: суммарный размер и число живых файлов (основа квоты, фаза 5). */

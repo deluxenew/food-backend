@@ -182,6 +182,26 @@ describe('FilesService', () => {
     await expect(service.getById('t-1', 'nope')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
   });
 
+  it('resolveUrlInTx: живой файл → URL; own-транзакция НЕ открывается', async () => {
+    reset();
+    mocks.selectRows = [{ id: 'f-9', url: 'https://storage.test/tenant-t-1/menu/a.png' }];
+    const service = makeService();
+    // tx передаётся извне (транзакция меню-сервиса) — withTenantTx не вызывается.
+    const url = await service.resolveUrlInTx(makeFakeTx() as never, 't-1', 'f-9');
+    expect(url).toBe('https://storage.test/tenant-t-1/menu/a.png');
+    expect(mocks.txCalls).toEqual([]);
+  });
+
+  it('resolveUrlInTx: нет/чужой/удалён → VALIDATION_ERROR {imageId}', async () => {
+    reset();
+    mocks.selectRows = [];
+    const service = makeService();
+    await expect(service.resolveUrlInTx(makeFakeTx() as never, 't-1', 'f-9')).rejects.toMatchObject({
+      code: ErrorCode.VALIDATION_ERROR,
+      details: { imageId: 'f-9' },
+    });
+  });
+
   it('getUsage: сумма и счётчик живых файлов', async () => {
     reset();
     mocks.selectRows = [{ usedBytes: 250, fileCount: 3 }];
