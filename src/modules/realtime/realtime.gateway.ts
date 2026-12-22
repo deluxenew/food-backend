@@ -234,14 +234,19 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
   }
 
   /**
-   * Scope-фильтр sync:resume (переопределяемый):
-   *  - /staff, /platform: eq(tenantId) — все события тенанта;
+   * Scope-фильтр sync:resume (переопределяемый; может быть async — S8:
+   * /staff COURIER резолвит свои доставки через БД):
+   *  - /staff (OWNER/MANAGER/STAFF), /platform: eq(tenantId) — все события тенанта;
    *  - /client: только свои подписанные заказы;
+   *  - /staff COURIER: только свои назначения (см. StaffGateway);
    *  - null — пустой scope, в БД не ходим (см. registerResume);
    *  - undefined — без тенантового фильтра (не должно случаться: auth всегда с tenantId либо null-scope).
    */
-  protected buildResumeCondition(_socket: Socket, tenantId: string | null): SQL | null | undefined {
-    if (tenantId) return eq(outboxEvents.tenantId, tenantId);
+  protected buildResumeCondition(
+    _socket: Socket,
+    _auth: AuthenticatedContext,
+  ): SQL | null | undefined | Promise<SQL | null | undefined> {
+    if (_auth.tenantId) return eq(outboxEvents.tenantId, _auth.tenantId);
     return undefined;
   }
 
@@ -268,7 +273,7 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
         const auth = await this.awaitReady(socket);
         if (!auth) return; // auth не completed/провален — сокет отключается, молча игнорируем
         const after = typeof input?.sequence === 'number' ? input.sequence : 0;
-        const condition = this.buildResumeCondition(socket, auth.tenantId);
+        const condition = await this.buildResumeCondition(socket, auth);
         if (condition === null) {
           // Пустой scope (например, клиент без подписок) — не ходим в БД.
           socket.emit('sync:events', { events: [] });

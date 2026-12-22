@@ -1,10 +1,11 @@
 import { WebSocketGateway } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import type { Socket } from 'socket.io';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull, type SQL } from 'drizzle-orm';
 import { RealtimeGatewayBase, type AuthenticatedContext } from './realtime.gateway';
 import { ConnectionRegistry } from './connection-registry';
 import { ClientGateway } from './client.gateway';
+import { courierResumeScope } from './courier-resume-scope';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
@@ -74,6 +75,35 @@ export class StaffGateway extends RealtimeGatewayBase {
         // Ошибки валидации/доступа не роняют сокет курьера.
       }
     });
+  }
+
+  /**
+   * S8: scope sync:resume для COURIER — только свои назначения и связанные
+   * заказы (чужие события точки курьеру не реплеятся). Нет профиля/доставок
+   * → пустой scope (events: [] без похода в outbox). OWNER/MANAGER/STAFF —
+   * базовое поведение (события тенанта).
+   */
+  protected override async buildResumeCondition(socket: Socket, auth: AuthenticatedContext): Promise<SQL | null | undefined> {
+    if (auth.role !== 'COURIER' || !auth.tenantId || !auth.userId) {
+      return super.buildResumeCondition(socket, auth);
+    }
+    const tenantId = auth.tenantId;
+    const userId = auth.userId;
+    const rows = await withTenantTx(tenantId, async (tx) => {
+      const [courier] = await tx
+        .select({ id: couriers.id })
+        .from(couriers)
+        .where(and(eq(couriers.userId, userId), eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+        .limit(1);
+      if (!courier) return [];
+      return tx
+        .select({ id: deliveryOrders.id, orderId: deliveryOrders.orderId })
+        .from(deliveryOrders)
+        .where(eq(deliveryOrders.courierId, courier.id));
+    });
+    const deliveryIds = rows.map((r) => r.id);
+    const orderIds = rows.map((r) => r.orderId).filter((id): id is string => Boolean(id));
+    return courierResumeScope(deliveryIds, orderIds);
   }
 
   protected async authenticate(socket: Socket): Promise<AuthenticatedContext | null> {

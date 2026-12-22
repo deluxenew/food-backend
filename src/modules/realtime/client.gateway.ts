@@ -164,7 +164,7 @@ export class ClientGateway extends RealtimeGatewayBase {
    * Scope sync:resume у /client: только заказы, на которые сокет подписан.
    * Пустой Set → null (не ходить в БД, вернуть пустой список).
    */
-  protected override buildResumeCondition(socket: Socket, _tenantId: string | null) {
+  protected override buildResumeCondition(socket: Socket, _auth: AuthenticatedContext) {
     const ids: Set<string> = socket.data.subscribedOrderIds ?? new Set();
     if (ids.size === 0) return null;
     return and(eq(outboxEvents.aggregateType, 'order'), inArray(outboxEvents.aggregateId, [...ids]));

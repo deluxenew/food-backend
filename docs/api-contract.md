@@ -381,7 +381,7 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 | GET | `/tenant/delivery` | TENANT_OWNER, MANAGER | список доставок |
 | GET | `/tenant/couriers` | TENANT_OWNER, MANAGER, STAFF | справочник курьеров точки |
 | POST | `/tenant/delivery/:id/assign` | TENANT_OWNER, MANAGER | назначить курьера |
-| PATCH | `/tenant/delivery/:id/status` | TENANT_OWNER, MANAGER, COURIER | статус доставки |
+| PATCH | `/tenant/delivery/:id/status` | TENANT_OWNER, MANAGER, COURIER | статус доставки; **S8**: COURIER — только назначение своего курьерского профиля (`couriers.userId`), чужая доставка → `403 FORBIDDEN` (проверка до переходов статуса) |
 
 Вне зоны → `422 DELIVERY_OUT_OF_ZONE`. `deliveryAddress.lat/lon` **опциональны**: если координат нет
 (витрина отдаёт только текст), проверка зоны и дистанция пропускаются, тариф = базовый.

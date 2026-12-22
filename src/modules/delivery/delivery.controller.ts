@@ -45,10 +45,17 @@ export class DeliveryController {
   @Roles('TENANT_OWNER', 'MANAGER', 'COURIER')
   async updateStatus(
     @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string; role: string } | undefined,
     @Param('id') id: string,
     @Body(zodPipe({ body: deliveryStatusUpdateSchema })) dto: DeliveryStatusUpdateDto,
   ) {
-    return this.delivery.updateDeliveryStatus(requireTenantId(tenant), id, dto.status);
+    // S8: COURIER меняет статус только своего назначения (ownership — в сервисе).
+    return this.delivery.updateDeliveryStatus(
+      requireTenantId(tenant),
+      id,
+      dto.status,
+      user ? { role: user.role, userId: user.id } : undefined,
+    );
   }
 }
 

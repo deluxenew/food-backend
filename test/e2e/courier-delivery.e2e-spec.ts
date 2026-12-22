@@ -13,14 +13,21 @@
  *      включает доставленную (count≥1, totalTariff>0, period echo).
  * T4 — RBAC/гейты: без токена → 401; OWNER на /courier/delivery → 403;
  *      earnings с from>to → 422.
+ * T5 — S8: курьер меняет статус чужой доставки (не его назначения) → 403.
  * Замечание: throttle на курьерских маршрутах не задан (глобальный 300/мин).
  */
+import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
+import { eq } from 'drizzle-orm';
 import { AppModule } from '../../src/app.module';
+import { db } from '../../src/database/connection';
+import { withTenantTx } from '../../src/database/with-tenant-tx';
+import { tenants } from '../../src/database/schema/public/tenants';
+import { deliveryOrders } from '../../src/database/schema/tenant/delivery-orders';
 
 const API = '/api/v1';
 const SLUG = 'demo-shaurma';
@@ -50,9 +57,16 @@ interface LoginBody {
 let app: INestApplication;
 let courierToken: string;
 let ownerToken: string;
+let tenantId: string;
 
 function http(): request.Agent {
   return request(app.getHttpServer());
+}
+
+function randomPhone(): string {
+  let digits = '';
+  for (let i = 0; i < 10; i++) digits += String(randomInt(0, 10));
+  return `+7${digits}`;
 }
 
 async function login(email: string): Promise<string> {
@@ -68,6 +82,8 @@ describe('R1.1a: курьерская лента/деталь/earnings (e2e)', (
     app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1', prefix: 'v' });
     app.use(express.json({ limit: '1mb' }));
     await app.init();
+    const [tenant] = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.slug, SLUG)).limit(1);
+    tenantId = tenant!.id;
     courierToken = await login('courier@demo.local');
     ownerToken = await login('owner@demo.local');
   });
@@ -194,5 +210,38 @@ describe('R1.1a: курьерская лента/деталь/earnings (e2e)', (
       .set('Authorization', `Bearer ${courierToken}`)
       .set('X-Tenant-Slug', SLUG)
       .expect(422);
+  });
+
+  it('T5: S8 — курьер меняет статус чужой доставки → 403', async () => {
+    // Свежая доставка гостевого заказа: WAITING, courierId NULL (не курьера).
+    const menu = await http().get(`${API}/menu`).set('X-Tenant-Slug', SLUG).expect(200);
+    const productId = (menu.body as { data: Array<{ products: Array<{ id: string }> }> }).data[0]!.products[0]!.id;
+    const order = await http()
+      .post(`${API}/orders`)
+      .set('X-Tenant-Slug', SLUG)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        orderType: 'DELIVERY',
+        customerPhone: randomPhone(),
+        deliveryAddress: { lat: 55.75, lon: 37.6, text: 'ул. S8, 1' },
+        items: [{ productId, quantity: 2 }],
+      })
+      .expect(201);
+    const orderId = (order.body as { data: { id: string } }).data.id;
+
+    const rows = await withTenantTx(tenantId, async (tx) =>
+      tx.select({ id: deliveryOrders.id }).from(deliveryOrders).where(eq(deliveryOrders.orderId, orderId)).limit(1),
+    );
+    const deliveryId = rows[0]?.id;
+    expect(deliveryId).toBeTruthy();
+
+    // Ownership-проверка (S8) стоит до проверки переходов: чужая доставка → 403.
+    const patch = await http()
+      .patch(`${API}/tenant/delivery/${deliveryId}/status`)
+      .set('Authorization', `Bearer ${courierToken}`)
+      .set('X-Tenant-Slug', SLUG)
+      .send({ status: 'PICKED_UP' });
+    expect(patch.status).toBe(403);
+    expect((patch.body as { error?: { code?: string } }).error?.code).toBe('FORBIDDEN');
   });
 });

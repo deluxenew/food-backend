@@ -38,7 +38,7 @@ export class PlatformGateway extends RealtimeGatewayBase {
   }
 
   /** sync:resume у /platform: только глобальные события (tenantId IS NULL). */
-  protected override buildResumeCondition(_socket: Socket, _tenantId: string | null) {
+  protected override buildResumeCondition(_socket: Socket, _auth: AuthenticatedContext) {
     return isNull(outboxEvents.tenantId);
   }
 }

@@ -362,11 +362,14 @@ export class DeliveryService {
   /**
    * Статус доставки: PICKED_UP → DELIVERING → DELIVERED.
    * DELIVERING/DELIVERED синхронизируют статус заказа (та же транзакция).
+   * S8: actor с ролью COURIER — только назначение, привязанное к его
+   * курьерскому профилю (couriers.userId); чужая доставка → 403.
    */
   async updateDeliveryStatus(
     tenantId: string,
     deliveryId: string,
     to: 'PICKED_UP' | 'DELIVERING' | 'DELIVERED',
+    actor?: { role: string; userId: string },
   ): Promise<DeliveryResponse> {
     return withTenantTx(tenantId, async (tx) => {
       const locked = await tx
@@ -377,6 +380,18 @@ export class DeliveryService {
         .limit(1);
       const delivery = locked[0];
       if (!delivery) throw new AppError(ErrorCode.NOT_FOUND, 'Доставка не найдена');
+
+      // S8: курьер — только своё назначение (проверка до переходов статуса).
+      if (actor?.role === 'COURIER') {
+        const [profile] = await tx
+          .select({ id: couriers.id })
+          .from(couriers)
+          .where(and(eq(couriers.userId, actor.userId), eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+          .limit(1);
+        if (!profile || profile.id !== delivery.courierId) {
+          throw new AppError(ErrorCode.FORBIDDEN, 'Доставка назначена другому курьеру');
+        }
+      }
 
       const allowed = DELIVERY_TRANSITIONS[delivery.status] ?? [];
       if (!allowed.includes(to)) {

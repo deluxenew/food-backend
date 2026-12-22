@@ -71,7 +71,11 @@
 
 Scope соединения:
 
-- `/staff`, `/platform`: события тенанта (`eq(tenantId)`) / глобальные (`tenantId IS NULL`), сырой payload;
+- `/staff` (TENANT_OWNER/MANAGER/STAFF): события тенанта (`eq(tenantId)`), сырой payload;
+- `/staff` **COURIER** (S8): только **свои назначения** — `aggregateType='delivery'`
+  (`aggregateId IN` свои доставки) и связанные заказы (`aggregateType='order'`);
+  нет курьерского профиля/доставок → `events: []` **без похода в БД** по outbox;
+- `/platform`: глобальные события (`tenantId IS NULL`), сырой payload;
 - `/client`: **только подписанные заказы** (`aggregateType='order'`, `aggregateId IN (...)`),
   payload — проекции; пустой scope (нет подписок) → `events: []` **без похода в БД**;
 - Ошибка выборки → `error:sync`.

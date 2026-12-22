@@ -150,6 +150,29 @@ JS-доступной cookie — XSS вычитывал долгоживущий
   `ads-creative-xss.spec.ts` (frontend, рендер компонентов) и e2e
   `platform-ads.e2e-spec.ts` T9 (javascript:/data: → 422; https проходит).
 
+## Курьер: чужие назначения и resync-события (S8, P1)
+
+Роль COURIER имеет доступ к `PATCH /tenant/delivery/:id/status` (легально —
+для своих назначений), но проверка владения отсутствовала: курьер мог менять
+статус любой доставки точки (и видеть customerName/customerPhone в ответе).
+Меры:
+
+- **Ownership статуса**: `updateDeliveryStatus` принимает actor; при роли
+  COURIER резолвит курьерский профиль (`couriers.userId`, не удалённый) и
+  требует `delivery.courierId === профиль.id` — иначе `403 FORBIDDEN`
+  (проверка до валидации переходов статуса).
+- **Scope sync:resume** (`/staff`): для COURIER — только события своих
+  назначений (`aggregateType='delivery'`, `aggregateId IN`) и связанных
+  заказов (`aggregateType='order'`); нет профиля/доставок → пустой scope
+  без похода в outbox (`courier-resume-scope.ts`). OWNER/MANAGER/STAFF —
+  прежний scope (события тенанта).
+- Остаточное (принято): live-рассылка `emitToTenant` в комнату `tenant:{id}`
+  остаётся общей для всего персонала — payload'ы событий не содержат
+  PII клиента (только id/номера/статусы; телефон/имя/адрес — в REST-контрактах).
+- Доказано e2e `courier-delivery.e2e-spec.ts` T5 (чужая доставка → 403
+  FORBIDDEN; T3 — своя цепочка статусов по-прежнему 200) и юнит
+  `courier-resume-scope.spec.ts` (ветви/пустой scope).
+
 ## Смена и установка пароля (O2)
 
 - `POST /auth/password-change` — только парольные аккаунты: scrypt-verify текущего
