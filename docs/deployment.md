@@ -70,6 +70,8 @@ npm run db:seed                          # идемпотентный демо-�
 | `VAPID_*` | — | web-push |
 | `SMTP_ENABLED` | false | email-канал (лог вместо отправки) |
 | `RATE_LIMIT_ENABLED` | true | throttler |
+| `SWAGGER_ENABLED` | пусто (auto) | **S11**: Swagger `/api/docs` — в production выключен, в dev/test включён; `true`/`false` — явно |
+| `TRUST_PROXY` | пусто (не задавать) | **S11**: Express trust proxy — число hops / `true` / `false`. Только за доверенным реверс-прокси (nginx/traefik): `TRUST_PROXY=1` при одном прокси. При прямом доступе НЕ задавать — X-Forwarded-For подделывается и IP-лимиты (throttler, login brute-force) обходятся. Кривое значение → fail-fast при старте |
 | `MIGRATIONS_DIR` | — | путь к SQL в Docker |
 
 ## Наблюдаемость

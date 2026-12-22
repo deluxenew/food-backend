@@ -71,6 +71,11 @@ export const envSchema = z.object({
     .default('true')
     .transform((v) => v === 'true'),
 
+  /** S11: Swagger /api/docs. '' (default) — auto: в production выключен, иначе включён; 'true'/'false' — явно. */
+  SWAGGER_ENABLED: z.string().default(''),
+  /** S11: Express trust proxy — ТОЛЬКО за доверенным реверс-прокси: число hops / true / false / '' (не задавать). */
+  TRUST_PROXY: z.string().default(''),
+
   PLATFORM_TIMEZONE: z.string().default('Europe/Moscow'),
 
   /** Каталог SQL-миграций (в Docker: /app/migrations). */
@@ -92,6 +97,9 @@ export function validateEnv(raw: NodeJS.ProcessEnv = process.env): Env {
     throw new Error(`Невалидная конфигурация окружения:\n${issues}`);
   }
   const env = parsed.data;
+
+  // S11: fail-fast на кривой TRUST_PROXY при старте (не в момент первого запроса).
+  parseTrustProxy(env.TRUST_PROXY);
 
   // S2: fail-fast в production — дефолты для платежей опасны:
   //  - MOCK_PAYMENTS=true в проде означает «оплата без провайдера» (деньги мимо кассы);
@@ -118,4 +126,32 @@ export function validateEnv(raw: NodeJS.ProcessEnv = process.env): Env {
   }
 
   return env;
+}
+
+/**
+ * S11: разрешение Swagger /api/docs.
+ * Явное значение приоритетно; '' (default) — auto: в production ВЫКЛЮЧЕН,
+ * в development/test включён (API-доки не должны светиться в проде).
+ */
+export function resolveSwaggerEnabled(env: Pick<Env, 'NODE_ENV' | 'SWAGGER_ENABLED'>): boolean {
+  if (env.SWAGGER_ENABLED === 'true') return true;
+  if (env.SWAGGER_ENABLED === 'false') return false;
+  return env.NODE_ENV !== 'production';
+}
+
+/**
+ * S11: парсинг TRUST_PROXY: '' → null (express-дефолт не трогаем),
+ * 'true'/'false' → boolean, иначе целое ≥ 0 (число hops доверенных прокси).
+ * Мусор → throw (validateEnv вызывает при старте — fail-fast).
+ */
+export function parseTrustProxy(raw: string): number | boolean | null {
+  const v = raw.trim();
+  if (v === '') return null;
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error('TRUST_PROXY: целое число (hops), true, false или пусто (не задавать)');
+  }
+  return n;
 }

@@ -31,6 +31,7 @@ export function buildAllowedOrigins(env: OriginEnv): Set<string> {
  * Predикат допуска origin:
  *  - точное совпадение с whitelist;
  *  - поддомены тенантов *.${TENANT_DOMAIN_SUFFIX} (не для 'localhost');
+ *    S11: в production — ТОЛЬКО https:// (http-поддомен перехватываем/MITM'able);
  *  - development: любой http://localhost[:порт] (dev-фронтенд на другом порту).
  */
 export function isOriginAllowed(origin: string, allowed: Set<string>, env: OriginEnv): boolean {
@@ -40,6 +41,8 @@ export function isOriginAllowed(origin: string, allowed: Set<string>, env: Origi
     env.TENANT_DOMAIN_SUFFIX !== 'localhost' &&
     origin.endsWith(`.${env.TENANT_DOMAIN_SUFFIX}`)
   ) {
+    // S11: production — поддомены только по https; dev — любая схема (локальный запуск без TLS).
+    if (env.NODE_ENV === 'production') return origin.startsWith('https://');
     return true;
   }
   return env.NODE_ENV === 'development' && /^http:\/\/localhost(:\d+)?$/.test(origin);

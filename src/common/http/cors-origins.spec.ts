@@ -48,4 +48,12 @@ describe('cors-origins: isOriginAllowed', () => {
     expect(isOriginAllowed('http://localhost:3000', buildAllowedOrigins(BASE), BASE)).toBe(false);
     expect(isOriginAllowed('http://127.0.0.1:3000', buildAllowedOrigins(dev), dev)).toBe(false);
   });
+
+  it('S11: production — поддомены тенанта только https; dev — любая схема', () => {
+    const allowed = buildAllowedOrigins(BASE);
+    expect(isOriginAllowed('https://cafe.shops.example', allowed, BASE)).toBe(true);
+    expect(isOriginAllowed('http://cafe.shops.example', allowed, BASE)).toBe(false);
+    const dev: OriginEnv = { ...BASE, NODE_ENV: 'development' };
+    expect(isOriginAllowed('http://cafe.shops.example', allowed, dev)).toBe(true);
+  });
 });

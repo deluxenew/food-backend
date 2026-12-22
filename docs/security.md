@@ -195,6 +195,27 @@ alg-substitution), issuer/audience отсутствовали, а dev-секре
   `jwt-verify.e2e-spec.ts` (T2 чужой issuer → 401, T3 HS512 → 401, T1 легитимный → 200);
   `env.schema.spec.ts` — production-гейт секретa.
 
+## Swagger, CORS-https, trust proxy (S11, P1)
+
+- **Swagger `/api/docs`**: в production по умолчанию ВЫКЛЮЧЕН
+  (`resolveSwaggerEnabled`: NODE_ENV=production + `SWAGGER_ENABLED` пусто → выкл;
+  явный `true` — осознанный opt-in). Dev/test — включён. API-доки не светятся
+  в проде без явного решения оператора.
+- **CORS (S11)**: поддомены тенантов `*.${TENANT_DOMAIN_SUFFIX}` в production
+  допускаются ТОЛЬКО по `https://` (`http://cafe.shops.example` → отклонён;
+  http-поддомен перехватываем/MITM'able). Платформенный домен в whitelist и так
+  добавляется как https; dev — любая схема (локальный запуск без TLS).
+  Предикат общий с CSRF-guard'ом (cors-origins.ts).
+- **trust proxy**: `TRUST_PROXY` (целое hops / `true` / `false`), задаётся express
+  через `app.getHttpAdapter().getInstance().set('trust proxy', …)` — только за
+  доверенным реверс-прокси; по умолчанию НЕ задаётся. При прямом доступе
+  XFF подделывается → обход IP-лимитов (throttler, login brute-force S5).
+  Кривое значение — fail-fast при старте (`parseTrustProxy` в validateEnv).
+- Доказано юнит: `cors-origins.spec.ts` (prod-поддомен http → отклонён, dev — ОК),
+  `env.schema.spec.ts` (resolveSwaggerEnabled, parseTrustProxy, fail-fast).
+  main.ts-гейты (Swagger/trust proxy) в e2e не-bootstrapятся (спеки строят app
+  вручную) — проверено юнит-логикой хелперов.
+
 ## Смена и установка пароля (O2)
 
 - `POST /auth/password-change` — только парольные аккаунты: scrypt-verify текущего

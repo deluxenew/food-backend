@@ -5,7 +5,8 @@
 ## Общие правила
 
 - **Базовый префикс:** `/api`, версионирование в URI: `/api/v1/...`. Запросы без версии (`/api/menu`) → `404`.
-- **Swagger UI:** `GET /api/docs` (JSON: `/api/docs-json`).
+- **Swagger UI:** `GET /api/docs` (JSON: `/api/docs-json`). **S11**: в production
+  по умолчанию ВЫКЛЮЧЕН (`SWAGGER_ENABLED`; dev/test — включён; явный `true` — opt-in).
 - **Health (вне `/api`, без версионирования):**
   - `GET /health/live` — процесс жив;
   - `GET /health/ready` — Postgres + Redis доступны.

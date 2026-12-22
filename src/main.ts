@@ -10,6 +10,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { randomUUID } from 'node:crypto';
 import { AppModule } from './app.module';
 import { configuration } from './config/configuration';
+import { parseTrustProxy, resolveSwaggerEnabled } from './config/env.schema';
 import { buildAllowedOrigins, isOriginAllowed } from './common/http/cors-origins';
 import { healthRouter } from './health/health.router';
 
@@ -39,6 +40,14 @@ async function bootstrap(): Promise<void> {
   );
 
   app.use(helmet());
+
+  // S11: trust proxy — только за доверенным реверс-прокси (nginx/traefik): корректный
+  // client IP для IP-лимитов (throttler, login brute-force). По умолчанию НЕ задаётся:
+  // при прямом доступе без прокси X-Forwarded-For подделывается и IP-лимиты обходятся.
+  const trustProxy = parseTrustProxy(env.TRUST_PROXY);
+  if (trustProxy !== null) {
+    app.getHttpAdapter().getInstance().set('trust proxy', trustProxy);
+  }
 
   // CORS: платформенный домен + поддомены тенантов + явный whitelist.
   // Предикат общий с CSRF-guard'ом cookie-эндпоинтов (S3) — cors-origins.ts.
@@ -83,20 +92,27 @@ async function bootstrap(): Promise<void> {
     }),
   );
 
-  // Swagger: /api/docs.
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle('Shawarma Platform API')
-    .setDescription('Multi-tenant SaaS API: меню, заказы, очередь, доставка, платежи, реклама, аналитика')
-    .setVersion('1')
-    .addBearerAuth()
-    .addApiKey({ type: 'apiKey', name: 'X-Tenant-Slug', in: 'header' }, 'tenant-slug')
-    .build();
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('api/docs', app, document);
+  // Swagger: /api/docs. S11: в production по умолчанию ВЫКЛЮЧЕН (SWAGGER_ENABLED).
+  const swaggerEnabled = resolveSwaggerEnabled(env);
+  if (swaggerEnabled) {
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle('Shawarma Platform API')
+      .setDescription('Multi-tenant SaaS API: меню, заказы, очередь, доставка, платежи, реклама, аналитика')
+      .setVersion('1')
+      .addBearerAuth()
+      .addApiKey({ type: 'apiKey', name: 'X-Tenant-Slug', in: 'header' }, 'tenant-slug')
+      .build();
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   await app.listen(env.PORT);
   app.enableShutdownHooks();
-  logger.info(`API запущен на порту ${env.PORT} (docs: /api/docs, health: /health/ready)`);
+  logger.info(
+    `API запущен на порту ${env.PORT}` +
+      (swaggerEnabled ? ' (docs: /api/docs)' : '') +
+      ' (health: /health/ready)',
+  );
 }
 
 void bootstrap().catch((err) => {

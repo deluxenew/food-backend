@@ -5,7 +5,7 @@
  * в development/test дефолты остаются рабочими.
  */
 import { describe, expect, it } from 'vitest';
-import { validateEnv } from './env.schema';
+import { parseTrustProxy, resolveSwaggerEnabled, validateEnv } from './env.schema';
 
 const BASE = {
   DATABASE_URL: 'postgres://x@localhost:5432/x',
@@ -64,5 +64,44 @@ describe('validateEnv (S9: production-гейт JWT-секрета)', () => {
   it('development с коротким JWT-секретом → ОК (dev-удобство)', () => {
     const env = validateEnv({ ...BASE, JWT_ACCESS_SECRET: 'dev-only-secret' });
     expect(env.JWT_ACCESS_SECRET).toBe('dev-only-secret');
+  });
+});
+
+describe('resolveSwaggerEnabled (S11)', () => {
+  it('production: default (пусто) → выключен; явный true → включён (opt-in)', () => {
+    expect(resolveSwaggerEnabled({ NODE_ENV: 'production', SWAGGER_ENABLED: '' })).toBe(false);
+    expect(resolveSwaggerEnabled({ NODE_ENV: 'production', SWAGGER_ENABLED: 'true' })).toBe(true);
+    expect(resolveSwaggerEnabled({ NODE_ENV: 'production', SWAGGER_ENABLED: 'false' })).toBe(false);
+  });
+
+  it('development/test: default → включён; явный false → выключен', () => {
+    expect(resolveSwaggerEnabled({ NODE_ENV: 'development', SWAGGER_ENABLED: '' })).toBe(true);
+    expect(resolveSwaggerEnabled({ NODE_ENV: 'test', SWAGGER_ENABLED: '' })).toBe(true);
+    expect(resolveSwaggerEnabled({ NODE_ENV: 'development', SWAGGER_ENABLED: 'false' })).toBe(false);
+  });
+});
+
+describe('parseTrustProxy (S11)', () => {
+  it('пусто → null (не задаём); true/false → boolean', () => {
+    expect(parseTrustProxy('')).toBeNull();
+    expect(parseTrustProxy('  ')).toBeNull();
+    expect(parseTrustProxy('true')).toBe(true);
+    expect(parseTrustProxy('false')).toBe(false);
+  });
+
+  it('число hops → целое ≥ 0', () => {
+    expect(parseTrustProxy('1')).toBe(1);
+    expect(parseTrustProxy('2')).toBe(2);
+    expect(parseTrustProxy('0')).toBe(0);
+  });
+
+  it('мусор → throw', () => {
+    expect(() => parseTrustProxy('yes')).toThrowError(/TRUST_PROXY/);
+    expect(() => parseTrustProxy('-1')).toThrowError(/TRUST_PROXY/);
+    expect(() => parseTrustProxy('1.5')).toThrowError(/TRUST_PROXY/);
+  });
+
+  it('validateEnv: кривой TRUST_PROXY → fail-fast при старте (любое окружение)', () => {
+    expect(() => validateEnv({ ...BASE, TRUST_PROXY: 'yes' })).toThrowError(/TRUST_PROXY/);
   });
 });
