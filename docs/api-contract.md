@@ -490,6 +490,27 @@ orders/queueItems (deadlock-free порядок локов).
 несколько окон на день допустимы, close≤open — ночное окно через полночь).
 Не-массив/пустой/все записи невалидны → расписание отсутствует → точка круглосуточна.
 
+### Файлы тенанта — `/tenant/files` (TENANT_OWNER, MANAGER)
+
+Менеджер файлов: реестр загруженных файлов (таблица `files` тенантовой схемы)
++ хранилище провайдера (`STORAGE_PROVIDER`: local-диск или Яндекс.Облако Object
+Storage). Ключ в провайдере — `tenant-<tenantId>/<category>/<uuid>.<ext>`
+(изоляция на уровне префикса); `key` в API НЕ наружу, только `url`.
+
+| Метод | Путь | Доступ | Назначение |
+|---|---|---|---|
+| GET | `/tenant/files` | TENANT_OWNER, MANAGER | список живых файлов (query `category` — фильтр, опционально); новые первыми, ≤500 |
+| GET | `/tenant/files/usage` | TENANT_OWNER, MANAGER | сводка: `{ usedBytes, fileCount }` (основа квоты, фаза 5) |
+| GET | `/tenant/files/:id` | TENANT_OWNER, MANAGER | карточка файла (404 — нет/чужой/удалён) |
+| POST | `/tenant/files/upload?category=…` | TENANT_OWNER, MANAGER | multipart-поле `file` + query `category` (обязателен) → 201 запись |
+| DELETE | `/tenant/files/:id` | TENANT_OWNER, MANAGER | soft-delete: `deleted_at` + outbox `file.deleted` (физическое удаление из облака асинхронно) |
+
+Запись файла (`data`): `{ id, category, url, contentType, sizeBytes, originalName, createdAt }`.
+`category` — enum `menu | avatar | logo | banner | other` (zod; CHECK в миграции 011).
+Валидация загрузки — общий `assertImageFile`: jpeg/png/webp (magic bytes), ≤5 МБ
+(413 FILE_TOO_LARGE / 415 FILE_TYPE_INVALID / 422 без файла или кривой категории).
+Файлы публичны на чтение (local: `/uploads/<key>`; YC: `<endpoint>/<bucket>/<key>`).
+
 ### Аналитика
 
 | Метод | Путь | Доступ | Назначение |

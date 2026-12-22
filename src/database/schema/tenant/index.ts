@@ -15,3 +15,4 @@ export * from './courier-ratings';
 export * from './order-stats-daily';
 export * from './ad-stats-daily';
 export * from './order-number-seq';
+export * from './files';
