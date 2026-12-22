@@ -35,6 +35,12 @@
    с привязанным chatId. Идемпотентность по `notification_log.event_id` (SENT не дублируется,
    FAILED повторяется при редрайне); ошибка отправки бросается в диспетчер (break-on-error =
    retry следующим опросом). Без `TELEGRAM_BOT_TOKEN` транспорт — mock (no-op), бот не стартует.
+4. file-cleanup (фаза 3 «Файлы в облаке»): `file.deleted` → задача `{key, tenantId}`
+   в очередь BullMQ `file-cleanup` с jobId `evt-{id}` (дедупликация повторного драйна);
+   воркер физически удаляет объект из провайдера хранилища (`storage.delete` идемпотентен:
+   объект отсутствует — успех). Ключ берётся из payload (записан в той же транзакции,
+   что и soft-delete строки реестра `files`); payload без key — задача не ставится
+   (защитная ветка, событие всё равно маркируется dispatched).
 
 **Break-on-error**: ошибка события прерывает пачку (head-of-line blocking — осознанный
 трейд-офф): остаток ждёт следующего дренажа, гарантия порядка sequence сохраняется
@@ -52,6 +58,7 @@
 | `notifications` | отправка web-push/email/sms по шаблону+каналам | 3 попытки, exponential 2s |
 | `aggregation` | ночная агрегация статистики | 2 попытки, fixed 5s |
 | `cleanup` | ночная очистка истёкших технических строк (public-схема) | без retry (идемпотентные DELETE) |
+| `file-cleanup` | физическое удаление объектов хранилища по outbox `file.deleted` (фаза 3) | 3 попытки, exponential 5s (delete идемпотентен) |
 
 Repeatable-джобы: `aggregation/nightly`, cron `0 3 * * *`; `cleanup`, cron `30 4 * * *`
 (в таймзоне `PLATFORM_TIMEZONE`). jobId `nightly-cleanup` — повторная регистрация repeat'а

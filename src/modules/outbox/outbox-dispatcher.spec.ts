@@ -19,11 +19,13 @@ const mocks = vi.hoisted(() => ({
   tx: { execute: vi.fn(), select: vi.fn(), update: vi.fn() },
   db: { transaction: vi.fn() },
   enqueueNotification: vi.fn(),
+  enqueueFileCleanup: vi.fn(),
 }));
 
 vi.mock('../../database/connection', () => ({ db: mocks.db, pool: {}, closeDatabase: vi.fn() }));
 vi.mock('../../database/redis', () => ({ redis: {}, redisSubscriber: {}, closeRedis: vi.fn() }));
 vi.mock('../../jobs/notification-job', () => ({ enqueueNotification: mocks.enqueueNotification }));
+vi.mock('../../jobs/file-cleanup-job', () => ({ enqueueFileCleanup: mocks.enqueueFileCleanup }));
 
 /** Стенд-строка outbox (полный набор полей схемы). */
 function makeRow(id: number, overrides: Partial<OutboxRow> = {}): OutboxRow {
@@ -204,5 +206,45 @@ describe('outbox-dispatcher (юнит)', () => {
     expect(gateways.staff.emitToTenant).not.toHaveBeenCalled();
     expect(gateways.client.emitToOrder).not.toHaveBeenCalled();
     expect(mocks.enqueueNotification).not.toHaveBeenCalled();
+  });
+
+  it('file.deleted → enqueueFileCleanup {key, tenantId} с jobId evt-{id} + dispatched', async () => {
+    const row = makeRow(9, {
+      eventType: 'file.deleted',
+      aggregateType: 'file',
+      aggregateId: 'f-9',
+      payload: { key: 'tenant-t-1/menu/a.png', tenantId: TENANT_ID },
+    });
+    selectRows([row]);
+    const gateways = makeGateways();
+
+    await drain(buildDispatcher(gateways));
+
+    // Задача физического удаления в очередь file-cleanup (дедупликация evt-{id}).
+    expect(mocks.enqueueFileCleanup).toHaveBeenCalledWith(
+      { key: 'tenant-t-1/menu/a.png', tenantId: TENANT_ID },
+      'evt-9',
+    );
+    expect(mocks.enqueueNotification).not.toHaveBeenCalled();
+    // Событие маркируется dispatched после успешной постановки задачи.
+    expect(dispatchedUpdates).toHaveLength(1);
+    expect(dispatchedUpdates[0]?.dispatchedAt).toBeInstanceOf(Date);
+  });
+
+  it('file.deleted без key в payload → задача НЕ ставится (защитная ветка)', async () => {
+    const row = makeRow(10, {
+      eventType: 'file.deleted',
+      aggregateType: 'file',
+      aggregateId: 'f-10',
+      payload: {},
+    });
+    selectRows([row]);
+    const gateways = makeGateways();
+
+    await drain(buildDispatcher(gateways));
+
+    expect(mocks.enqueueFileCleanup).not.toHaveBeenCalled();
+    // Событие всё равно обработано и помечено dispatched.
+    expect(dispatchedUpdates).toHaveLength(1);
   });
 });

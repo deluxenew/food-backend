@@ -7,6 +7,7 @@ import { StaffGateway } from '../realtime/staff.gateway';
 import { PlatformGateway } from '../realtime/platform.gateway';
 import { projectClientEvent } from '../realtime/client-event-projector';
 import { enqueueNotification, type NotificationJobData } from '../../jobs/notification-job';
+import { enqueueFileCleanup } from '../../jobs/file-cleanup-job';
 import { TelegramService } from '../notifications/telegram.service';
 import { processRefund } from './refund-processor';
 import { accrueForCompletedOrder } from '../loyalty/loyalty-processor';
@@ -189,6 +190,15 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
       };
       // BullMQ запрещает ':' в jobId → формат evt-{id} (дедупликация повторного драйна).
       await enqueueNotification(job, `evt-${row.id}`);
+    }
+
+    // Фаза 3 «Файлы в облаке»: file.deleted → физическое удаление объекта из
+    // провайдера хранилища (очередь file-cleanup). jobId evt-{id} дедуплицирует
+    // повторный драйн; storage.delete идемпотентен (объект отсутствует = успех).
+    // Ключ из payload (записан в той же транзакции, что и soft-delete строки).
+    if (row.eventType === 'file.deleted' && row.tenantId) {
+      const key = typeof payload.key === 'string' ? payload.key : null;
+      if (key) await enqueueFileCleanup({ key, tenantId: row.tenantId }, `evt-${row.id}`);
     }
 
     // R1.2a: Telegram-процессор (order.created/status_changed): ошибка →

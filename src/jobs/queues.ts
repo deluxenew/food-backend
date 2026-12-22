@@ -4,6 +4,7 @@ import { configuration } from '../config/configuration';
 export const NOTIFICATIONS_QUEUE = 'notifications';
 export const AGGREGATION_QUEUE = 'aggregation';
 export const CLEANUP_QUEUE = 'cleanup';
+export const FILE_CLEANUP_QUEUE = 'file-cleanup';
 
 const connection = { url: configuration().REDIS_URL };
 
@@ -55,6 +56,27 @@ export async function scheduleCleanup(): Promise<void> {
   await cleanupQueue.add('cleanup', {}, { repeat: { pattern: '30 4 * * *' }, jobId: 'nightly-cleanup' });
 }
 
+/**
+ * Очередь физического удаления объектов из провайдера хранилища
+ * (outbox `file.deleted` — soft-delete реестра файлов, фаза 3).
+ * storage.delete идемпотентен (объект отсутствует = успех); jobId evt-{id}
+ * из диспетчера дедуплицирует повторный драйн.
+ */
+export const fileCleanupQueue = new Queue(FILE_CLEANUP_QUEUE, {
+  connection,
+  defaultJobOptions: {
+    attempts: 3,
+    backoff: { type: 'exponential', delay: 5000 },
+    removeOnComplete: { age: 86400, count: 10000 },
+    removeOnFail: { age: 604800 },
+  },
+});
+
 export async function closeQueues(): Promise<void> {
-  await Promise.allSettled([notificationsQueue.close(), aggregationQueue.close(), cleanupQueue.close()]);
+  await Promise.allSettled([
+    notificationsQueue.close(),
+    aggregationQueue.close(),
+    cleanupQueue.close(),
+    fileCleanupQueue.close(),
+  ]);
 }
