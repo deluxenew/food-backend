@@ -10,8 +10,14 @@
  *  T4 — конкурентная обработка: одновременно два запроса одного ключа →
  *       один создаёт заказ, второй получает 409 CONFLICT либо replay;
  *       после завершения повторный запрос отдаёт сохранённый ответ.
+ *  T5 (S14) — два РАЗНЫХ авторизованных вызывающих, один ключ+тело →
+ *       каждый получает СВОЙ заказ (cross-replay закрыт);
+ *  T6 (S14) — анонимный + авторизованный, один ключ+тело → разные заказы
+ *       (анон-скоуп отделён от скоупа токена);
+ *  T7 (S14) — тот же вызывающий (тот же токен), ключ+тело → replay
+ *       сохранённого ответа (легитимная идемпотентность сохранена).
  */
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
@@ -34,6 +40,10 @@ interface ErrorBody {
   error: { code: string };
 }
 
+interface AuthBody {
+  data: { accessToken: string };
+}
+
 let app: INestApplication;
 let productId: string;
 
@@ -41,12 +51,34 @@ function http(): request.Agent {
   return request(app.getHttpServer());
 }
 
-function createOrderRequest(key: string, id: string, quantity = 2): request.Agent {
-  return http()
+function uniquePhone(): string {
+  let digits = '';
+  for (let i = 0; i < 10; i++) digits += String(randomInt(0, 10));
+  return `+7${digits}`;
+}
+
+/** S14-фикстуры: реальные CUSTOMER-токены (customer-register, throttle 5/мин). */
+async function registerCustomer(prefix: string): Promise<string> {
+  const res = await http()
+    .post(`${API}/auth/customer-register?tenant=${SLUG}`)
+    .send({
+      name: `S14 ${prefix}`,
+      email: `s14-${prefix}-${randomUUID().replace(/-/g, '')}@example.com`,
+      phone: uniquePhone(),
+      password: 'Secret123!',
+    })
+    .expect(201);
+  return (res.body as AuthBody).data.accessToken;
+}
+
+function createOrderRequest(key: string, id: string, quantity = 2, token?: string): request.Agent {
+  const req = http()
     .post(`${API}/orders`)
     .set('X-Tenant-Slug', SLUG)
     .set('Idempotency-Key', key)
     .send({ orderType: 'TAKEAWAY', items: [{ productId: id, quantity }] });
+  if (token) req.set('Authorization', `Bearer ${token}`);
+  return req;
 }
 
 describe('идемпотентность POST /orders (e2e)', () => {
@@ -140,5 +172,39 @@ describe('идемпотентность POST /orders (e2e)', () => {
     // После завершения повтор отдаёт сохранённый ответ (тот же orderId).
     const replay = await createOrderRequest(key, productId).expect(201);
     expect((replay.body as OrderResponse).data.id).toBe(ids[0]);
+  });
+
+  it('T5 (S14): два разных вызывающих, один ключ+тело → каждый со СВОИМ заказом', async () => {
+    const key = randomUUID();
+    const tokenA = await registerCustomer('a');
+    const tokenB = await registerCustomer('b');
+
+    const a = await createOrderRequest(key, productId, 2, tokenA).expect(201);
+    const b = await createOrderRequest(key, productId, 2, tokenB).expect(201);
+
+    // Cross-replay закрыт: B не получил сохранённый ответ A — свой заказ.
+    expect((b.body as OrderResponse).data.id).not.toBe((a.body as OrderResponse).data.id);
+  });
+
+  it('T6 (S14): анонимный + авторизованный, один ключ+тело → разные заказы', async () => {
+    const key = randomUUID();
+    const token = await registerCustomer('c');
+
+    const anon = await createOrderRequest(key, productId).expect(201);
+    const auth = await createOrderRequest(key, productId, 2, token).expect(201);
+
+    // Анон-скоуп отделён от скоупа токена — ответ не replейится между ними.
+    expect((auth.body as OrderResponse).data.id).not.toBe((anon.body as OrderResponse).data.id);
+  });
+
+  it('T7 (S14): тот же вызывающий (токен), ключ+тело → replay (идемпотентность сохранена)', async () => {
+    const key = randomUUID();
+    const token = await registerCustomer('d');
+
+    const first = await createOrderRequest(key, productId, 2, token).expect(201);
+    const again = await createOrderRequest(key, productId, 2, token).expect(201);
+
+    expect((again.body as OrderResponse).data.id).toBe((first.body as OrderResponse).data.id);
+    expect((again.body as OrderResponse).data.orderNumber).toBe((first.body as OrderResponse).data.orderNumber);
   });
 });

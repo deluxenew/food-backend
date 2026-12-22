@@ -22,6 +22,8 @@ const TTL_HOURS = 24;
 /**
  * Idempotency-Key для POST /orders и /payments/create-intent:
  * тот же ключ + то же тело → сохранённый ответ; другое тело → 409 IDEMPOTENCY_CONFLICT.
+ * S14: ключ скоупится по вызывающему (sha256 Authorization-заголовка; анонимные
+ * — общий скоуп 'anon') — чужой replay чужого ответа невозможен.
  *
  * Жизненный цикл ключа:
  *  - ответ сохраняется на res 'finish' (финальный statusCode) — replay
@@ -54,7 +56,19 @@ export class IdempotencyInterceptor implements NestInterceptor {
 
     const tenant = requestContext.tenant();
     const scope = tenant?.id ?? 'platform';
-    const compositeKey = `${scope}:${req.route?.path ?? req.path}:${key}`;
+    // S14: ключ скоупится по вызывающему. Без этого чужой replay с тем же
+    // ключом+телом получал сохранённый ОТВЕТ другого вызывающего (данные его
+    // заказа), а 409 IDEMPOTENCY_CONFLICT зондировал занятость ключа между
+    // callers. Авторизованный — sha256 заголовка Authorization (16 hex,
+    // сам токен не храним); анонимный — общий скоуп 'anon' (остаточный риск:
+    // два анонима с одинаковым ИЗВЕСТНЫМ ключом+телом — ключ ≤128 случайных
+    // символов, угадывание нереалистично; зафиксировано в security.md).
+    const auth = req.headers.authorization;
+    const callerScope =
+      typeof auth === 'string' && auth.length > 0
+        ? createHash('sha256').update(auth).digest('hex').slice(0, 16)
+        : 'anon';
+    const compositeKey = `${scope}:${req.route?.path ?? req.path}:${callerScope}:${key}`;
     const requestHash = createHash('sha256').update(req.rawBody ?? JSON.stringify(req.body ?? {})).digest('hex');
 
     const existing = await db.select().from(idempotencyKeys).where(eq(idempotencyKeys.key, compositeKey)).limit(1);
