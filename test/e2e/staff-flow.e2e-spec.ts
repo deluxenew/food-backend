@@ -5,6 +5,8 @@
  * T1 — OWNER: invite → accept (роль из инвайта, не OWNER) → список; MANAGER read-only (403 на invite).
  * T2 — инварианты:的前 OWNER не понижается/деактивируется; себя деактивировать нельзя.
  * T3 — инвайтпросрочен/consumed → 422; занятый email → 409; деактивация гасит refresh-семьи.
+ * T4 (S15) — 21 активный инвайт: самый СТАРЫЙ принимается (поиск по всем
+ *            активным, а не только по последним 20 по createdAt).
  */
 import { randomUUID } from 'node:crypto';
 import express from 'express';
@@ -150,5 +152,33 @@ describe('R1.3a: управление персоналом (e2e)', () => {
     await http().post(`${API}/auth/refresh`).set('X-Requested-With', 'e2e').send({ refreshToken }).expect(401);
 
     await http().post(`${API}/tenant/staff/${userId}/reactivate`).set(auth(ownerToken)).expect(201);
+  });
+
+  it('T4 (S15): 21 активный инвайт — самый старый принимается', async () => {
+    // Инвайт №1 — самый старый: до фикса падал бы за пределы окна «последние 20».
+    const firstEmail = uniqueEmail('staff-t4-first');
+    const first = await http()
+      .post(`${API}/tenant/staff/invite`)
+      .set(auth(ownerToken))
+      .send({ email: firstEmail, role: 'STAFF' })
+      .expect(201);
+    const firstCode = (first.body as { data: { code: string } }).data.code;
+    // Гарантируем различимость createdAt (пауза 25 мс).
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    // Ещё 20 инвайтов — вместе с №1 это 21 активный.
+    for (let i = 0; i < 20; i++) {
+      await http()
+        .post(`${API}/tenant/staff/invite`)
+        .set(auth(ownerToken))
+        .send({ email: uniqueEmail(`staff-t4-${i}`), role: 'STAFF' })
+        .expect(201);
+    }
+    // Старейший инвайт принимается — поиск по всем активным (S15).
+    const accepted = await http()
+      .post(`${API}/tenant/staff/accept`)
+      .set('X-Tenant-Slug', SLUG)
+      .send({ code: firstCode, name: 'Старый Инвайт', password: 'NewStaff123!' })
+      .expect(201);
+    expect((accepted.body as { data: { email: string } }).data.email).toBe(firstEmail);
   });
 });

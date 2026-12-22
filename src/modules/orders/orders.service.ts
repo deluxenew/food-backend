@@ -3,7 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { and, asc, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { lockTenantQueue } from '../../database/tenant-lock';
-import { sha256Hex } from '../../common/security/hashing';
+import { hexEquals, sha256Hex } from '../../common/security/hashing';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { products } from '../../database/schema/tenant/products';
 import { productModifiers } from '../../database/schema/tenant/product-modifiers';
@@ -363,8 +363,9 @@ export class OrdersService {
 
       const isStaff = access.userRole !== null && STAFF_ROLES.has(access.userRole);
       // Гостевой доступ: sha256(token) сверяется с хеш-колонкой (plaintext в БД не храним).
+      // S15: constant-time сравнение (hexEquals), не ===.
       if (!isStaff) {
-        const hashMatch = access.token !== null && order.customerAccessTokenHash !== null && sha256Hex(access.token) === order.customerAccessTokenHash;
+        const hashMatch = access.token !== null && order.customerAccessTokenHash !== null && hexEquals(sha256Hex(access.token), order.customerAccessTokenHash);
         if (!hashMatch) {
           throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к заказу (нужен customerAccessToken)');
         }
@@ -594,11 +595,12 @@ export class OrdersService {
       if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
 
       // Владение: или гостевой токен, или CUSTOMER с совпадающей карточкой.
+      // S15: constant-time сравнение (hexEquals), не ===.
       if (access.role !== 'CUSTOMER') {
         const hashMatch =
           access.token !== null &&
           order.customerAccessTokenHash !== null &&
-          sha256Hex(access.token) === order.customerAccessTokenHash;
+          hexEquals(sha256Hex(access.token), order.customerAccessTokenHash);
         if (!hashMatch) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
       } else {
         if (!access.userId) throw new AppError(ErrorCode.UNAUTHORIZED, 'Требуется авторизация');

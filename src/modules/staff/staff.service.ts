@@ -5,7 +5,7 @@
  */
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { users, type userRoleEnum } from '../../database/schema/public/users';
 import { staffInvites } from '../../database/schema/public/staff-invites';
@@ -109,12 +109,20 @@ export class StaffService {
 
   async accept(tenantId: string, dto: StaffAcceptDto): Promise<StaffRow> {
     const now = new Date();
+    // S15: поиск по ВСЕМ активным инвайтам тенанта (непотраченные + неистёкшие),
+    // раньше — только последние 20 по createdAt: при 20+ свежих инвайтах старый
+    // инвайт невозможно было принять. Хеш кода — sha256 (дёшево), полный
+    // скан безопасен; истёкшие отсекаются в SQL (не тратим verify впустую).
     const rows = await db
       .select()
       .from(staffInvites)
-      .where(and(eq(staffInvites.tenantId, tenantId), isNull(staffInvites.consumedAt)))
-      .orderBy(desc(staffInvites.createdAt))
-      .limit(20);
+      .where(
+        and(
+          eq(staffInvites.tenantId, tenantId),
+          isNull(staffInvites.consumedAt),
+          gt(staffInvites.expiresAt, now),
+        ),
+      );
     const invite = rows.find((row) => verifyInviteHash(dto.code, row.codeSalt, row.codeHash));
     if (!invite || invite.expiresAt.getTime() <= now.getTime()) {
       throw new AppError(ErrorCode.VALIDATION_ERROR, 'Инвайт недействителен или истёк');

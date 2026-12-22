@@ -17,6 +17,27 @@ const KEY_LENGTH = 64;
 // 128·N·r = 32 MiB — дефолтный лимит Node (32 MiB) не хватает, нужен запас.
 const SCRYPT_MAXMEM = 64 * 1024 * 1024;
 
+// S15: жёсткие пределы параметров scrypt, разобранных из stored-хеша.
+// Подмененный/битый хеш (N=2^30 → гигабайты памяти и секунды CPU;
+// Number('abc') → NaN → выброс Node) не должен приводить к DoS или 500.
+// Мы всегда пишем scrypt$32768$8$1$... — любое отклонение = невалидные данные.
+const SCRYPT_N_MAX = 1 << 20;
+const SCRYPT_R_MAX = 16;
+const SCRYPT_P_MAX = 4;
+
+function parseScryptParams(n: string, r: string, p: string): { N: number; r: number; p: number } | null {
+  const N = Number(n);
+  const rVal = Number(r);
+  const pVal = Number(p);
+  if (!Number.isSafeInteger(N) || !Number.isSafeInteger(rVal) || !Number.isSafeInteger(pVal)) return null;
+  if (N < 2 || rVal < 1 || pVal < 1) return null;
+  if (N > SCRYPT_N_MAX || rVal > SCRYPT_R_MAX || pVal > SCRYPT_P_MAX) return null;
+  if ((N & (N - 1)) !== 0) return null; // Node требует степень двойки (иначе выброс).
+  // Память scrypt ≈ 128·N·r байт — не выше maxmem, иначе Node выбрасывает.
+  if (128 * N * rVal > SCRYPT_MAXMEM) return null;
+  return { N, r: rVal, p: pVal };
+}
+
 /**
  * Чистые функции (без DI) — используются и из сервиса, и из скриптов/seed.
  * Формат хеша: scrypt$N$r$p$saltHex$hashHex. Только node:crypto,
@@ -47,13 +68,15 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const parts = stored.split('$');
   if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
   const [, n, r, p, saltHex, hashHex] = parts;
+  // S15: параметры за пределами допустимых → невалидный хеш (fail-closed,
+  // без выброса Node и без тяжёлой работы).
+  const params = parseScryptParams(n, r, p);
+  if (!params) return false;
   const salt = Buffer.from(saltHex, 'hex');
   const expected = Buffer.from(hashHex, 'hex');
   if (expected.length === 0 || salt.length === 0) return false;
   const actual = (await scryptAsync(password.normalize('NFKC'), salt, expected.length, {
-    N: Number(n),
-    r: Number(r),
-    p: Number(p),
+    ...params,
     maxmem: SCRYPT_MAXMEM,
   })) as Buffer;
   // timingSafeEqual: длины совпадают (проверили выше).

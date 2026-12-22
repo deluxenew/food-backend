@@ -382,7 +382,7 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 |---|---|---|---|
 | GET | `/tenant/staff` | TENANT_OWNER, MANAGER | список пользователей точки (без хешей) |
 | POST | `/tenant/staff/invite` | TENANT_OWNER | `{email\|phone, role MANAGER\|STAFF\|COURIER}` → `{code, role, expiresAt}` (код sha256+salt, TTL 7 д) |
-| POST | `/tenant/staff/accept` | public | `{code, name, password min 8}` → создать пользователя с ролью инвайта |
+| POST | `/tenant/staff/accept` | public | `{code, name, password min 8}` → создать пользователя с ролью инвайта; поиск по **всем активным** инвайтам тенанта (S15: раньше — только последние 20; истёкший/consumed → 422) |
 | PATCH | `/tenant/staff/:id/role` | TENANT_OWNER | `{role}` — смена роли |
 | POST | `/tenant/staff/:id/deactivate` | TENANT_OWNER | деактивация + отзыв всех refresh-семей |
 | POST | `/tenant/staff/:id/reactivate` | TENANT_OWNER | реактивация |

@@ -78,6 +78,10 @@ npm run db:seed                          # идемпотентный демо-�
 
 - Логи: pino + pino-http (JSON), уровень — `LOG_LEVEL`.
 - Health: `/health/live`, `/health/ready` (postgres+redis), без авторизации и вне `/api`.
+  **S15 (операционное решение):** `/health/ready` публичен и раскрывает доступность
+  postgres/redis (ok/fail) — приемлемо для LB-проб (данные не утекают); при
+  нежелании внешней доступности ограничьте `/health` реверс-прокси (allowed только
+  IP проб).
 - Метрики: `METRICS_ENABLED=true` → prom-client (`/metrics`).
 
 ## Node

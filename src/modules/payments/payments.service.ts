@@ -11,7 +11,7 @@ import { listActiveTenantIds } from './public-tenants';
 import { MockPaymentProvider } from './providers/mock.provider';
 import { YooKassaProvider, CloudPaymentsProvider } from './providers/real.providers';
 import type { PaymentProvider } from './providers/payment-provider';
-import { sha256Hex } from '../../common/security/hashing';
+import { hexEquals, sha256Hex } from '../../common/security/hashing';
 
 /** S2: роли персонала — полный доступ к платежам тенанта (как в orders). */
 const STAFF_ROLES = new Set(['TENANT_OWNER', 'MANAGER', 'STAFF']);
@@ -263,7 +263,8 @@ export class PaymentsService {
             .where(and(eq(orders.id, row.orderId), eq(orders.tenantId, tenantId)))
             .limit(1);
           const hash = proofRow?.customerAccessTokenHash ?? null;
-          hashMatch = hash !== null && sha256Hex(access.token) === hash;
+          // S15: constant-time сравнение (hexEquals), не ===.
+          hashMatch = hash !== null && hexEquals(sha256Hex(access.token), hash);
         }
         if (!hashMatch) {
           throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к платежу (нужен customerAccessToken заказа)');
@@ -292,11 +293,11 @@ export class PaymentsService {
   }
 }
 
-/** S2: проверка владения заказом гостем — sha256(token) против хеш-колонки. */
+/** S2: проверка владения заказом гостем — sha256(token) против хеш-колонки (S15: constant time). */
 function assertOrderOwnership(orderTokenHash: string | null, access: PaymentAccessProof): void {
   const isStaff = access.userRole !== null && STAFF_ROLES.has(access.userRole);
   if (isStaff) return;
-  const hashMatch = access.token !== null && orderTokenHash !== null && sha256Hex(access.token) === orderTokenHash;
+  const hashMatch = access.token !== null && orderTokenHash !== null && hexEquals(sha256Hex(access.token), orderTokenHash);
   if (!hashMatch) {
     throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к заказу (нужен customerAccessToken)');
   }

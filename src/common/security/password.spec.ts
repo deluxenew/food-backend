@@ -17,6 +17,27 @@ describe('hashPassword / verifyPassword', () => {
     expect(await verifyPassword('x', 'not-a-hash')).toBe(false);
     expect(await verifyPassword('x', 'bcrypt$1$2$3$4$5')).toBe(false);
   });
+
+  it('S15: подмененные параметры → false (без зависания и выброса Node)', async () => {
+    const salt = 'ab'.repeat(16);
+    const key = 'cd'.repeat(32);
+    // N=2^30 (гигабайты памяти) — отсечено пределом N≤2^20 и memory-guard'ом.
+    expect(await verifyPassword('x', `scrypt$1073741824$8$1$${salt}$${key}`)).toBe(false);
+    // r > 16, p > 4 — за пределами клампов.
+    expect(await verifyPassword('x', `scrypt$32768$64$1$${salt}$${key}`)).toBe(false);
+    expect(await verifyPassword('x', `scrypt$32768$8$8$${salt}$${key}`)).toBe(false);
+    // NaN-параметры и N не степень двойки / N=0 — fail-closed, без выброса.
+    expect(await verifyPassword('x', `scrypt$abc$8$1$${salt}$${key}`)).toBe(false);
+    expect(await verifyPassword('x', `scrypt$32767$8$1$${salt}$${key}`)).toBe(false);
+    expect(await verifyPassword('x', `scrypt$0$8$1$${salt}$${key}`)).toBe(false);
+    // Валидные параметры, но чужой ключ — обычный false (клампы не мешают).
+    expect(await verifyPassword('x', `scrypt$32768$8$1$${salt}$${key}`)).toBe(false);
+  });
+
+  it('S15: canonical-хеш (32768/8/1) проверяется штатно после клампов', async () => {
+    const hash = await hashPassword('Secret123!');
+    expect(await verifyPassword('Secret123!', hash)).toBe(true);
+  });
 });
 
 describe('S5: DUMMY_PASSWORD_HASH', () => {

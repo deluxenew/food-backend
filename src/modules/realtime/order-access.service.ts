@@ -3,7 +3,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { customers } from '../../database/schema/tenant/customers';
 import { orders } from '../../database/schema/tenant/orders';
-import { sha256Hex } from '../../common/security/hashing';
+import { hexEquals, sha256Hex } from '../../common/security/hashing';
 
 /** Доказательства владения заказом (гостевой токен и/или CUSTOMER-JWT). */
 export interface OrderAccessProof {
@@ -72,8 +72,8 @@ export class OrderAccessService {
         if (card && card.id === row.customerId) return true;
       }
 
-      // Гостевой токен: sha256(token) === хеш в БД.
-      if (proof.orderToken && row.customerAccessTokenHash && sha256Hex(proof.orderToken) === row.customerAccessTokenHash) {
+      // Гостевой токен: sha256(token) против хеша в БД (S15: constant time).
+      if (proof.orderToken && row.customerAccessTokenHash && hexEquals(sha256Hex(proof.orderToken), row.customerAccessTokenHash)) {
         return true;
       }
 
