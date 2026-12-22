@@ -22,7 +22,8 @@
     "db:migrate": "tsx src/database/migrate.ts",
     "db:seed": "tsx src/database/seed.ts",
     "mock:pay": "tsx scripts/mock-pay.ts",
-    "tenant:create": "tsx scripts/create-tenant.ts"
+    "tenant:create": "tsx scripts/create-tenant.ts",
+    "migrate:files": "tsx scripts/migrate-files.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1195.0",

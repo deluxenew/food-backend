@@ -91,6 +91,26 @@ npm run db:seed                          # идемпотентный демо-�
 5. Индивидуальные аккаунты облака для тенантов НЕ создаются: все тенанты работают через
    корпоративный аккаунт платформы, изоляция — префиксы ключей `tenant-<tenantId>/...`.
 
+### Миграция legacy-файлов (`npm run migrate:files`)
+
+Разовый скрипт `scripts/migrate-files.ts` (идемпотентен, повторный запуск безопасен):
+
+- `STORAGE_PROVIDER=local`: фото меню с диска `UPLOAD_DIR/<tenantId>/*` регистрируются
+  в реестр `files` (category `menu`, ключ = фактический путь `<tenantId>/<filename>`,
+  url = публичный URL провайдера — совпадает с прежним). Файлы НЕ перемещаются,
+  `products.image_url` НЕ переписывается — старые ссылки продолжают работать.
+- `STORAGE_PROVIDER=yandex_cloud`: копии фото меню загружаются в бакет под ключ
+  `tenant-<tenantId>/menu/<filename>`, реестр получает облачный URL, `products.image_url`
+  ПЕРЕПИСЫВАЕТСЯ на облачный URL. Аватары (`UPLOAD_DIR/avatars/*`) зеркалируются
+  с теми же ключами `avatars/<userId>.<ext>` (совпадают с AvatarUploadService),
+  `public.users.avatar_url` переписывается на облачный URL. В реестр `files`
+  аватары НЕ попадают (стабильный слот — см. docs/security.md).
+- Валидация: только jpeg/png/webp по расширению (прочее пропускается);
+  contentType определяется расширением.
+
+Порядок переключения на облако: 1) бакет+ключи в `.env`, `STORAGE_PROVIDER=yandex_cloud`;
+2) `npm run migrate:files`; 3) после проверки ссылок — отключить раздачу статики UPLOAD_DIR.
+
 ## Наблюдаемость
 
 - Логи: pino + pino-http (JSON), уровень — `LOG_LEVEL`.
