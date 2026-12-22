@@ -6,6 +6,9 @@ export const createPaymentSchema = z.object({
   provider: z.enum(['mock', 'yookassa', 'cloudpayments']).optional(),
 });
 
+/** S2: uuid-параметр GET /payments/:id (валидация через zodPipe). */
+export const uuidParamSchema = z.string().uuid();
+
 export const webhookEventSchema = z.object({
   providerPaymentId: z.string().min(1),
   status: z.enum(['succeeded', 'failed']),

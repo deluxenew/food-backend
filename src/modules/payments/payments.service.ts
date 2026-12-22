@@ -11,6 +11,18 @@ import { listActiveTenantIds } from './public-tenants';
 import { MockPaymentProvider } from './providers/mock.provider';
 import { YooKassaProvider, CloudPaymentsProvider } from './providers/real.providers';
 import type { PaymentProvider } from './providers/payment-provider';
+import { sha256Hex } from '../../common/security/hashing';
+
+/** S2: роли персонала — полный доступ к платежам тенанта (как в orders). */
+const STAFF_ROLES = new Set(['TENANT_OWNER', 'MANAGER', 'STAFF']);
+
+/** Доказательства владения заказом (тот же паттерн, что у GET /orders/:id). */
+export interface PaymentAccessProof {
+  /** Роль из access-JWT (если пользователь авторизован); null — аноним. */
+  userRole: string | null;
+  /** Гостевой customerAccessToken заказа (?token=); null — отсутствует. */
+  token: string | null;
+}
 
 export interface PaymentResponse {
   id: string;
@@ -51,14 +63,26 @@ export class PaymentsService {
    * Создание платёжного интента: запись PENDING в той же транзакции,
    * затем вызов провайдера (снаружи tx — внешний I/O не в транзакции).
    * Idempotency-Key → повтор возвращает существующий интент.
+   *
+   * S2: ownership-proof заказа — персонал (JWT) или гость со своим
+   * customerAccessToken (?token=). Без доказательства — 403: раньше любой
+   * аноним мог создавать интенты по перебору orderId.
+   * Race двух одинаковых idempotency-key закрывает unique-индекс (миграция
+   * 010): проигравший вставка получает 23505 и отдаёт уже созданный интент.
    */
   async createIntent(
     tenantId: string,
     input: { orderId: string | null; method: 'CASH' | 'CARD' | 'ONLINE'; provider?: string; idempotencyKey?: string },
+    access: PaymentAccessProof,
   ): Promise<PaymentResponse> {
-    if (input.method === 'CASH' && !input.orderId) {
-      throw new AppError(ErrorCode.VALIDATION_ERROR, 'Для CASH обязателен orderId');
+    if (!input.orderId) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        input.method === 'CASH' ? 'Для CASH обязателен orderId' : 'Для online-оплаты обязателен orderId',
+      );
     }
+    // Фиксируем non-null для замыканий (TS не переносит guard внутрь коллбэка).
+    const orderId = input.orderId;
 
     // Идемпотентность по ключу (тот же ключ → тот же интент).
     if (input.idempotencyKey) {
@@ -72,14 +96,22 @@ export class PaymentsService {
       if (existing[0]) return toResponse(existing[0], null);
     }
 
-    const { paymentRow, amountKopecks } = await withTenantTx(tenantId, async (tx) => {
-      if (input.orderId) {
+    let paymentRow: typeof payments.$inferSelect;
+    let amountKopecks: number;
+    try {
+      const created = await withTenantTx(tenantId, async (tx) => {
         const [order] = await tx
-          .select({ id: orders.id, totalKopecks: orders.totalKopecks })
+          .select({
+            id: orders.id,
+            totalKopecks: orders.totalKopecks,
+            customerAccessTokenHash: orders.customerAccessTokenHash,
+          })
           .from(orders)
-          .where(and(eq(orders.id, input.orderId), eq(orders.tenantId, tenantId)))
+          .where(and(eq(orders.id, orderId), eq(orders.tenantId, tenantId)))
           .limit(1);
         if (!order) throw new AppError(ErrorCode.NOT_FOUND, 'Заказ не найден');
+        // S2: гость платит только по СВОЕМУ заказу (доказательство — токен).
+        assertOrderOwnership(order.customerAccessTokenHash, access);
         const [row] = await tx
           .insert(payments)
           .values({
@@ -93,9 +125,23 @@ export class PaymentsService {
           })
           .returning();
         return { paymentRow: row!, amountKopecks: order.totalKopecks };
+      });
+      paymentRow = created.paymentRow;
+      amountKopecks = created.amountKopecks;
+    } catch (err) {
+      // S2: race idempotency-key — конкурент уже вставил строку (unique-индекс).
+      if (isUniqueViolation(err) && input.idempotencyKey) {
+        const existing = await withTenantTx(tenantId, async (tx) =>
+          tx
+            .select()
+            .from(payments)
+            .where(and(eq(payments.tenantId, tenantId), eq(payments.idempotencyKey, input.idempotencyKey!)))
+            .limit(1),
+        );
+        if (existing[0]) return toResponse(existing[0], null);
       }
-      throw new AppError(ErrorCode.VALIDATION_ERROR, 'Для online-оплаты обязателен orderId');
-    });
+      throw err;
+    }
 
     const provider = this.getProvider(input.provider);
     const intent = await provider.createIntent({
@@ -191,7 +237,12 @@ export class PaymentsService {
     });
   }
 
-  async getPayment(tenantId: string, paymentId: string): Promise<PaymentResponse> {
+  /**
+   * S2: просмотр платежа — персонал (JWT) или гость со customerAccessToken
+   * заказа этого платежа. Раньше любой авторизованный пользователь тенанта
+   * читал чужие платежи (IDOR в границе роли).
+   */
+  async getPayment(tenantId: string, paymentId: string, access: PaymentAccessProof): Promise<PaymentResponse> {
     return withTenantTx(tenantId, async (tx) => {
       const [row] = await tx
         .select()
@@ -199,6 +250,25 @@ export class PaymentsService {
         .where(and(eq(payments.id, paymentId), eq(payments.tenantId, tenantId)))
         .limit(1);
       if (!row) throw new AppError(ErrorCode.NOT_FOUND, 'Платёж не найден');
+
+      const isStaff = access.userRole !== null && STAFF_ROLES.has(access.userRole);
+      if (!isStaff) {
+        // Гостевой proof: sha256(token) против хеша заказа этого платежа.
+        // Платёж без заказа (subscription) гостю недоступен в принципе.
+        let hashMatch = false;
+        if (row.orderId !== null && access.token !== null) {
+          const [proofRow] = await tx
+            .select({ customerAccessTokenHash: orders.customerAccessTokenHash })
+            .from(orders)
+            .where(and(eq(orders.id, row.orderId), eq(orders.tenantId, tenantId)))
+            .limit(1);
+          const hash = proofRow?.customerAccessTokenHash ?? null;
+          hashMatch = hash !== null && sha256Hex(access.token) === hash;
+        }
+        if (!hashMatch) {
+          throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к платежу (нужен customerAccessToken заказа)');
+        }
+      }
       return toResponse(row, null);
     });
   }
@@ -220,6 +290,21 @@ export class PaymentsService {
       payload: { v: 1, paymentId, providerPaymentId, orderId: row?.orderId ?? null },
     });
   }
+}
+
+/** S2: проверка владения заказом гостем — sha256(token) против хеш-колонки. */
+function assertOrderOwnership(orderTokenHash: string | null, access: PaymentAccessProof): void {
+  const isStaff = access.userRole !== null && STAFF_ROLES.has(access.userRole);
+  if (isStaff) return;
+  const hashMatch = access.token !== null && orderTokenHash !== null && sha256Hex(access.token) === orderTokenHash;
+  if (!hashMatch) {
+    throw new AppError(ErrorCode.FORBIDDEN, 'Нет доступа к заказу (нужен customerAccessToken)');
+  }
+}
+
+/** S2: error-код PostgreSQL unique-violation (23505) — race идемпотентного ключа. */
+function isUniqueViolation(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505';
 }
 
 function toResponse(row: typeof payments.$inferSelect, confirmationUrl: string | null): PaymentResponse {

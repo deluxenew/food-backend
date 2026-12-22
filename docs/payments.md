@@ -26,6 +26,9 @@ interface PaymentProvider {
 
 - `POST /payments { orderId, method: 'ONLINE', provider?: 'mock' }` → интент со статусом `PENDING`,
   `providerPaymentId = mock_<uuid>`, `confirmationUrl`.
+  **S2:** гостю нужен `?token=` — customerAccessToken СВОЕГО заказа (иначе 403);
+  Idempotency-Key защищён unique-индексом `(tenant_id, idempotency_key)` (миграция 010) —
+  race двух одинаковых ключей возвращает уже созданный интент, а не дубль.
 - Подтверждение: `POST /api/v1/payments/webhooks/mock` с телом
   `{ providerPaymentId, status: 'succeeded'|'failed', eventId }` и заголовком
   **`x-mock-signature`** = HMAC-SHA256(`PAYMENTS_WEBHOOK_SECRET`, rawBody).

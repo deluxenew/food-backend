@@ -1,4 +1,5 @@
-import { pgTable, pgEnum, uuid, varchar, bigint, timestamp, index } from 'drizzle-orm/pg-core';
+import { pgTable, pgEnum, uuid, varchar, bigint, timestamp, index, uniqueIndex } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const paymentMethodEnum = pgEnum('payment_method', ['CASH', 'CARD', 'ONLINE']);
 export const paymentStatusEnum = pgEnum('payment_status', ['PENDING', 'PAID', 'FAILED', 'REFUNDED']);
@@ -21,5 +22,11 @@ export const payments = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('payments_tenant_created_idx').on(table.tenantId, table.createdAt)],
+  (table) => [
+    index('payments_tenant_created_idx').on(table.tenantId, table.createdAt),
+    // S2: unique idempotency_key в тенанте (миграция 010) — защита от race.
+    uniqueIndex('payments_tenant_idempotency_idx')
+      .on(table.tenantId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+  ],
 );

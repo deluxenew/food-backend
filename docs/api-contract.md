@@ -329,9 +329,9 @@ Multipart-загрузка собственного аватара — **люб�
 
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
-| POST | `/payments` | public | интент: `{orderId, method, provider?}` → `providerPaymentId`, `confirmationUrl` |
+| POST | `/payments` | public* | интент: `{orderId, method, provider?}` → `providerPaymentId`, `confirmationUrl`. **S2:** JWT опционален; гость платит только по СВОЕМУ заказу — `?token=` (customerAccessToken), иначе 403; персонал — по JWT |
 | GET | `/payments` | TENANT_OWNER, MANAGER, STAFF | история платежей точки |
-| GET | `/payments/:id` | auth (участник тенанта) | статус платежа |
+| GET | `/payments/:id` | auth (участник тенанта) | статус платежа. **S2:** персонал — любой; гость — только по `?token=` заказа этого платежа, иначе 403 |
 | POST | `/payments/webhooks/:provider` | public | колбэк провайдера, HMAC-подпись по rawBody |
 
 Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMENTS_WEBHOOK_SECRET`, rawBody).

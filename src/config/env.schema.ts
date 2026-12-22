@@ -79,11 +79,32 @@ export const envSchema = z.object({
 
 export type Env = z.infer<typeof envSchema>;
 
+/** Известно-слабые значения webhook-секрета — в production запрещены. */
+const WEAK_WEBHOOK_SECRETS = new Set(['dev-secret', 'changeme', 'secret', 'test']);
+
 export function validateEnv(raw: NodeJS.ProcessEnv = process.env): Env {
   const parsed = envSchema.safeParse(raw);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `  - ${i.path.join('.')}: ${i.message}`).join('\n');
     throw new Error(`Невалидная конфигурация окружения:\n${issues}`);
   }
-  return parsed.data;
+  const env = parsed.data;
+
+  // S2: fail-fast в production — дефолты для платежей опасны:
+  //  - MOCK_PAYMENTS=true в проде означает «оплата без провайдера» (деньги мимо кассы);
+  //  - PAYMENTS_WEBHOOK_SECRET='dev-secret' позволяет ФОРГИРОВАТЬ webhook «оплата прошла».
+  if (env.NODE_ENV === 'production') {
+    const problems: string[] = [];
+    if (env.MOCK_PAYMENTS) {
+      problems.push('  - MOCK_PAYMENTS: mock-провайдер запрещён в production (явно выставьте false)');
+    }
+    if (env.PAYMENTS_WEBHOOK_SECRET.length < 16 || WEAK_WEBHOOK_SECRETS.has(env.PAYMENTS_WEBHOOK_SECRET.toLowerCase())) {
+      problems.push('  - PAYMENTS_WEBHOOK_SECRET: в production обязателен собственный секрет ≥16 символов (не dev-дефолт)');
+    }
+    if (problems.length > 0) {
+      throw new Error(`Небезопасная конфигурация платежей для production:\n${problems.join('\n')}`);
+    }
+  }
+
+  return env;
 }
