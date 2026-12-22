@@ -33,6 +33,16 @@ export async function hashPassword(password: string): Promise<string> {
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${key.toString('hex')}`;
 }
 
+/**
+ * S5: dummy-хеш для уравнения времени ответа. При входе с неизвестным
+ * email/phone scrypt выполняется по этому хешу, чтобы время ответа
+ * совпадало со случаем существующего пользователя (нет оракула перебора
+ * по времени). Пароль никогда не совпадёт (соль/ключ случайные), параметры
+ * — те же, что у реальных хешей.
+ */
+export const DUMMY_PASSWORD_HASH =
+  'scrypt$32768$8$1$e31488ca8c897a57203d1034b1e274e6$5c64e6156fd40475cd18e0369490341adc834eef640377acc52e282d215449906dfaafd6f86d545a61f180ee2fc76bbbd2bf191d596b6868f799e5b6a432b8f1';
+
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const parts = stored.split('$');
   if (parts.length !== 6 || parts[0] !== 'scrypt') return false;

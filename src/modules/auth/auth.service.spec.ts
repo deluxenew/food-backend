@@ -94,6 +94,14 @@ vi.mock('./password.service', () => ({ PasswordService: class {} }));
 vi.mock('./tokens.service', () => ({ TokensService: class {} }));
 vi.mock('./users.repository', () => ({ UsersRepository: class {} }));
 vi.mock('../tenants/tenants.service', () => ({ TenantsService: class {} }));
+// S5: логин-счётчик не тестируется здесь (свой spec) — без обращения к Redis.
+vi.mock('./login-bruteforce', () => ({
+  loginFailureIdentifier: (dto: { email?: string; phone?: string }) =>
+    dto.email ? `email:${dto.email.toLowerCase()}` : `phone:${dto.phone ?? ''}`,
+  isLoginLocked: async () => false,
+  registerLoginFailure: async () => ({ failures: 1, locked: false }),
+  clearLoginFailures: async () => {},
+}));
 
 /** Строка public.users (UserRow) с переопределениями. */
 function userRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {

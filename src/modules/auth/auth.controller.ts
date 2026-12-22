@@ -91,8 +91,14 @@ export class AuthController {
     private readonly passwordResetService: PasswordResetService,
   ) {}
 
+  /**
+   * Вход паролем. S5: IP-троттлинг 10/мин (доп. к per-identifier счётчику
+   * неудач в AuthService.login: 5 неудач → lock 15 мин → 429). Неизвестный
+   * email/phone проверяется по dummy-хешу — время ответа уравнено.
+   */
   @Public()
   @Post('login')
+  @Throttle({ default: { limit: 10, ttl: 60 } })
   async login(
     @Body(zodPipe({ body: loginSchema })) dto: LoginDto,
     @Req() req: Request,

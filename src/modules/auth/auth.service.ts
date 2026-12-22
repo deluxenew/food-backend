@@ -12,6 +12,13 @@ import { UsersRepository, type UserRow } from './users.repository';
 import { AvatarUploadService } from './avatar-upload.service';
 import type { MulterFile } from '../../common/uploads/image-file';
 import { assertCustomerCardPhoneFree, syncCustomerCardInTx, upsertCustomerCard } from './customer-card';
+import { DUMMY_PASSWORD_HASH } from '../../common/security/password';
+import {
+  clearLoginFailures,
+  isLoginLocked,
+  loginFailureIdentifier,
+  registerLoginFailure,
+} from './login-bruteforce';
 import { TenantsService } from '../tenants/tenants.service';
 import type {
   CustomerDto,
@@ -40,14 +47,25 @@ export class AuthService {
   ) {}
 
   async login(dto: LoginDto, meta: TokenMeta): Promise<TokenPairResponse> {
+    // S5: per-identifier защита от перебора — 5 неудач → lock 15 мин (429).
+    const identifier = loginFailureIdentifier(dto);
+    if (await isLoginLocked(identifier)) {
+      throw new AppError(ErrorCode.RATE_LIMITED, 'Слишком много неудачных попыток входа — попробуйте позже');
+    }
     const user = dto.email ? await this.users.findByEmail(dto.email) : await this.users.findByPhone(normalizePhone(dto.phone!));
     if (!user || !user.isActive || !user.passwordHash) {
+      // S5: dummy-scrypt по неизвестному аккаунту — время ответа как у реального
+      // пользователя (нет оракула существования по времени); неудача считается.
+      await this.password.verify(dto.password, DUMMY_PASSWORD_HASH);
+      await registerLoginFailure(identifier);
       throw new AppError(ErrorCode.UNAUTHORIZED, 'Неверные учётные данные');
     }
     const ok = await this.password.verify(dto.password, user.passwordHash);
     if (!ok) {
+      await registerLoginFailure(identifier);
       throw new AppError(ErrorCode.UNAUTHORIZED, 'Неверные учётные данные');
     }
+    await clearLoginFailures(identifier);
     await this.users.touchLogin(user.id);
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);
     return { ...pair, user: await this.toUserResponse(user) };
