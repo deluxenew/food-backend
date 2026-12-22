@@ -40,7 +40,9 @@
 
 ### Авторизация
 
-- `Authorization: Bearer <accessToken>` — JWT, TTL 15 мин (`JWT_ACCESS_TTL`).
+- `Authorization: Bearer <accessToken>` — JWT, TTL 15 мин (`JWT_ACCESS_TTL`). **S9**:
+  верификация жёсткая — только HS256 + `issuer`/`audience` сверяются; токены без
+  iss/aud (старый формат) → `401 UNAUTHORIZED` после деплоя (нужен перелогин).
 - Refresh — opaque-токен (sha256-хэш в БД), ротация семьи. Ротация **атомарная**
   (claim-ом `UPDATE ... WHERE revokedAt IS NULL RETURNING`), исходы повторного запроса:
   - токен уже заменён конкурентом (race-проигравший) → `401 TOKEN_INVALID`, семья НЕ гасится

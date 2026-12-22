@@ -5,6 +5,7 @@ import type { Request } from 'express';
 import { AppError, ErrorCode } from '../errors/app-error';
 import { requestContext } from '../context/request-context';
 import { OPTIONAL_AUTH_KEY, PUBLIC_KEY, type JwtPayloadShape } from '../decorators/public.decorator';
+import { JWT_VERIFY_OPTIONS } from '../auth/jwt-options';
 
 @Injectable()
 export class JwtAuthGuard {
@@ -31,7 +32,8 @@ export class JwtAuthGuard {
 
     let payload: JwtPayloadShape;
     try {
-      payload = this.jwt.verify<JwtPayloadShape>(token);
+      // S9: жёсткая верификация — HS256 + issuer/audience (нет alg-substitution).
+      payload = this.jwt.verify<JwtPayloadShape>(token, JWT_VERIFY_OPTIONS);
     } catch {
       throw new AppError(ErrorCode.UNAUTHORIZED, 'Невалидный или просроченный access-токен');
     }

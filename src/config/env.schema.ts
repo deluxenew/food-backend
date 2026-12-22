@@ -82,6 +82,9 @@ export type Env = z.infer<typeof envSchema>;
 /** Известно-слабые значения webhook-секрета — в production запрещены. */
 const WEAK_WEBHOOK_SECRETS = new Set(['dev-secret', 'changeme', 'secret', 'test']);
 
+/** S9: подстроки-плейсхолдеры JWT-секрета — в production запрещены. */
+const WEAK_JWT_PLACEHOLDERS = ['change-me', 'changeme', 'placeholder', 'your-secret', 'replace-me', 'xxx'];
+
 export function validateEnv(raw: NodeJS.ProcessEnv = process.env): Env {
   const parsed = envSchema.safeParse(raw);
   if (!parsed.success) {
@@ -101,8 +104,16 @@ export function validateEnv(raw: NodeJS.ProcessEnv = process.env): Env {
     if (env.PAYMENTS_WEBHOOK_SECRET.length < 16 || WEAK_WEBHOOK_SECRETS.has(env.PAYMENTS_WEBHOOK_SECRET.toLowerCase())) {
       problems.push('  - PAYMENTS_WEBHOOK_SECRET: в production обязателен собственный секрет ≥16 символов (не dev-дефолт)');
     }
+    // S9: JWT-секрет в production — ≥32 символа (256 бит) и не плейсхолдер:
+    // короткий/дефолтный секрет позволяет ФОРГИРОВАТЬ access-JWT (любая роль).
+    const secret = env.JWT_ACCESS_SECRET;
+    if (secret.length < 32) {
+      problems.push('  - JWT_ACCESS_SECRET: в production обязателен секрет ≥32 символов');
+    } else if (WEAK_JWT_PLACEHOLDERS.some((p) => secret.toLowerCase().includes(p))) {
+      problems.push('  - JWT_ACCESS_SECRET: плейсхолдер (change-me/placeholder/…) — задайте собственный секрет');
+    }
     if (problems.length > 0) {
-      throw new Error(`Небезопасная конфигурация платежей для production:\n${problems.join('\n')}`);
+      throw new Error(`Небезопасная конфигурация для production:\n${problems.join('\n')}`);
     }
   }
 

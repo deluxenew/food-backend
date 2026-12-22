@@ -14,6 +14,10 @@
 - Access: JWT (HS256, `JWT_ACCESS_SECRET`), TTL 15 мин. Payload: `sub`, `role`, `tenantId`,
   `email`, `emailVerified` (A3: `passwordHash != null` при выдаче — аккаунт С паролем;
   passwordless-гость и старые токены claim'а не имеют → false).
+  **S9**: верификация жёсткая — алгоритм зафиксирован `HS256` (`algorithms`, нет
+  alg-substitution), `issuer`/`audience` проставляются при sign и сверяются при verify
+  (`src/common/auth/jwt-options.ts` — JwtAuthGuard + 3 realtime-гейтвея); fail-fast в
+  production: `JWT_ACCESS_SECRET` ≥32 символов, плейсхолдеры (`change-me`/…) запрещены.
 - Refresh: **opaque** токен = `randomBytes`, в БД хранится только sha256-хэш + `familyId`.
 - Ротация **атомарная** (P1): `UPDATE ... SET revokedAt ... WHERE ... AND revokedAt IS NULL
   RETURNING` — claim-ом выигрывает ровно один конкурент. Исходы повторного/параллельного запроса
@@ -172,6 +176,24 @@ JS-доступной cookie — XSS вычитывал долгоживущий
 - Доказано e2e `courier-delivery.e2e-spec.ts` T5 (чужая доставка → 403
   FORBIDDEN; T3 — своя цепочка статусов по-прежнему 200) и юнит
   `courier-resume-scope.spec.ts` (ветви/пустой scope).
+
+## JWT: алгоритм, issuer/audience, секрет production (S9, P1)
+
+`jwt.verify` вызывался без опций: алгоритм не фиксировался (теоретически
+alg-substitution), issuer/audience отсутствовали, а dev-секрет (≥8 символов,
+`change-me`-подобные значения) допускался в любом окружении. Меры:
+
+- **`JWT_VERIFY_OPTIONS`** (`src/common/auth/jwt-options.ts`): `algorithms: ['HS256']`,
+  `issuer='shawarma-platform-api'`, `audience='shawarma-platform-client'` — единый
+  источник для JwtAuthGuard и всех 3 realtime-гейтвеев (`/client`, `/staff`, `/platform`).
+- **Sign**: `issuer`/`audience` проставляются в JwtModule (auth + realtime) — токены
+  старого формата (без iss/aud) после деплоя невалидны (перелогин; dev-платформа).
+- **Fail-fast production** (`validateEnv`): `JWT_ACCESS_SECRET` ≥32 символов и без
+  плейсхолдеров (`change-me`/`placeholder`/`your-secret`/`replace-me`/`xxx`).
+- Доказано юнит `jwt-auth.guard.spec.ts` (чужой issuer/audience, HS512, чужой
+  секрет, старый формат → UNAUTHORIZED; легитимный токен проходит) и e2e
+  `jwt-verify.e2e-spec.ts` (T2 чужой issuer → 401, T3 HS512 → 401, T1 легитимный → 200);
+  `env.schema.spec.ts` — production-гейт секретa.
 
 ## Смена и установка пароля (O2)
 

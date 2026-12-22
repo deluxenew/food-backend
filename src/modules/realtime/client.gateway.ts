@@ -4,6 +4,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { tenants } from '../../database/schema/public/tenants';
 import { RealtimeGatewayBase, type AuthenticatedContext, type ResumeEvent } from './realtime.gateway';
+import { JWT_VERIFY_OPTIONS } from '../../common/auth/jwt-options';
 import { ConnectionRegistry } from './connection-registry';
 import { OrderAccessService } from './order-access.service';
 import { projectClientEvent, type ClientProjectedEvent } from './client-event-projector';
@@ -48,7 +49,7 @@ export class ClientGateway extends RealtimeGatewayBase {
     // Вариант 1: access-JWT — ТОЛЬКО роль CUSTOMER. Персонал → /staff.
     if (typeof auth.token === 'string' && auth.token.length > 0) {
       try {
-        const payload = this.jwt.verify<JwtPayloadShape>(auth.token);
+        const payload = this.jwt.verify<JwtPayloadShape>(auth.token, JWT_VERIFY_OPTIONS);
         if (payload.role !== 'CUSTOMER') {
           this.logger.debug(`Отказ /client: role=${payload.role} — персонал используйте /staff`);
           return null;

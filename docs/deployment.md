@@ -61,7 +61,7 @@ npm run db:seed                          # идемпотентный демо-�
 |---|---|---|
 | `DATABASE_URL` | postgres://app:app@localhost:5432/shawarma | PG |
 | `REDIS_URL` | redis://localhost:6379 | Redis (throttler, adapter, BullMQ) |
-| `JWT_ACCESS_SECRET` / `JWT_ACCESS_TTL` | change-me / 15m | access-JWT |
+| `JWT_ACCESS_SECRET` / `JWT_ACCESS_TTL` | change-me / 15m | access-JWT. **S9**: в production обязателен собственный секрет ≥32 символов (плейсхолдеры `change-me`/`placeholder` запрещены) — fail-fast при старте |
 | `REFRESH_TTL_DAYS` | 7 | срок refresh |
 | `TENANT_DOMAIN_SUFFIX` | localhost | поддомены тенантов |
 | `MOCK_PAYMENTS` | true | mock-провайдер |

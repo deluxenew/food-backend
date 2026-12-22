@@ -3,6 +3,7 @@ import { JwtService } from '@nestjs/jwt';
 import type { Socket } from 'socket.io';
 import { and, eq, isNull, type SQL } from 'drizzle-orm';
 import { RealtimeGatewayBase, type AuthenticatedContext } from './realtime.gateway';
+import { JWT_VERIFY_OPTIONS } from '../../common/auth/jwt-options';
 import { ConnectionRegistry } from './connection-registry';
 import { ClientGateway } from './client.gateway';
 import { courierResumeScope } from './courier-resume-scope';
@@ -110,7 +111,7 @@ export class StaffGateway extends RealtimeGatewayBase {
     const auth = (socket.handshake.auth ?? {}) as { token?: string };
     if (typeof auth.token !== 'string' || auth.token.length === 0) return null;
     try {
-      const payload = this.jwt.verify<JwtPayloadShape>(auth.token);
+      const payload = this.jwt.verify<JwtPayloadShape>(auth.token, JWT_VERIFY_OPTIONS);
       if (!payload.tenantId || !STAFF_ROLES.has(payload.role)) {
         this.logger.debug(`Отказ /staff: role=${payload.role}`);
         return null;
