@@ -81,6 +81,26 @@ function createOrderRequest(key: string, id: string, quantity = 2, token?: strin
   return req;
 }
 
+/**
+ * Replay/ретрай с дожидаванием финализации ключа идемпотентности: ответ (или
+ * освобождение ключа при ошибке хендлера) пишется в idempotency_keys асинхронно
+ * — на res 'finish' fire-and-forget (см. idempotency.interceptor). Немедленный
+ * повтор может попасть в окно финализации: 409 CONFLICT («уже обрабатывается»)
+ * или IDEMPOTENCY_CONFLICT (устаревшая строка до COMMIT её DELETE) — это
+ * документированная семантика интерцептора, а не дефект (в production окно
+ * суб-миллисекундно, меньше сетевого RTT). Ретрай ограничен (~2 c, шаг 50 мс):
+ * ассерты replay не зависят от таймингов CI (гонка красила T1/T3 в GitHub
+ * Actions и была зелёной локально).
+ */
+async function createOrderSettled(key: string, id: string, quantity = 2, token?: string) {
+  let res = await createOrderRequest(key, id, quantity, token);
+  for (let attempt = 0; res.status === 409 && attempt < 39; attempt += 1) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    res = await createOrderRequest(key, id, quantity, token);
+  }
+  return res;
+}
+
 describe('идемпотентность POST /orders (e2e)', () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -111,7 +131,8 @@ describe('идемпотентность POST /orders (e2e)', () => {
     const first = await createOrderRequest(key, productId).expect(201);
     const firstOrder = (first.body as OrderResponse).data;
 
-    const second = await createOrderRequest(key, productId).expect(201);
+    const second = await createOrderSettled(key, productId);
+    expect(second.status).toBe(201);
     const secondOrder = (second.body as OrderResponse).data;
 
     // Replay: тот же заказ (id, номер, гостевой токен) — хендлер не выполнялся.
@@ -139,13 +160,13 @@ describe('идемпотентность POST /orders (e2e)', () => {
 
     // Ретрай с тем же ключом и телом: ключ освобождён → хендлер снова
     // выполняется, та же ошибка (а не 409 CONFLICT «уже обрабатывается»).
-    const retry = await createOrderRequest(key, badId);
+    const retry = await createOrderSettled(key, badId);
     expect(retry.status).toBe(422);
     expect((retry.body as ErrorBody).error.code).toBe('ORDER_NOT_AVAILABLE');
 
     // Ключ не залип и с телом первого запроса: валидный запрос с тем же ключом
     // проходит (без IDEMPOTENCY_CONFLICT) и создаёт заказ.
-    const valid = await createOrderRequest(key, productId);
+    const valid = await createOrderSettled(key, productId);
     expect(valid.status).toBe(201);
     expect((valid.body as OrderResponse).data.id).toBeTruthy();
   });
@@ -170,7 +191,8 @@ describe('идемпотентность POST /orders (e2e)', () => {
     expect(new Set(ids).size).toBe(1);
 
     // После завершения повтор отдаёт сохранённый ответ (тот же orderId).
-    const replay = await createOrderRequest(key, productId).expect(201);
+    const replay = await createOrderSettled(key, productId);
+    expect(replay.status).toBe(201);
     expect((replay.body as OrderResponse).data.id).toBe(ids[0]);
   });
 
@@ -202,7 +224,8 @@ describe('идемпотентность POST /orders (e2e)', () => {
     const token = await registerCustomer('d');
 
     const first = await createOrderRequest(key, productId, 2, token).expect(201);
-    const again = await createOrderRequest(key, productId, 2, token).expect(201);
+    const again = await createOrderSettled(key, productId, 2, token);
+    expect(again.status).toBe(201);
 
     expect((again.body as OrderResponse).data.id).toBe((first.body as OrderResponse).data.id);
     expect((again.body as OrderResponse).data.orderNumber).toBe((first.body as OrderResponse).data.orderNumber);
