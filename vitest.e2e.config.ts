@@ -14,7 +14,7 @@ export default defineConfig({
     globalSetup: ['test/setup/test-infra.ts'],
     // STORAGE_PROVIDER=local принудительно (e2e не ходит в реальный бакет;
     // .env может содержать yandex_cloud — см. сам файл).
-    setupFiles: ['test/setup/e2e-storage-local.ts', 'test/setup/reset-rate-limits.ts'],
+    setupFiles: ['test/setup/e2e-storage-local.ts', 'test/setup/reset-rate-limits.ts', 'test/setup/e2e-cleanup-accounts.ts'],
     testTimeout: 30000,
     hookTimeout: 60000,
     fileParallelism: false,
