@@ -81,7 +81,12 @@ async function bootstrap(): Promise<void> {
 
   // Загруженные фото (файлы тенантов, аватары): статика ВНЕ /api-префикса,
   // CORP: cross-origin для всех ответов /uploads (см. uploads-static.ts).
-  mountUploadsStatic(app.getHttpAdapter().getInstance() as express.Express, env.UPLOAD_DIR);
+  // Шаг 3 deployment.md: при STORAGE_PROVIDER=yandex_cloud файлы раздаются из
+  // бакета (публичные URL провайдера) — локальная статика НЕ монтируется;
+  // новые файлы на диск не пишутся, legacy-ссылки перенесены migrate:files.
+  if (env.STORAGE_PROVIDER === 'local') {
+    mountUploadsStatic(app.getHttpAdapter().getInstance() as express.Express, env.UPLOAD_DIR);
+  }
 
   // Swagger: /api/docs. S11: в production по умолчанию ВЫКЛЮЧЕН (SWAGGER_ENABLED).
   const swaggerEnabled = resolveSwaggerEnabled(env);

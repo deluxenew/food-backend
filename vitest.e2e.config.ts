@@ -12,8 +12,9 @@ export default defineConfig({
     environment: 'node',
     // Реальные PostgreSQL/Redis: подъём/проверка в globalSetup.
     globalSetup: ['test/setup/test-infra.ts'],
-    // Сброс rate-limit счётчиков перед каждым файлом (см. сам файл).
-    setupFiles: ['test/setup/reset-rate-limits.ts'],
+    // STORAGE_PROVIDER=local принудительно (e2e не ходит в реальный бакет;
+    // .env может содержать yandex_cloud — см. сам файл).
+    setupFiles: ['test/setup/e2e-storage-local.ts', 'test/setup/reset-rate-limits.ts'],
     testTimeout: 30000,
     hookTimeout: 60000,
     fileParallelism: false,

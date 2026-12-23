@@ -76,8 +76,8 @@ npm run db:seed                          # идемпотентный демо-�
 | `STORAGE_PROVIDER` | local | провайдер хранилища файлов: `local` (диск `UPLOAD_DIR`, статика `/uploads`) или `yandex_cloud` (Яндекс.Облако Object Storage) |
 | `YANDEX_CLOUD_BUCKET` | — | бакет Object Storage; **обязателен** при `STORAGE_PROVIDER=yandex_cloud` (fail-fast env-схемой) |
 | `YANDEX_CLOUD_REGION` / `YANDEX_CLOUD_ENDPOINT` | ru-central1 / https://storage.yandexcloud.net | регион и эндпоинт Object Storage |
-| `YANDEX_CLOUD_ACCESS_KEY_ID` / `YANDEX_CLOUD_SECRET_ACCESS_KEY` | — | авторизованный ключ сервис-аккаунта `platform-storage-service` (роль `storage.editor`); **обязательны** при `yandex_cloud` |
-| `YANDEX_CLOUD_BILLING_TOKEN` | — (монитор выключен) | фаза 5: токен сервис-аккаунта с ролью `billing.viewer` — ежедневный мониторинг баланса Billing API (cron 09:00). Не задан → проверка пропускается |
+| `YANDEX_CLOUD_ACCESS_KEY_ID` / `YANDEX_CLOUD_SECRET_ACCESS_KEY` | — | статический access-key сервис-аккаунта `storage-sa-6ce96e82` (роль `storage.editor`, скоуп — только бакет платформы); **обязательны** при `yandex_cloud` |
+| `YANDEX_CLOUD_BILLING_TOKEN` | — (монитор выключен) | фаза 5: IAM-токен сервис-аккаунта `platform-billing-monitor` — ежедневный мониторинг баланса Billing API (cron 09:00). Не задан → проверка пропускается. **Внимание:** IAM-токен живёт ≤12 ч — статический токен в `.env` истекает (см. «Мониторинг баланса») |
 
 ### Яндекс.Облако Object Storage (STORAGE_PROVIDER=yandex_cloud)
 
@@ -86,8 +86,11 @@ npm run db:seed                          # идемпотентный демо-�
 1. Бакет `shawarma-platform-files` (регион `ru-central1`).
 2. Публичное чтение: политика бакета — анонимный пользователь, действие `Objects:GetObject`
    (изображения раздаются без авторизации; запись — только сервис-аккаунт).
-3. Сервис-аккаунт `platform-storage-service` с ролью `storage.editor` на бакет.
-4. Авторизованный ключ сервис-аккаунта → `YANDEX_CLOUD_ACCESS_KEY_ID` / `YANDEX_CLOUD_SECRET_ACCESS_KEY`
+3. Сервис-аккаунт `storage-sa-6ce96e82` с ролью `storage.editor` на бакет
+   (создан 2026-12-23; в консоли — «Выбранные бакеты» → только `shawarma-platform-files`,
+   least privilege: ключ не может листить остальные бакеты — код обращается к бакету
+   напрямую по ключам `tenant-<tenantId>/...`).
+4. Статический access-key сервис-аккаунта → `YANDEX_CLOUD_ACCESS_KEY_ID` / `YANDEX_CLOUD_SECRET_ACCESS_KEY`
    (секреты НЕ коммитятся; в `.env` и CI-secrets).
 5. Индивидуальные аккаунты облака для тенантов НЕ создаются: все тенанты работают через
    корпоративный аккаунт платформы, изоляция — префиксы ключей `tenant-<tenantId>/...`.
@@ -97,12 +100,20 @@ npm run db:seed                          # идемпотентный демо-�
 - **Баланс облака (платформа).** При заданном `YANDEX_CLOUD_BILLING_TOKEN`
   JobsModule поднимает очередь `billing-monitor`: repeat-джоба **09:00 ежедневно**
   читает `GET https://billing.api.cloud.yandex.net/billing/v1/billingAccounts`
-  (Bearer-токен сервис-аккаунта с ролью `billing.viewer`, timeout 10с) и при
+  (Bearer-токен сервис-аккаунта `platform-billing-monitor`, timeout 10с) и при
   суммарном балансе **< 500 ₽** шлёт telegram-алерт привязанным SUPER_ADMIN
   (прямая отправка, без строки notification_log: у платформы нет тенанта).
   Баланс недоступен/не разобран → только warn-лог, БЕЗ алерта и БЕЗ retry
   («нет данных» ≠ «баланс 0»). Без токена джоба не ставится — мониторинг выключен.
   Автосписания/авто-пополнения НЕТ — только оповещение владельца.
+  **Роль и токен:** доступ к Billing API даёт роль `billing.accounts.viewer`,
+  назначаемая на **платёжный аккаунт** (center.yandex.cloud/billing/accounts →
+  «Управление доступом»), а НЕ роль в IAM-каталоге (`billing.viewer` в новом
+  интерфейсе консоли отсутствует). Токен — из авторизованного ключа сервис-
+  аккаунта (JWT PS256, `iss=<SA_ID>`): IAM-токен живёт **≤12 часов**, поэтому
+  статический токен в `.env` истекает — после истечения джоба получает warn
+  («нет данных») и алерты не шлются. Нужна периодическая перегенерация токена
+  (или вынос в функцию/секрет-хранилище с автообновлением).
 - **Квота тенанта.** `tenant_settings.max_storage_bytes` (миграция 012,
   дефолт 1 ГиБ, `0` = безлиммит). `POST /tenant/files/upload` проверяет квоту
   (строка настроек `FOR UPDATE`): превышение → 422 `STORAGE_QUOTA_EXCEEDED`
@@ -129,7 +140,10 @@ npm run db:seed                          # идемпотентный демо-�
   contentType определяется расширением.
 
 Порядок переключения на облако: 1) бакет+ключи в `.env`, `STORAGE_PROVIDER=yandex_cloud`;
-2) `npm run migrate:files`; 3) после проверки ссылок — отключить раздачу статики UPLOAD_DIR.
+2) `npm run migrate:files`; 3) статика `/uploads` монтируется ТОЛЬКО при
+`STORAGE_PROVIDER=local` (main.ts) — в cloud-режиме локальная раздача отключена,
+файлы отдаёт бакет. (Выполнено 2026-12-23: бакет+ключи, миграция, проверка
+публичных URL и загрузка/удаление через UI end-to-end.)
 
 ## Наблюдаемость
 
