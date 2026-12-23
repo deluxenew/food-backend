@@ -20,6 +20,11 @@ async function bootstrap(): Promise<void> {
   const logger = pino({ level: env.LOG_LEVEL });
   const app = await NestFactory.create(WorkerModule, { logger: [logger as never] });
 
+  // Явная инициализация: lifecycle-хуки (onApplicationBootstrap → воркеры BullMQ
+  // + repeat-джобы) выполняются только при app.init()/app.listen(); без этого
+  // воркеры не создаются и джобы копятся в очередях.
+  await app.init();
+
   app.enableShutdownHooks();
   logger.info('Worker запущен (notifications + nightly aggregation)');
 
