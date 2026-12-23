@@ -25,6 +25,7 @@ import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
 import { resetConfiguration } from '../../src/config/configuration';
+import { pool } from '../../src/database/connection';
 
 const API = '/api/v1';
 const PASSWORD = 'ChangeMe123!';
@@ -50,6 +51,7 @@ interface ErrorBody {
 
 let app: INestApplication;
 let uploadDir: string;
+let runStartedAt: Date;
 
 function http(): request.Agent {
   return request(app.getHttpServer());
@@ -75,6 +77,9 @@ describe('/tenant/files — менеджер файлов (e2e)', () => {
     uploadDir = await mkdtemp(path.join(tmpdir(), 'files-e2e-'));
     process.env.UPLOAD_DIR = uploadDir;
     resetConfiguration();
+    // Время отсчёта — по часам БД: записи files, созданные за этот прогон,
+    // жёстко удаляются в afterAll (иначе накапливаются в dev-БД между прогонами).
+    runStartedAt = (await pool.query('SELECT now() AS started_at')).rows[0]!.started_at;
 
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
@@ -87,6 +92,14 @@ describe('/tenant/files — менеджер файлов (e2e)', () => {
   });
 
   afterAll(async () => {
+    // Жёсткое удаление записей files, созданных за этот прогон: e2e-артефакты не
+    // должны накапливаться в dev-БД (seed записей files не создаёт; окно по часам
+    // БД ловит записи и при падении теста на середине цепочки).
+    try {
+      await pool.query('DELETE FROM tenant_demo_shaurma.files WHERE created_at >= $1', [runStartedAt]);
+    } catch {
+      // Best-effort.
+    }
     await app?.close();
     await rm(uploadDir, { recursive: true, force: true }).catch(() => {});
   });

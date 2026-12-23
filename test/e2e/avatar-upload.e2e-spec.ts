@@ -25,6 +25,7 @@ import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
 import { resetConfiguration } from '../../src/config/configuration';
+import { pool } from '../../src/database/connection';
 
 const API = '/api/v1';
 const PASSWORD = 'ChangeMe123!';
@@ -109,6 +110,15 @@ describe('POST /auth/avatar — загрузка аватара (O1, e2e)', () =
   });
 
   afterAll(async () => {
+    // Очистка зарегистрированных клиентов (avatar-t*): public.users + customers
+    // тенанта — иначе CUSTOMER-ы накапливаются в dev-БД между прогонами. У
+    // customers нет FK на users; refresh-tokens пользователей каскадны.
+    try {
+      await pool.query("DELETE FROM public.users WHERE email LIKE 'avatar-t%@example.com'");
+      await pool.query(`DELETE FROM tenant_${SLUG.replace(/-/g, '_')}.customers WHERE email LIKE 'avatar-t%@example.com'`);
+    } catch {
+      // Best-effort.
+    }
     await app?.close();
     await rm(uploadDir, { recursive: true, force: true }).catch(() => {});
   });

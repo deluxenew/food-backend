@@ -9,12 +9,16 @@
  *            активным, а не только по последним 20 по createdAt).
  */
 import { randomUUID } from 'node:crypto';
+import { like } from 'drizzle-orm';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
+import { db } from '../../src/database/connection';
+import { staffInvites } from '../../src/database/schema/public/staff-invites';
+import { users } from '../../src/database/schema/public/users';
 
 const API = '/api/v1';
 const SLUG = 'demo-shaurma';
@@ -67,6 +71,15 @@ describe('R1.3a: управление персоналом (e2e)', () => {
   });
 
   afterAll(async () => {
+    // Query-based очистка созданного инвайтами персонала (MANAGER из beforeAll +
+    // T1/T3/T4) и их инвайтов (включая 20 активных T4) — ловит и leftover от
+    // упавших прогонов. staff_invites.invited_by → SET NULL; refresh-tokens каскад.
+    try {
+      await db.delete(staffInvites).where(like(staffInvites.email, 'staff-%'));
+      await db.delete(users).where(like(users.email, 'staff-%'));
+    } catch {
+      // Best-effort: лишний персонал в dev-БД не ломает идемпотентный seed.
+    }
     await app?.close();
   });
 

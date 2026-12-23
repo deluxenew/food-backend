@@ -21,12 +21,16 @@ const PASSWORD = 'ChangeMe123!';
 
 let app: INestApplication;
 let uploadDir: string;
+let runStartedAt: Date;
 
 beforeAll(async () => {
   // uploads e2e — во временный каталог, не в ./uploads репозитория.
   uploadDir = await mkdtemp(path.join(tmpdir(), 'menu-uploads-e2e-'));
   process.env.UPLOAD_DIR = uploadDir;
   resetConfiguration();
+  // Время отсчёта — по часам БД: записи files, созданные за этот прогон,
+  // жёстко удаляются в afterAll (иначе накапливаются в dev-БД между прогонами).
+  runStartedAt = (await pool.query('SELECT now() AS started_at')).rows[0]!.started_at;
 
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
   app = moduleRef.createNestApplication();
@@ -71,6 +75,13 @@ afterAll(async () => {
     } catch {
       // очистка best-effort — не роняем прогон из-за неё
     }
+  }
+  // Жёсткое удаление записей files, созданных за этот прогон (загрузки из
+  // фото-тестов) — иначе записи накапливаются в demo-shaurma между прогонами.
+  try {
+    await pool.query('DELETE FROM tenant_demo_shaurma.files WHERE created_at >= $1', [runStartedAt]);
+  } catch {
+    // best-effort — не роняем прогон из-за неё
   }
   await app?.close();
   await rm(uploadDir, { recursive: true, force: true }).catch(() => undefined);

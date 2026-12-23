@@ -15,7 +15,7 @@
  * T6 — доступ: токен владельца точки → 403.
  */
 import { randomUUID } from 'node:crypto';
-import { eq, like } from 'drizzle-orm';
+import { eq, like, or } from 'drizzle-orm';
 import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
@@ -26,6 +26,7 @@ import { db } from '../../src/database/connection';
 import { tenants } from '../../src/database/schema/public/tenants';
 import { subscriptions } from '../../src/database/schema/public/subscriptions';
 import { users } from '../../src/database/schema/public/users';
+import { staffInvites } from '../../src/database/schema/public/staff-invites';
 
 const API = '/api/v1';
 const SLUG = 'demo-shaurma';
@@ -98,6 +99,17 @@ describe('платформенные пользователи (B-SA1, e2e)', () 
     } catch {
       // Best-effort: лишний тенант в dev-БД не ломает идемпотентный seed.
     }
+    // Query-based очистка пользователей, созданных инвайтами (T2/T3/T5), и их
+    // инвайтов — ловит и leftover от упавших прогонов. staff_invites.invited_by
+    // → SET NULL; refresh-tokens каскадно удаляются за пользователем.
+    try {
+      await db
+        .delete(staffInvites)
+        .where(or(like(staffInvites.email, 'platform-user-%'), like(staffInvites.email, 'platform-invite-%')));
+      await db.delete(users).where(or(like(users.email, 'platform-user-%'), like(users.email, 'platform-invite-%')));
+    } catch {
+      // Best-effort.
+    }
     await app?.close();
   });
 
@@ -120,9 +132,19 @@ describe('платформенные пользователи (B-SA1, e2e)', () 
       .query({ role: 'STAFF', pageSize: 100 })
       .set(auth(adminToken))
       .expect(200);
-    const staffRows = (byRole.body as { data: Array<{ role: string; email: string }> }).data;
+    const staffRows = (byRole.body as { data: Array<{ role: string }> }).data;
     expect(staffRows.every((u) => u.role === 'STAFF')).toBe(true);
-    expect(staffRows.some((u) => u.email === 'staff@demo.local')).toBe(true);
+
+    // STAFF проверяем через поиск, а не позицию страницы: между прогонами другие
+    // спеки оставляют STAFF-пользователей, и staff@demo.local может выпасть из
+    // первой страницы role=STAFF (pageSize=100,orderBy createdAt DESC).
+    const bySearchStaff = await http()
+      .get(`${API}/platform/users`)
+      .query({ search: 'staff@demo.local' })
+      .set(auth(adminToken))
+      .expect(200);
+    const staffSearch = (bySearchStaff.body as { data: Array<{ email: string; role: string }> }).data;
+    expect(staffSearch.some((u) => u.email === 'staff@demo.local' && u.role === 'STAFF')).toBe(true);
 
     const byTenant = await http()
       .get(`${API}/platform/users`)
