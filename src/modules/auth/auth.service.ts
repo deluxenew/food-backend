@@ -65,6 +65,11 @@ export class AuthService {
       await registerLoginFailure(identifier);
       throw new AppError(ErrorCode.UNAUTHORIZED, 'Неверные учётные данные');
     }
+    // Экран входа для конкретной роли: проверка ПОСЛЕ пароля (не выдаёт роль
+    // неавторизованному), до выдачи токенов и обновления lastLoginAt.
+    if (dto.expectedRole && user.role !== dto.expectedRole) {
+      throw new AppError(ErrorCode.FORBIDDEN, 'Учётная запись не подходит для этого экрана входа');
+    }
     await clearLoginFailures(identifier);
     await this.users.touchLogin(user.id);
     const pair = await this.tokens.issuePair(toAuthUser(user), meta);

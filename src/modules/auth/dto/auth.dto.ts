@@ -1,11 +1,19 @@
 import { z } from 'zod';
 import { emailField, identifierField } from '../../../common/dto/email';
+import { userRoleEnum } from '../../../database/schema/public/users';
 
-/** Email ИЛИ телефон + пароль. S12: email нормализуется (trim + lowercase). */
+/** Ожидаемая роль экрана входа: одна из ролей public.users.role. */
+export const expectedRoleSchema = z.enum(userRoleEnum.enumValues);
+
+/** Email ИЛИ телефон + пароль. S12: email нормализуется (trim + lowercase).
+ *  expectedRole (опционально): экран входа для конкретной роли — при несовпадении
+ *  с ролью учётной записи backend отдаёт 403 FORBIDDEN после проверки пароля.
+ *  Без поля — легаси-вход (не-UI клиенты, существующие e2e). */
 export const loginSchema = z.object({
   email: emailField.optional(),
   phone: z.string().regex(/^\+?[0-9]{10,15}$/).optional(),
   password: z.string().min(1).max(200),
+  expectedRole: expectedRoleSchema.optional(),
 }).refine((v) => v.email || v.phone, { message: 'Нужен email или phone' });
 
 export const registerSchema = z.object({
