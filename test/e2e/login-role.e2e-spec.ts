@@ -7,7 +7,7 @@
  * Инфраструктура: postgres/redis (как у остальных e2e).
  */
 import express from 'express';
-import { afterAll, beforeAll, describe, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
@@ -34,8 +34,7 @@ describe('Экран входа по роли (e2e)', () => {
     await app.init();
     // Клиент с паролем для проверки роли CUSTOMER (идемпотентно между прогонами).
     await http()
-      .post(`${API}/auth/customer-register`)
-      .set('X-Tenant-Slug', SLUG)
+      .post(`${API}/auth/customer-register?tenant=${SLUG}`)
       .send({ name: 'Ролевый Клиент', email: CUSTOMER_EMAIL, phone: '+79009991122', password: PASSWORD });
   });
 
