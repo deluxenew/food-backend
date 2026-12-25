@@ -1011,6 +1011,26 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
     await seedTenantDemoData(tenantId);
     // Демо-иконки добираются и на существующих тенантах (идемпотентно).
     await assignDemoIcons(tenantId);
+    // F2 heal: демо-подписка должна существовать, даже если тенант был создан
+    // раньше (или его подписку удалили) — иначе e2e platform-subscriptions не
+    // находит demo-подписку и T1–T5 падают каскадом. Идемпотентно: вставляем
+    // только при отсутствии подписки у тенанта.
+    const [existingSub] = await db
+      .select({ id: subscriptions.id })
+      .from(subscriptions)
+      .where(eq(subscriptions.tenantId, tenantId))
+      .limit(1);
+    if (!existingSub) {
+      await db.insert(subscriptions).values({
+        tenantId,
+        plan: spec.plan,
+        amountKopecks: spec.subscriptionKopecks,
+        status: 'ACTIVE',
+        currentPeriodEnd: new Date(Date.now() + 30 * 24 * 3_600_000),
+        nextBillingAt: new Date(Date.now() + 30 * 24 * 3_600_000),
+      });
+      logger.log(`Демо-подписка ${spec.slug} восстановлена (${spec.plan})`);
+    }
     return;
   }
 
