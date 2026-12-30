@@ -16,6 +16,8 @@ export const tenants = publicSchema.table('tenants', {
   schemaName: varchar('schema_name', { length: 64 }).notNull().unique(),
   name: varchar('name', { length: 200 }).notNull(),
   legalName: varchar('legal_name', { length: 200 }),
+  /** Адрес точки для публичного каталога (поиск по адресу); может быть NULL. */
+  address: varchar('address', { length: 300 }),
   phone: varchar('phone', { length: 32 }),
   email: varchar('email', { length: 200 }),
   plan: tenantPlanEnum('plan').notNull().default('FREE'),

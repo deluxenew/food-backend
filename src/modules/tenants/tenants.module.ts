@@ -10,6 +10,8 @@ import {
 import { PlatformSettingsController } from './platform-settings.controller';
 import { PlatformSettingsService } from './platform-settings.service';
 import { TenantsService } from './tenants.service';
+import { TenantDirectoryService } from './tenant-directory.service';
+import { TenantDirectoryController } from './tenant-directory.controller';
 import { TenantsRepository } from './tenants.repository';
 
 @Module({
@@ -20,9 +22,15 @@ import { TenantsRepository } from './tenants.repository';
     PlatformInvoicesController,
     PlatformSettingsController,
     TenantPublicController,
+    TenantDirectoryController,
     TenantSettingsController,
   ],
-  providers: [TenantsService, TenantsRepository, PlatformSettingsService],
+  providers: [
+    TenantsService,
+    TenantDirectoryService,
+    TenantsRepository,
+    PlatformSettingsService,
+  ],
   exports: [TenantsService],
 })
 export class TenantsModule {}

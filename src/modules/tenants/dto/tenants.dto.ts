@@ -15,6 +15,18 @@ export const tenantStatusSchema = z.object({
   status: z.enum(['ACTIVE', 'SUSPENDED', 'CANCELLED']),
 });
 
+/** Публичный каталог точек (GET /tenant/directory): поиск + популярные. */
+export const directoryQuerySchema = z.object({
+  q: z.string().trim().min(1).max(120).optional(),
+  popular: z
+    .union([z.literal('true'), z.literal('false')])
+    .optional()
+    .transform((value) => (value === undefined ? undefined : value === 'true')),
+  limit: z.coerce.number().int().min(1).max(50).optional(),
+});
+
+export type DirectoryQueryDto = z.infer<typeof directoryQuerySchema>;
+
 export const tenantPlanSchema = z.object({
   plan: z.enum(['FREE', 'BASIC', 'BUSINESS', 'PREMIUM']),
 });

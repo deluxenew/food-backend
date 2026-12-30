@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { eq, sql } from 'drizzle-orm';
+import { and, asc, eq, ilike, or, sql } from 'drizzle-orm';
 import { db } from '../../database/connection';
 import { tenants } from '../../database/schema/public/tenants';
 
@@ -16,6 +16,19 @@ export interface TenantRow {
   settings: Record<string, unknown>;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** Строка публичного каталога точек (без приватных/настроечных полей). */
+export interface TenantDirectoryRow {
+  id: string;
+  slug: string;
+  name: string;
+  address: string | null;
+}
+
+/** Экранирование спецсимволов LIKE для шаблона (escape по умолчанию — `\`). */
+function escapeLikePattern(input: string): string {
+  return input.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 type TenantSelect = typeof tenants.$inferSelect;
@@ -42,6 +55,48 @@ export class TenantsRepository {
     const rows = await db.select().from(tenants).limit(limit).offset(offset);
     const countRows = await db.select({ count: sql<number>`count(*)::int` }).from(tenants);
     return { items: rows.map(mapTenant), total: countRows[0]?.count ?? 0 };
+  }
+
+  /** Публичный каталог: только активные точки с адресом (для гостевого поиска). */
+  async listActiveDirectoryRows(): Promise<TenantDirectoryRow[]> {
+    return db
+      .select({
+        id: tenants.id,
+        slug: tenants.slug,
+        name: tenants.name,
+        address: tenants.address,
+      })
+      .from(tenants)
+      .where(eq(tenants.status, 'ACTIVE'))
+      .orderBy(asc(tenants.name));
+  }
+
+  /**
+   * Поиск активных точек по названию, слагу или адресу (case-insensitive).
+   * Спецсимволы LIKE (`\ % _`) экранируются с дефолтным escape `\`.
+   */
+  async searchDirectoryRows(query: string, limit: number): Promise<TenantDirectoryRow[]> {
+    const pattern = `%${escapeLikePattern(query.trim())}%`;
+    return db
+      .select({
+        id: tenants.id,
+        slug: tenants.slug,
+        name: tenants.name,
+        address: tenants.address,
+      })
+      .from(tenants)
+      .where(
+        and(
+          eq(tenants.status, 'ACTIVE'),
+          or(
+            ilike(tenants.name, pattern),
+            ilike(tenants.slug, pattern),
+            ilike(tenants.address, pattern),
+          ),
+        ),
+      )
+      .orderBy(asc(tenants.name))
+      .limit(limit);
   }
 
   async create(values: {

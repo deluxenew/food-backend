@@ -110,6 +110,8 @@ interface TenantSpec {
   slug: string;
   name: string;
   legalName: string;
+  /** Публичный адрес точки для каталога/поиска (миграция 008). */
+  address: string;
   phone: string;
   email: string;
   plan: 'BUSINESS' | 'PREMIUM';
@@ -124,6 +126,7 @@ const TENANT_SPECS: TenantSpec[] = [
     slug: 'demo-shaurma',
     name: 'Demo Shaurma',
     legalName: 'ООО «Демо Шаурма»',
+    address: 'ул. Ленина, 10',
     phone: '+74950000001',
     email: 'info@demo.local',
     plan: 'BUSINESS',
@@ -138,6 +141,7 @@ const TENANT_SPECS: TenantSpec[] = [
     slug: 'costroma-grill',
     name: 'Costroma Grill',
     legalName: 'ООО «Кострома Гриль»',
+    address: 'пр. Ленина, 42, Кострома',
     phone: '+74950000002',
     email: 'info@costroma.local',
     plan: 'PREMIUM',
@@ -998,6 +1002,8 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
     // контракту (пустой массив = круглосуточно), даже если раньше был dict-формат.
     const tenantId = existing[0]!.id;
     logger.log(`Тенант ${spec.slug} уже существует — обновляю workingHours (демо = 24/7)`);
+    // Адрес каталога (миграция 008) приводим к демо-значению идемпотентно.
+    await db.update(tenants).set({ address: spec.address }).where(eq(tenants.id, tenantId));
     await withTenantTx(tenantId, async (tx) => {
       await tx
         .update(tenantSettings)
@@ -1055,6 +1061,7 @@ async function seedTenant(spec: TenantSpec): Promise<void> {
       schemaName,
       name: spec.name,
       legalName: spec.legalName,
+      address: spec.address,
       phone: spec.phone,
       email: spec.email,
       plan: spec.plan,
