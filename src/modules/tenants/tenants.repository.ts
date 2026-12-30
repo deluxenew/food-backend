@@ -75,7 +75,11 @@ export class TenantsRepository {
    * Поиск активных точек по названию, слагу или адресу (case-insensitive).
    * Спецсимволы LIKE (`\ % _`) экранируются с дефолтным escape `\`.
    */
-  async searchDirectoryRows(query: string, limit: number): Promise<TenantDirectoryRow[]> {
+  async searchDirectoryRows(
+    query: string,
+    limit: number,
+    offset = 0,
+  ): Promise<TenantDirectoryRow[]> {
     const pattern = `%${escapeLikePattern(query.trim())}%`;
     return db
       .select({
@@ -96,7 +100,8 @@ export class TenantsRepository {
         ),
       )
       .orderBy(asc(tenants.name))
-      .limit(limit);
+      .limit(limit)
+      .offset(offset);
   }
 
   async create(values: {

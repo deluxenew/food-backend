@@ -4,12 +4,14 @@ import {
   type TenantDirectoryRow,
 } from './tenants.repository';
 import { ordersStats30d } from './tenant-data';
+import { DIRECTORY_MAX_LIMIT } from './dto/tenants.dto';
 
 /** Параметры каталога (структурно совместимы с провалидированным query-DTO). */
 export interface DirectoryQuery {
   q?: string;
   popular?: boolean;
   limit?: number;
+  offset?: number;
 }
 
 /** Элемент публичного каталога для гостевого выбора точки. */
@@ -26,7 +28,20 @@ export interface DirectoryTenantDto {
 
 const POPULAR_LIMIT = 6;
 const SEARCH_LIMIT = 20;
-const DIRECTORY_LIMIT = 50;
+const BROWSE_LIMIT = 20;
+
+/**
+ * TTL кэша статистики заказов на точку. Каталог — публичный и может
+ * запрашиваться часто; без кэша каждый запрос делал бы N тяжёлых
+ * агрегаций по tenant-схемам. Данные о заказах не обязаны быть секундными,
+ * поэтому окно в 60 секунд снижает нагрузку, не пряча популярность надолго.
+ */
+const STATS_TTL_MS = 60_000;
+
+interface CachedStats {
+  at: number;
+  count: number;
+}
 
 /**
  * Публичный каталог точек для гостя: поиск по названию/слагу/адресу и
@@ -36,22 +51,27 @@ const DIRECTORY_LIMIT = 50;
  */
 @Injectable()
 export class TenantDirectoryService {
+  private readonly statsCache = new Map<string, CachedStats>();
+
   constructor(private readonly tenants: TenantsRepository) {}
 
   async directory(query: DirectoryQuery): Promise<DirectoryTenantDto[]> {
     const q = query.q?.trim();
-    const limit =
-      query.limit ?? (query.popular ? POPULAR_LIMIT : q ? SEARCH_LIMIT : DIRECTORY_LIMIT);
+    const offset = Number.isInteger(query.offset) ? (query.offset as number) : 0;
+    const requestedLimit =
+      query.limit ?? (query.popular ? POPULAR_LIMIT : q ? SEARCH_LIMIT : BROWSE_LIMIT);
+    // Жёсткий верхний предел даже при обходе zod (вызов сервиса из кода).
+    const limit = Math.min(Math.max(1, requestedLimit), DIRECTORY_MAX_LIMIT);
 
     const rows: TenantDirectoryRow[] = q
-      ? await this.tenants.searchDirectoryRows(q, limit)
+      ? await this.tenants.searchDirectoryRows(q, limit, offset)
       : await this.tenants.listActiveDirectoryRows();
 
     const withStats = await Promise.all(rows.map((row) => this.withStats(row)));
 
     if (q) {
-      // Поиск: сохраняем порядок репозитория (имя), популярность — только флаг.
-      return withStats.map((row) => ({ ...row, popular: row.ordersCount30d > 0 }));
+      // Поиск: порядок и страница уже применены в SQL (имя); поля — whitelist.
+      return withStats.map((row) => this.toDto(row));
     }
 
     // Каталог/популярные: больше заказов → выше; при равенстве — по имени.
@@ -66,19 +86,40 @@ export class TenantDirectoryService {
         ? withStats.filter((row) => row.ordersCount30d > 0)
         : withStats;
 
-    return ranked
-      .slice(0, limit)
-      .map((row) => ({ ...row, popular: row.ordersCount30d > 0 }));
+    // Пагинация для неквалифицированной выборки (все активные точки).
+    return ranked.slice(offset, offset + limit).map((row) => this.toDto(row));
+  }
+
+  /** Явный белый список полей: наружу не уходят settings/контакты/подписки. */
+  private toDto(row: DirectoryTenantDto): DirectoryTenantDto {
+    return {
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      address: row.address,
+      ordersCount30d: row.ordersCount30d,
+      popular: row.ordersCount30d > 0,
+    };
   }
 
   private async withStats(row: TenantDirectoryRow): Promise<DirectoryTenantDto> {
-    let ordersCount30d = 0;
+    return { ...row, ordersCount30d: await this.ordersCountCached(row.id), popular: false };
+  }
+
+  private async ordersCountCached(tenantId: string): Promise<number> {
+    const now = Date.now();
+    const cached = this.statsCache.get(tenantId);
+    if (cached && now - cached.at < STATS_TTL_MS) {
+      return cached.count;
+    }
+    let count = 0;
     try {
-      ordersCount30d = (await ordersStats30d(row.id)).ordersCount30d;
+      count = (await ordersStats30d(tenantId)).ordersCount30d;
     } catch {
       // Тенант-схема недоступна/ещё не готова — каталог обязан отвечать.
-      ordersCount30d = 0;
+      count = 0;
     }
-    return { ...row, ordersCount30d, popular: false };
+    this.statsCache.set(tenantId, { at: now, count });
+    return count;
   }
 }

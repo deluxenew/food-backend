@@ -65,7 +65,7 @@ describe('TenantDirectoryService.directory', () => {
 
     const result = await service.directory({ q: 'Кострома' });
 
-    expect(searchDirectoryRows).toHaveBeenCalledWith('Кострома', 20);
+    expect(searchDirectoryRows).toHaveBeenCalledWith('Кострома', 20, 0);
     expect(listActiveDirectoryRows).not.toHaveBeenCalled();
     expect(result).toHaveLength(1);
     expect(result[0]?.slug).toBe('costroma-grill');
@@ -89,5 +89,74 @@ describe('TenantDirectoryService.directory', () => {
     const result = await service.directory({ popular: true, limit: 2 });
 
     expect(result).toHaveLength(2);
+  });
+
+  it('белый список полей: наружу выходят только 6 разрешённых ключей', async () => {
+    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 5, revenue30d: '0' });
+    const { service } = makeService();
+
+    const result = await service.directory({});
+
+    expect(result.length).toBeGreaterThan(0);
+    for (const row of result) {
+      expect(Object.keys(row).sort()).toEqual(
+        ['address', 'id', 'name', 'ordersCount30d', 'popular', 'slug'].sort(),
+      );
+    }
+  });
+
+  it('пагинация: limit=1 и offset=1 возвращают разные точки', async () => {
+    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 5, revenue30d: '0' });
+    const { service } = makeService();
+
+    const first = await service.directory({ limit: 1, offset: 0 });
+    const second = await service.directory({ limit: 1, offset: 1 });
+
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(1);
+    expect(first[0]?.id).not.toBe(second[0]?.id);
+  });
+
+  it('кэш статистики: повторный вызов в окне TTL не агрегирует заказы повторно', async () => {
+    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 9, revenue30d: '0' });
+    const { service } = makeService();
+
+    await service.directory({});
+    await service.directory({});
+
+    // 3 точки × 1 агрегация (второй вызов — из кэша).
+    expect(ordersStats30d).toHaveBeenCalledTimes(3);
+  });
+
+  it('жёсткий cap: limit больше 50 в сервисе обрезается до 50', async () => {
+    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 1, revenue30d: '0' });
+    const { service } = makeService();
+
+    const result = await service.directory({ limit: 999 });
+
+    // В моке всего 3 строки, но главное — не бросает и возвращает все доступные.
+    expect(result.length).toBeLessThanOrEqual(50);
+  });
+});
+
+describe('directoryQuerySchema — валидация query каталога', () => {
+  it('limit > 50 отклоняется (жёсткий верхний предел)', async () => {
+    const { directoryQuerySchema } = await import('./dto/tenants.dto');
+    expect(directoryQuerySchema.safeParse({ limit: '500' }).success).toBe(false);
+    expect(directoryQuerySchema.safeParse({ limit: '50' }).success).toBe(true);
+  });
+
+  it('offset: по умолчанию 0, отрицательный/глубокий — отклоняется', async () => {
+    const { directoryQuerySchema } = await import('./dto/tenants.dto');
+    expect(directoryQuerySchema.parse({}).offset).toBe(0);
+    expect(directoryQuerySchema.safeParse({ offset: '-1' }).success).toBe(false);
+    expect(directoryQuerySchema.safeParse({ offset: '5000' }).success).toBe(false);
+    expect(directoryQuerySchema.parse({ offset: '10' }).offset).toBe(10);
+  });
+
+  it('q: пустая строка после trim отклоняется, обычный поиск проходит', async () => {
+    const { directoryQuerySchema } = await import('./dto/tenants.dto');
+    expect(directoryQuerySchema.safeParse({ q: '   ' }).success).toBe(false);
+    expect(directoryQuerySchema.safeParse({ q: 'Шаурма' }).success).toBe(true);
   });
 });

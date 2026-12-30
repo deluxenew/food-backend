@@ -15,14 +15,21 @@ export const tenantStatusSchema = z.object({
   status: z.enum(['ACTIVE', 'SUSPENDED', 'CANCELLED']),
 });
 
-/** Публичный каталог точек (GET /tenant/directory): поиск + популярные. */
+/**
+ * Публичный каталог точек (GET /tenants): поиск + популярные + пагинация.
+ * Жёсткий предел размера ответа — 50 (limit), offset не даёт уйти глубоко
+ * по каталогу без постраничной выгрузки.
+ */
+export const DIRECTORY_MAX_LIMIT = 50;
 export const directoryQuerySchema = z.object({
+  // Минимальная длина поискового запроса после trim — 1 символ; максимум 120.
   q: z.string().trim().min(1).max(120).optional(),
   popular: z
     .union([z.literal('true'), z.literal('false')])
     .optional()
     .transform((value) => (value === undefined ? undefined : value === 'true')),
-  limit: z.coerce.number().int().min(1).max(50).optional(),
+  limit: z.coerce.number().int().min(1).max(DIRECTORY_MAX_LIMIT).optional(),
+  offset: z.coerce.number().int().min(0).max(1000).default(0),
 });
 
 export type DirectoryQueryDto = z.infer<typeof directoryQuerySchema>;

@@ -8,9 +8,21 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Test, type INestApplication } from '@nestjs/testing';
 import { VersioningType } from '@nestjs/common';
 import request from 'supertest';
+import { sql } from 'drizzle-orm';
 import { AppModule } from '../../src/app.module';
+import { db } from '../../src/database/connection';
+import { redis } from '../../src/database/redis';
 
 const API = '/api/v1';
+
+async function clearThrottleKeys(): Promise<void> {
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', 'throttle:*', 'COUNT', 500);
+    cursor = next;
+    if (keys.length > 0) await redis.del(keys);
+  } while (cursor !== '0');
+}
 
 interface DirectoryEntry {
   id: string;
@@ -38,6 +50,7 @@ describe('GET /tenants (e2e, публичный каталог)', () => {
   });
 
   afterAll(async () => {
+    await clearThrottleKeys().catch(() => undefined);
     await app?.close();
   });
 
@@ -102,5 +115,82 @@ describe('GET /tenants (e2e, публичный каталог)', () => {
       .get(`${API}/tenants`)
       .query({ limit: '999' })
       .expect(422);
+  });
+
+  it('белый список полей: нет settings/контактов/подписок', async () => {
+    const res = await http().get(`${API}/tenants`).expect(200);
+    const rows = (res.body as { data: Record<string, unknown>[] }).data;
+    expect(rows.length).toBeGreaterThan(0);
+    const allowed = new Set([
+      'id',
+      'slug',
+      'name',
+      'address',
+      'ordersCount30d',
+      'popular',
+    ]);
+    for (const row of rows) {
+      for (const key of Object.keys(row)) {
+        expect(allowed.has(key)).toBe(true);
+      }
+      expect(row).not.toHaveProperty('settings');
+      expect(row).not.toHaveProperty('phone');
+      expect(row).not.toHaveProperty('email');
+      expect(row).not.toHaveProperty('plan');
+      expect(row).not.toHaveProperty('tenantId');
+    }
+  });
+
+  it('пагинация: limit=1 и offset=1 возвращают разные точки', async () => {
+    const first = await http()
+      .get(`${API}/tenants`)
+      .query({ limit: '1', offset: '0' })
+      .expect(200);
+    const second = await http()
+      .get(`${API}/tenants`)
+      .query({ limit: '1', offset: '1' })
+      .expect(200);
+
+    const a = (first.body as { data: DirectoryEntry[] }).data;
+    const b = (second.body as { data: DirectoryEntry[] }).data;
+    expect(a).toHaveLength(1);
+    expect(b).toHaveLength(1);
+    expect(a[0]?.id).not.toBe(b[0]?.id);
+  });
+
+  it('SUSPENDED-точка не попадает в публичную выдачу', async () => {
+    const slug = `e2e-suspended-dir-${Date.now()}`;
+    const schema = `tenant_e2e_suspended_${Date.now()}`;
+    await db.execute(
+      sql`INSERT INTO tenants (slug, schema_name, name, status)
+          VALUES (${slug}, ${schema}, 'E2E Suspended', 'SUSPENDED')`,
+    );
+    try {
+      const res = await http().get(`${API}/tenants`).expect(200);
+      const rows = (res.body as { data: DirectoryEntry[] }).data;
+      expect(rows.some((r) => r.slug === slug)).toBe(false);
+    } finally {
+      await db.execute(sql`DELETE FROM tenants WHERE slug = ${slug}`);
+    }
+  });
+
+  // ВАЖНО: этот тест — последний: он исчерпывает throttle-квоту роута (30/мин).
+  it('превышение лимита запросов каталога → 429 RATE_LIMITED', async () => {
+    await clearThrottleKeys();
+    let blockedStatus: number | null = null;
+    let blockedCode: string | null = null;
+
+    // 30 — лимит роута; шлём 32 запроса, чтобы гарантировать блокировку.
+    for (let i = 0; i < 32; i += 1) {
+      const res = await http().get(`${API}/tenants`);
+      if (res.status === 429) {
+        blockedStatus = res.status;
+        blockedCode = (res.body as { error?: { code: string } }).error?.code ?? null;
+        break;
+      }
+    }
+
+    expect(blockedStatus).toBe(429);
+    expect(blockedCode).toBe('RATE_LIMITED');
   });
 });
