@@ -31,6 +31,7 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { RealtimeModule } from './modules/realtime/realtime.module';
 import { OutboxModule } from './modules/outbox/outbox.module';
 import { StaffModule } from './modules/staff/staff.module';
+import { UsersModule } from './modules/users/users.module';
 import { ClientDataModule } from './modules/client-data/client-data.module';
 import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { FilesModule } from './modules/files/files.module';
@@ -59,6 +60,7 @@ import { FilesModule } from './modules/files/files.module';
     RealtimeModule,
     OutboxModule,
     StaffModule,
+    UsersModule,
     ClientDataModule,
     LoyaltyModule,
     FilesModule,
