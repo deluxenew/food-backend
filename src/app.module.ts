@@ -37,6 +37,7 @@ import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { PromotionsModule } from './modules/promotions/promotions.module';
 import { ReviewsModule } from './modules/reviews/reviews.module';
 import { TablesModule } from './modules/tables/tables.module';
+import { GeoModule } from './modules/geo/geo.module';
 import { FilesModule } from './modules/files/files.module';
 
 @Module({
@@ -69,6 +70,7 @@ import { FilesModule } from './modules/files/files.module';
     PromotionsModule,
     ReviewsModule,
     TablesModule,
+    GeoModule,
     FilesModule,
   ],
   providers: [
