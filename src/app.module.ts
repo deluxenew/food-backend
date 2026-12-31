@@ -36,6 +36,7 @@ import { ClientDataModule } from './modules/client-data/client-data.module';
 import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { PromotionsModule } from './modules/promotions/promotions.module';
 import { ReviewsModule } from './modules/reviews/reviews.module';
+import { TablesModule } from './modules/tables/tables.module';
 import { FilesModule } from './modules/files/files.module';
 
 @Module({
@@ -67,6 +68,7 @@ import { FilesModule } from './modules/files/files.module';
     LoyaltyModule,
     PromotionsModule,
     ReviewsModule,
+    TablesModule,
     FilesModule,
   ],
   providers: [
