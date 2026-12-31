@@ -22,6 +22,7 @@ import { isInsideDeliveryZone } from '../../common/geo/zone';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import { assertTransition, timestampFieldFor, type OrderStatus } from './order-state-machine';
 import { calculatePricing } from './pricing.service';
+import { parseScheduledAt, SchedulingError } from './scheduling';
 import { assertModifierRules, type ModifierRule } from './modifier-rules';
 import { normalizeCustomerPhone, resolveCustomerNameForInsert } from './customer-name';
 import { isWithinWorkingHours, parseWorkingHours } from './working-hours';
@@ -193,6 +194,18 @@ export class OrdersService {
         });
       }
 
+      // Предзаказ ко времени: валидируем окно (будущее, 15 мин … 7 дней).
+      let scheduledAt: Date | null = null;
+      if (dto.scheduledAt) {
+        try {
+          scheduledAt = parseScheduledAt(dto.scheduledAt);
+        } catch (error) {
+          const message =
+            error instanceof SchedulingError ? error.message : 'Некорректное время предзаказа';
+          throw new AppError(ErrorCode.VALIDATION_ERROR, message);
+        }
+      }
+
       // Клиент: запись по телефону с ЗАЩИТОЙ ИМЕНИ (4.2).
       // Имя фиксируется только при первой записи: ON CONFLICT DO NOTHING —
       // повторный заказ с тем же телефоном имя НЕ переписывает.
@@ -229,6 +242,7 @@ export class OrdersService {
           deliveryFeeKopecks: pricing.deliveryFeeKopecks,
           totalKopecks: pricing.totalKopecks,
           comment: dto.comment ?? null,
+          scheduledAt,
           deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress : null,
           customerAccessTokenHash: sha256Hex(customerAccessToken),
         })
