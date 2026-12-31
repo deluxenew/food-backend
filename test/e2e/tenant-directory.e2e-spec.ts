@@ -128,6 +128,7 @@ describe('GET /tenants (e2e, публичный каталог)', () => {
       'address',
       'ordersCount30d',
       'popular',
+      'logoUrl',
     ]);
     for (const row of rows) {
       for (const key of Object.keys(row)) {

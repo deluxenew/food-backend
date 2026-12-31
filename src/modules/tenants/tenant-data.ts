@@ -54,6 +54,38 @@ export async function ordersStats30d(tenantId: string): Promise<TenantStats30d> 
   };
 }
 
+/**
+ * Обогащение публичного каталога одной точки: счётчик заказов 30d и логотип.
+ * Один withTenantTx на точку (вместо двух отдельных), чтобы каталог не делал
+ * лишних переключений search_path.
+ */
+export async function getDirectoryMetrics(
+  tenantId: string,
+): Promise<{ ordersCount30d: number; logoUrl: string | null }> {
+  return withTenantTx(tenantId, async (tx) => {
+    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const [agg] = await tx
+      .select({ orderCount: count() })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.tenantId, tenantId),
+          gte(orders.createdAt, since),
+          ne(orders.status, 'CANCELLED'),
+        ),
+      );
+    const [settings] = await tx
+      .select({ logoUrl: tenantSettings.logoUrl })
+      .from(tenantSettings)
+      .where(eq(tenantSettings.tenantId, tenantId))
+      .limit(1);
+    return {
+      ordersCount30d: agg?.orderCount ?? 0,
+      logoUrl: settings?.logoUrl ?? null,
+    };
+  });
+}
+
 export async function getTenantSettings(tenantId: string): Promise<SettingsResponse> {
   return withTenantTx(tenantId, async (tx) => {
     const rows = await tx.select().from(tenantSettings).where(eq(tenantSettings.tenantId, tenantId)).limit(1);

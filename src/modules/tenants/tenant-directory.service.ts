@@ -3,7 +3,7 @@ import {
   TenantsRepository,
   type TenantDirectoryRow,
 } from './tenants.repository';
-import { ordersStats30d } from './tenant-data';
+import { getDirectoryMetrics } from './tenant-data';
 import { DIRECTORY_MAX_LIMIT } from './dto/tenants.dto';
 
 /** Параметры каталога (структурно совместимы с провалидированным query-DTO). */
@@ -24,6 +24,8 @@ export interface DirectoryTenantDto {
   ordersCount30d: number;
   /** Есть заказы за 30 дней. */
   popular: boolean;
+  /** Логотип точки из tenant_settings (может отсутствовать). */
+  logoUrl: string | null;
 }
 
 const POPULAR_LIMIT = 6;
@@ -41,6 +43,7 @@ const STATS_TTL_MS = 60_000;
 interface CachedStats {
   at: number;
   count: number;
+  logoUrl: string | null;
 }
 
 /**
@@ -99,27 +102,40 @@ export class TenantDirectoryService {
       address: row.address,
       ordersCount30d: row.ordersCount30d,
       popular: row.ordersCount30d > 0,
+      logoUrl: row.logoUrl,
     };
   }
 
   private async withStats(row: TenantDirectoryRow): Promise<DirectoryTenantDto> {
-    return { ...row, ordersCount30d: await this.ordersCountCached(row.id), popular: false };
+    const metrics = await this.metricsCached(row.id);
+    return {
+      ...row,
+      ordersCount30d: metrics.ordersCount30d,
+      logoUrl: metrics.logoUrl,
+      popular: false,
+    };
   }
 
-  private async ordersCountCached(tenantId: string): Promise<number> {
+  private async metricsCached(
+    tenantId: string,
+  ): Promise<{ ordersCount30d: number; logoUrl: string | null }> {
     const now = Date.now();
     const cached = this.statsCache.get(tenantId);
     if (cached && now - cached.at < STATS_TTL_MS) {
-      return cached.count;
+      return { ordersCount30d: cached.count, logoUrl: cached.logoUrl };
     }
-    let count = 0;
+    let ordersCount30d = 0;
+    let logoUrl: string | null = null;
     try {
-      count = (await ordersStats30d(tenantId)).ordersCount30d;
+      const metrics = await getDirectoryMetrics(tenantId);
+      ordersCount30d = metrics.ordersCount30d;
+      logoUrl = metrics.logoUrl;
     } catch {
       // Тенант-схема недоступна/ещё не готова — каталог обязан отвечать.
-      count = 0;
+      ordersCount30d = 0;
+      logoUrl = null;
     }
-    this.statsCache.set(tenantId, { at: now, count });
-    return count;
+    this.statsCache.set(tenantId, { at: now, count: ordersCount30d, logoUrl });
+    return { ordersCount30d, logoUrl };
   }
 }

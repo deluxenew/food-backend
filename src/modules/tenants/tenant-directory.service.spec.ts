@@ -3,11 +3,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // Статистика заказов ходит в tenant-схему через withTenantTx — в юнит-тесте
 // мокаем модуль, чтобы не поднимать БД.
 vi.mock('./tenant-data', () => ({
-  ordersStats30d: vi.fn(),
+  getDirectoryMetrics: vi.fn(),
 }));
 
 import { TenantDirectoryService } from './tenant-directory.service';
-import { ordersStats30d } from './tenant-data';
+import { getDirectoryMetrics } from './tenant-data';
 import type { TenantsRepository, TenantDirectoryRow } from './tenants.repository';
 
 const ROWS: TenantDirectoryRow[] = [
@@ -40,9 +40,9 @@ describe('TenantDirectoryService.directory', () => {
   });
 
   it('popular: точки ранжируются по заказам 30d, популярные помечаются', async () => {
-    vi.mocked(ordersStats30d).mockImplementation(async (tenantId: string) => ({
+    vi.mocked(getDirectoryMetrics).mockImplementation(async (tenantId: string) => ({
       ordersCount30d: tenantId === 't1' ? 120 : tenantId === 't2' ? 30 : 0,
-      revenue30d: '0',
+      logoUrl: null,
     }));
     const { service, listActiveDirectoryRows } = makeService();
 
@@ -60,7 +60,7 @@ describe('TenantDirectoryService.directory', () => {
   });
 
   it('q: используется поиск репозитория, полный список не запрашивается', async () => {
-    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 5, revenue30d: '0' });
+    vi.mocked(getDirectoryMetrics).mockResolvedValue({ ordersCount30d: 5, logoUrl: null });
     const { service, searchDirectoryRows, listActiveDirectoryRows } = makeService();
 
     const result = await service.directory({ q: 'Кострома' });
@@ -73,7 +73,7 @@ describe('TenantDirectoryService.directory', () => {
   });
 
   it('сбой статистики одной точки не роняет каталог (count=0)', async () => {
-    vi.mocked(ordersStats30d).mockRejectedValue(new Error('schema missing'));
+    vi.mocked(getDirectoryMetrics).mockRejectedValue(new Error('schema missing'));
     const { service } = makeService();
 
     const result = await service.directory({});
@@ -83,7 +83,7 @@ describe('TenantDirectoryService.directory', () => {
   });
 
   it('уважает переданный limit для популярных', async () => {
-    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 1, revenue30d: '0' });
+    vi.mocked(getDirectoryMetrics).mockResolvedValue({ ordersCount30d: 1, logoUrl: null });
     const { service } = makeService();
 
     const result = await service.directory({ popular: true, limit: 2 });
@@ -92,7 +92,7 @@ describe('TenantDirectoryService.directory', () => {
   });
 
   it('белый список полей: наружу выходят только 6 разрешённых ключей', async () => {
-    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 5, revenue30d: '0' });
+    vi.mocked(getDirectoryMetrics).mockResolvedValue({ ordersCount30d: 5, logoUrl: null });
     const { service } = makeService();
 
     const result = await service.directory({});
@@ -100,13 +100,13 @@ describe('TenantDirectoryService.directory', () => {
     expect(result.length).toBeGreaterThan(0);
     for (const row of result) {
       expect(Object.keys(row).sort()).toEqual(
-        ['address', 'id', 'name', 'ordersCount30d', 'popular', 'slug'].sort(),
+        ['address', 'id', 'logoUrl', 'name', 'ordersCount30d', 'popular', 'slug'].sort(),
       );
     }
   });
 
   it('пагинация: limit=1 и offset=1 возвращают разные точки', async () => {
-    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 5, revenue30d: '0' });
+    vi.mocked(getDirectoryMetrics).mockResolvedValue({ ordersCount30d: 5, logoUrl: null });
     const { service } = makeService();
 
     const first = await service.directory({ limit: 1, offset: 0 });
@@ -118,18 +118,18 @@ describe('TenantDirectoryService.directory', () => {
   });
 
   it('кэш статистики: повторный вызов в окне TTL не агрегирует заказы повторно', async () => {
-    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 9, revenue30d: '0' });
+    vi.mocked(getDirectoryMetrics).mockResolvedValue({ ordersCount30d: 9, logoUrl: null });
     const { service } = makeService();
 
     await service.directory({});
     await service.directory({});
 
     // 3 точки × 1 агрегация (второй вызов — из кэша).
-    expect(ordersStats30d).toHaveBeenCalledTimes(3);
+    expect(getDirectoryMetrics).toHaveBeenCalledTimes(3);
   });
 
   it('жёсткий cap: limit больше 50 в сервисе обрезается до 50', async () => {
-    vi.mocked(ordersStats30d).mockResolvedValue({ ordersCount30d: 1, revenue30d: '0' });
+    vi.mocked(getDirectoryMetrics).mockResolvedValue({ ordersCount30d: 1, logoUrl: null });
     const { service } = makeService();
 
     const result = await service.directory({ limit: 999 });
