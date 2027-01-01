@@ -15,7 +15,11 @@
  *  T6 (S14) — анонимный + авторизованный, один ключ+тело → разные заказы
  *       (анон-скоуп отделён от скоупа токена);
  *  T7 (S14) — тот же вызывающий (тот же токен), ключ+тело → replay
- *       сохранённого ответа (легитимная идемпотентность сохранена).
+ *       сохранённого ответа (легитимная идемпотентность сохранена);
+ *  T8 (T03) — silent refresh МЕЖДУ ретраями: новый access-токен того же
+ *       пользователя, тот же ключ+тело → replay сохранённого ответа
+ *       (тот же заказ). Со скоупом sha256(Authorization) ретрай попадал в
+ *       новый скоуп и создавал ДУБЛЬ заказа.
  */
 import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
@@ -49,6 +53,17 @@ let productId: string;
 
 function http(): request.Agent {
   return request(app.getHttpServer());
+}
+
+/** S3: refresh-токен живёт в httpOnly-cookie — достаём его из Set-Cookie. */
+function refreshCookieOf(res: request.Response): string {
+  const raw = res.headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const cookie of list) {
+    const match = /^refresh_token=([^;]+)/.exec(cookie);
+    if (match) return decodeURIComponent(match[1]!);
+  }
+  throw new Error('Set-Cookie refresh_token не установлен');
 }
 
 function uniquePhone(): string {
@@ -229,5 +244,42 @@ describe('идемпотентность POST /orders (e2e)', () => {
 
     expect((again.body as OrderResponse).data.id).toBe((first.body as OrderResponse).data.id);
     expect((again.body as OrderResponse).data.orderNumber).toBe((first.body as OrderResponse).data.orderNumber);
+  });
+
+  it('T8 (T03): silent refresh между ретраями → тот же заказ (replay, не дубль)', async () => {
+    // Логин демо-owner (фикстура как в refresh-race e2e): access + refresh-cookie.
+    const login = await http()
+      .post(`${API}/auth/login`)
+      .send({ email: 'owner@demo.local', password: 'ChangeMe123!' })
+      .expect(201);
+    const accessTokenA = (login.body as AuthBody).data.accessToken;
+    const refreshToken = refreshCookieOf(login);
+
+    const key = randomUUID();
+    const first = await createOrderRequest(key, productId, 2, accessTokenA).expect(201);
+    const firstOrder = (first.body as OrderResponse).data;
+
+    // Silent refresh: новый access-токен ТОГО ЖЕ пользователя. iat — в
+    // секундах: ждём >1 c, чтобы новый access-токен байтово отличался
+    // (иначе скоуп sha256(Authorization) случайно совпал бы и тест не ловил
+    // регрессию T03).
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const refreshed = await http()
+      .post(`${API}/auth/refresh`)
+      .set('X-Requested-With', 'e2e')
+      .send({ refreshToken })
+      .expect(201);
+    const accessTokenB = (refreshed.body as AuthBody).data.accessToken;
+    expect(accessTokenB).not.toBe(accessTokenA);
+
+    // Ретрай с тем же ключом+телом, но НОВЫМ токеном: скоуп по userId
+    // стабилен → replay сохранённого ответа (тот же заказ). Со старым
+    // скоупом sha256(Authorization) здесь был бы ДУБЛЬ (иной orderId).
+    const retry = await createOrderSettled(key, productId, 2, accessTokenB);
+    expect(retry.status).toBe(201);
+    const retryOrder = (retry.body as OrderResponse).data;
+    expect(retryOrder.id).toBe(firstOrder.id);
+    expect(retryOrder.orderNumber).toBe(firstOrder.orderNumber);
+    expect(retryOrder.customerAccessToken).toBe(firstOrder.customerAccessToken);
   });
 });

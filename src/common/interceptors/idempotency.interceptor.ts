@@ -5,6 +5,7 @@ import {
   type CallHandler,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { JwtService } from '@nestjs/jwt';
 import type { Request, Response } from 'express';
 import { createHash } from 'node:crypto';
 import { and, eq, isNull } from 'drizzle-orm';
@@ -15,15 +16,41 @@ import { idempotencyKeys } from '../../database/schema/public/idempotency-keys';
 import { AppError, ErrorCode } from '../errors/app-error';
 import { requestContext } from '../context/request-context';
 import { IDEMPOTENT_KEY } from '../decorators/idempotent.decorator';
+import { type JwtPayloadShape } from '../decorators/public.decorator';
+import { JWT_VERIFY_OPTIONS } from '../auth/jwt-options';
 
 const KEY_HEADER = 'idempotency-key';
 const TTL_HOURS = 24;
 
 /**
+ * T03: скоуп вызывающего для ключа идемпотентности (чистая функция —
+ * юнит-тесты idempotency-scope.spec.ts). Приоритет:
+ *  1. userId — `u:<id>`: стабилен между ротациями access-токена (silent
+ *     refresh), поэтому ретрай с тем же ключом ПОСЛЕ refresh получает
+ *     сохранённый ответ, а не создаёт дубль. Дыра старого скоупа
+ *     sha256(Authorization): любое обновление токена меняло заголовок →
+ *     скоуп менялся → легитимный ретрай промахивался по replay.
+ *  2. sha256 заголовка Authorization (16 hex, сам токен не храним) —
+ *     фолбэк S14 для нерезолвимого/просроченного токена.
+ *  3. 'anon' — общий скоуп анонимных вызывающих (остаточный риск: два
+ *     анонима с одинаковым ИЗВЕСТНЫМ ключом+телом; угадывание ключа
+ *     ≤128 случайных символов нереалистично — зафиксировано в security.md).
+ */
+export function callerScopeOf(userId: string | null | undefined, authHeader: unknown): string {
+  if (userId) return `u:${userId}`;
+  if (typeof authHeader === 'string' && authHeader.length > 0) {
+    return createHash('sha256').update(authHeader).digest('hex').slice(0, 16);
+  }
+  return 'anon';
+}
+
+/**
  * Idempotency-Key для POST /orders и /payments/create-intent:
  * тот же ключ + то же тело → сохранённый ответ; другое тело → 409 IDEMPOTENCY_CONFLICT.
- * S14: ключ скоупится по вызывающему (sha256 Authorization-заголовка; анонимные
- * — общий скоуп 'anon') — чужой replay чужого ответа невозможен.
+ * S14: ключ скоупится по вызывающему (userId из проверенного JWT — T03;
+ * sha256 Authorization-заголовка как фолбэк; анонимные — общий скоуп 'anon') —
+ * чужой replay чужого ответа невозможен, а ротация access-токена (silent
+ * refresh) больше не ломает легитимный replay.
  *
  * Жизненный цикл ключа:
  *  - ответ сохраняется на res 'finish' (финальный statusCode) — replay
@@ -35,7 +62,10 @@ const TTL_HOURS = 24;
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
-  constructor(private readonly reflector: Reflector) {}
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly jwt: JwtService,
+  ) {}
 
   async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<unknown>> {
     const marked = this.reflector.getAllAndOverride<boolean>(IDEMPOTENT_KEY, [
@@ -56,18 +86,13 @@ export class IdempotencyInterceptor implements NestInterceptor {
 
     const tenant = requestContext.tenant();
     const scope = tenant?.id ?? 'platform';
-    // S14: ключ скоупится по вызывающему. Без этого чужой replay с тем же
+    // S14/T03: ключ скоупится по вызывающему. Без этого чужой replay с тем же
     // ключом+телом получал сохранённый ОТВЕТ другого вызывающего (данные его
     // заказа), а 409 IDEMPOTENCY_CONFLICT зондировал занятость ключа между
-    // callers. Авторизованный — sha256 заголовка Authorization (16 hex,
-    // сам токен не храним); анонимный — общий скоуп 'anon' (остаточный риск:
-    // два анонима с одинаковым ИЗВЕСТНЫМ ключом+телом — ключ ≤128 случайных
-    // символов, угадывание нереалистично; зафиксировано в security.md).
-    const auth = req.headers.authorization;
-    const callerScope =
-      typeof auth === 'string' && auth.length > 0
-        ? createHash('sha256').update(auth).digest('hex').slice(0, 16)
-        : 'anon';
+    // callers. T03: скоуп = userId (стабилен между ротациями токена), а не
+    // sha256(Authorization) — старый скоуп менялся при каждом silent refresh,
+    // и легитимный ретрай после refresh создавал дубль заказа вместо replay.
+    const callerScope = this.resolveCallerScope(req);
     const compositeKey = `${scope}:${req.route?.path ?? req.path}:${callerScope}:${key}`;
     const requestHash = createHash('sha256').update(req.rawBody ?? JSON.stringify(req.body ?? {})).digest('hex');
 
@@ -166,5 +191,27 @@ export class IdempotencyInterceptor implements NestInterceptor {
         },
       }),
     );
+  }
+
+  /**
+   * T03: резолв userId вызывающего. POST /orders — @Public (гость + персонал),
+   * JwtAuthGuard его пропускает и request context не заполняет, поэтому
+   * интерцептор верифицирует Bearer-токен сам (S9: строгий HS256 + iss/aud).
+   * Невалидный/просроченный токен → userId null → фолбэк S14 (sha256
+   * заголовка). context.user приоритетнее — на не-public роутах его ставит
+   * JwtAuthGuard (тот же токен уже проверен, повторной верификации нет).
+   */
+  private resolveCallerScope(req: Request): string {
+    const auth = req.headers.authorization;
+    const bearer = typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    let userId = requestContext.user()?.id ?? null;
+    if (!userId && bearer) {
+      try {
+        userId = this.jwt.verify<JwtPayloadShape>(bearer, JWT_VERIFY_OPTIONS).sub ?? null;
+      } catch {
+        userId = null;
+      }
+    }
+    return callerScopeOf(userId, auth);
   }
 }
