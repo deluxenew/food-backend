@@ -1,6 +1,7 @@
 /**
  * E2E: промокод применяется к заказу — скидка пишется в orders.discount_kopecks,
  * total уменьшается, погашение и счётчик кода создаются.
+ * T01: гонка лимита — две параллельные транзакции с кодом usage_limit=1.
  * Демо-данные: tenant demo-shaurma + реальный товар из меню.
  */
 import express from 'express';
@@ -17,6 +18,7 @@ const API = '/api/v1';
 const SLUG = 'demo-shaurma';
 const SCHEMA = 'tenant_demo_shaurma';
 const PROMO_CODE = 'E2E50';
+const RACE_CODE = 'E2ERACE1';
 
 let app: INestApplication;
 let tenantId: string;
@@ -48,10 +50,23 @@ describe('Промокод в заказе (e2e)', () => {
       INSERT INTO ${sql.raw(SCHEMA)}.promo_codes (tenant_id, promotion_id, code)
       SELECT ${tenantId}, p.id, ${PROMO_CODE} FROM p
     `);
+
+    // T01: акция с жёстким лимитом usage_limit=1 для теста гонки.
+    await db.execute(sql`DELETE FROM ${sql.raw(SCHEMA)}.promotions WHERE name = 'E2E RACE PROMO'`);
+    await db.execute(sql`
+      WITH p AS (
+        INSERT INTO ${sql.raw(SCHEMA)}.promotions (tenant_id, name, type, value, min_order_kopecks)
+        VALUES (${tenantId}, 'E2E RACE PROMO', 'PERCENT', 10, 0)
+        RETURNING id
+      )
+      INSERT INTO ${sql.raw(SCHEMA)}.promo_codes (tenant_id, promotion_id, code, usage_limit)
+      SELECT ${tenantId}, p.id, ${RACE_CODE}, 1 FROM p
+    `);
   });
 
   afterAll(async () => {
     await db.execute(sql`DELETE FROM ${sql.raw(SCHEMA)}.promotions WHERE name = 'E2E PROMO'`);
+    await db.execute(sql`DELETE FROM ${sql.raw(SCHEMA)}.promotions WHERE name = 'E2E RACE PROMO'`);
     await app?.close();
   });
 
@@ -112,5 +127,57 @@ describe('Промокод в заказе (e2e)', () => {
         promoCode: 'NOPE999',
       });
     expect(res.status).toBe(422);
+  });
+
+  // T01: гонка лимита на реальном PG. Раньше SELECT-проверка + отдельный UPDATE
+  // позволяли двум конкурентным транзакциям обе пройти проверку → used_count=2
+  // при лимите 1. Теперь условный атомарный UPDATE: ровно один успех.
+  it('гонка: две параллельные транзакции — ровно один успех, used_count ≤ лимит, replay не инкрементит', async () => {
+    const menu = await http().get(`${API}/menu`).set('X-Tenant-Slug', SLUG).expect(200);
+    const pid = (menu.body as { data: Array<{ products: Array<{ id: string }> }> }).data[0]!
+      .products[0]!.id;
+
+    const body = {
+      orderType: 'TAKEAWAY',
+      items: [{ productId: pid, quantity: 3 }],
+      promoCode: RACE_CODE,
+    };
+    const keyA = randomUUID();
+    const keyB = randomUUID();
+
+    const [resA, resB] = await Promise.all([
+      http().post(`${API}/orders`).set('X-Tenant-Slug', SLUG).set('Idempotency-Key', keyA).send(body),
+      http().post(`${API}/orders`).set('X-Tenant-Slug', SLUG).set('Idempotency-Key', keyB).send(body),
+    ]);
+
+    expect([resA.status, resB.status].sort()).toEqual([201, 422]);
+    const winner = resA.status === 201 ? resA : resB;
+    const loser = resA.status === 201 ? resB : resA;
+    const winnerKey = resA.status === 201 ? keyA : keyB;
+    expect((loser.body as { error: { message: string } }).error.message).toBe(
+      'Лимит использований промокода исчерпан',
+    );
+
+    const usedRows = await db.execute(
+      sql`SELECT used_count FROM ${sql.raw(SCHEMA)}.promo_codes WHERE code = ${RACE_CODE}`,
+    );
+    expect(Number((usedRows as unknown as { rows: Array<{ used_count: number }> }).rows[0]!.used_count)).toBe(1);
+
+    // Повтор с тем же Idempotency-Key победителя: сохранённый ответ (тот же
+    // заказ), без повторного инкремента (replay интерсептора до хендлера).
+    const replay = await http()
+      .post(`${API}/orders`)
+      .set('X-Tenant-Slug', SLUG)
+      .set('Idempotency-Key', winnerKey)
+      .send(body)
+      .expect(201);
+    expect((replay.body as { data: { id: string } }).data.id).toBe(
+      (winner.body as { data: { id: string } }).data.id,
+    );
+
+    const usedRowsAfter = await db.execute(
+      sql`SELECT used_count FROM ${sql.raw(SCHEMA)}.promo_codes WHERE code = ${RACE_CODE}`,
+    );
+    expect(Number((usedRowsAfter as unknown as { rows: Array<{ used_count: number }> }).rows[0]!.used_count)).toBe(1);
   });
 });

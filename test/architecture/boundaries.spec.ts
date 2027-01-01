@@ -92,6 +92,7 @@ const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../client-data/own-customer', // loyalty → резолв своей карточки клиента (дедупликация R1.4b)
   '../files/files.module', // menu → FilesModule (DI FilesService: uploads фото меню)
   '../files/files.service', // menu → FilesService (upload/resolveUrlInTx для imageId)
+  '../promotions/promo-pricing', // orders → чистый расчёт промо-скидки в createOrder (T01)
 ]);
 
 describe('архитектурные границы', () => {

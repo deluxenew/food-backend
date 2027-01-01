@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import { and, asc, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { lockTenantQueue } from '../../database/tenant-lock';
 import { hexEquals, sha256Hex } from '../../common/security/hashing';
@@ -216,8 +216,6 @@ export class OrdersService {
         const promoRows = await tx
           .select({
             codeId: promoCodes.id,
-            usageLimit: promoCodes.usageLimit,
-            usedCount: promoCodes.usedCount,
             promotionId: promotions.id,
             type: promotions.type,
             value: promotions.value,
@@ -245,7 +243,28 @@ export class OrdersService {
         if (promo.minOrderKopecks > pricing.subtotalKopecks) {
           throw new AppError(ErrorCode.VALIDATION_ERROR, 'Сумма заказа ниже минимальной для промокода');
         }
-        if (promo.usageLimit != null && promo.usedCount >= promo.usageLimit) {
+        // T01: атомарное погашение лимита — условный UPDATE в той же
+        // tenant-транзакции (раньше: SELECT-проверка + отдельный UPDATE после
+        // вставки заказа — две конкурентные транзакции обе проходили проверку
+        // и инкрементилем до limit+1). Row-lock строки кода + READ COMMITTED
+        // (EPQ): конкурентная транзакция ждёт лок, затем условие
+        // перепроверяется на актуальной строке — при исчерпанном лимите
+        // 0 строк → та же ошибка VALIDATION_ERROR. Инкремент откатится вместе
+        // с транзакцией при любой более поздней ошибке (заказ/предметы).
+        const [redeemed] = await tx
+          .update(promoCodes)
+          .set({ usedCount: sql`${promoCodes.usedCount} + 1` })
+          .where(
+            and(
+              eq(promoCodes.id, promo.codeId),
+              or(
+                isNull(promoCodes.usageLimit),
+                sql`${promoCodes.usedCount} < ${promoCodes.usageLimit}`,
+              ),
+            ),
+          )
+          .returning({ id: promoCodes.id });
+        if (!redeemed) {
           throw new AppError(ErrorCode.VALIDATION_ERROR, 'Лимит использований промокода исчерпан');
         }
         promoDiscountKopecks = computePromoDiscount({
@@ -307,6 +326,8 @@ export class OrdersService {
       const created = order!;
 
       // Погашение промокода — атомарно с заказом (та же транзакция).
+      // Инкремент used_count уже выполнен условным UPDATE на этапе валидации
+      // промокода (T01); здесь — только запись факта погашения.
       if (appliedPromoCodeId) {
         await tx.insert(promoRedemptions).values({
           tenantId,
@@ -315,10 +336,6 @@ export class OrdersService {
           customerId,
           discountKopecks: promoDiscountKopecks,
         });
-        await tx
-          .update(promoCodes)
-          .set({ usedCount: sql`${promoCodes.usedCount} + 1` })
-          .where(eq(promoCodes.id, appliedPromoCodeId));
       }
 
       const insertedItems: OrderItemRow[] = [];
