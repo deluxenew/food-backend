@@ -23,6 +23,8 @@ import { writeOutboxEvent } from '../outbox/outbox.service';
 import { assertTransition, timestampFieldFor, type OrderStatus } from './order-state-machine';
 import { calculatePricing } from './pricing.service';
 import { parseScheduledAt, SchedulingError } from './scheduling';
+import { computePromoDiscount, type PromoType } from '../promotions/promo-pricing';
+import { promoCodes, promoRedemptions, promotions } from '../../database/schema/tenant/promotions';
 import { assertModifierRules, type ModifierRule } from './modifier-rules';
 import { normalizeCustomerPhone, resolveCustomerNameForInsert } from './customer-name';
 import { isWithinWorkingHours, parseWorkingHours } from './working-hours';
@@ -206,6 +208,58 @@ export class OrdersService {
         }
       }
 
+      // Промокод: валидируем и считаем скидку в той же транзакции заказа.
+      let promoDiscountKopecks = 0;
+      let appliedPromoCodeId: string | null = null;
+      if (dto.promoCode) {
+        const code = dto.promoCode.trim().toUpperCase();
+        const promoRows = await tx
+          .select({
+            codeId: promoCodes.id,
+            usageLimit: promoCodes.usageLimit,
+            usedCount: promoCodes.usedCount,
+            promotionId: promotions.id,
+            type: promotions.type,
+            value: promotions.value,
+            minOrderKopecks: promotions.minOrderKopecks,
+            maxDiscountKopecks: promotions.maxDiscountKopecks,
+            startsAt: promotions.startsAt,
+            endsAt: promotions.endsAt,
+            active: promotions.active,
+          })
+          .from(promoCodes)
+          .innerJoin(promotions, eq(promoCodes.promotionId, promotions.id))
+          .where(and(eq(promoCodes.tenantId, tenantId), eq(promoCodes.code, code)))
+          .limit(1);
+        const promo = promoRows[0];
+        const now = new Date();
+        if (!promo || !promo.active) {
+          throw new AppError(ErrorCode.VALIDATION_ERROR, 'Промокод недействителен');
+        }
+        if (promo.startsAt && now < promo.startsAt) {
+          throw new AppError(ErrorCode.VALIDATION_ERROR, 'Акция ещё не началась');
+        }
+        if (promo.endsAt && now > promo.endsAt) {
+          throw new AppError(ErrorCode.VALIDATION_ERROR, 'Срок действия промокода истёк');
+        }
+        if (promo.minOrderKopecks > pricing.subtotalKopecks) {
+          throw new AppError(ErrorCode.VALIDATION_ERROR, 'Сумма заказа ниже минимальной для промокода');
+        }
+        if (promo.usageLimit != null && promo.usedCount >= promo.usageLimit) {
+          throw new AppError(ErrorCode.VALIDATION_ERROR, 'Лимит использований промокода исчерпан');
+        }
+        promoDiscountKopecks = computePromoDiscount({
+          rule: {
+            type: promo.type as PromoType,
+            value: promo.value,
+            maxDiscountKopecks: promo.maxDiscountKopecks,
+          },
+          subtotalKopecks: pricing.subtotalKopecks,
+          deliveryFeeKopecks: pricing.deliveryFeeKopecks,
+        });
+        appliedPromoCodeId = promo.codeId;
+      }
+
       // Клиент: запись по телефону с ЗАЩИТОЙ ИМЕНИ (4.2).
       // Имя фиксируется только при первой записи: ON CONFLICT DO NOTHING —
       // повторный заказ с тем же телефоном имя НЕ переписывает.
@@ -239,8 +293,9 @@ export class OrdersService {
           customerId,
           orderType: dto.orderType,
           subtotalKopecks: pricing.subtotalKopecks,
+          discountKopecks: promoDiscountKopecks,
           deliveryFeeKopecks: pricing.deliveryFeeKopecks,
-          totalKopecks: pricing.totalKopecks,
+          totalKopecks: Math.max(0, pricing.totalKopecks - promoDiscountKopecks),
           comment: dto.comment ?? null,
           scheduledAt,
           deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress : null,
@@ -248,6 +303,21 @@ export class OrdersService {
         })
         .returning();
       const created = order!;
+
+      // Погашение промокода — атомарно с заказом (та же транзакция).
+      if (appliedPromoCodeId) {
+        await tx.insert(promoRedemptions).values({
+          tenantId,
+          promoCodeId: appliedPromoCodeId,
+          orderId: created.id,
+          customerId,
+          discountKopecks: promoDiscountKopecks,
+        });
+        await tx
+          .update(promoCodes)
+          .set({ usedCount: sql`${promoCodes.usedCount} + 1` })
+          .where(eq(promoCodes.id, appliedPromoCodeId));
+      }
 
       const insertedItems: OrderItemRow[] = [];
       for (const [index, item] of dto.items.entries()) {

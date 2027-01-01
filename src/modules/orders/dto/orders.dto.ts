@@ -27,6 +27,8 @@ export const createOrderSchema = z.object({
   orderType: z.enum(['DINE_IN', 'TAKEAWAY', 'DELIVERY']),
   items: z.array(orderItemSchema).min(1).max(50),
   comment: z.string().max(1000).optional(),
+  // Промокод корзины (скидка применяется к заказу и фиксируется в discount_kopecks).
+  promoCode: z.string().trim().min(1).max(40).optional(),
   // Предзаказ ко времени: ISO-дата в будущем (окно — scheduling.ts); null/отсутствие = «сейчас».
   scheduledAt: z.string().datetime().nullable().optional(),
   deliveryAddress: deliveryAddressSchema.optional(),
