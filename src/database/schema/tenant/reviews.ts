@@ -1,5 +1,4 @@
 import {
-  integer,
   jsonb,
   pgTable,
   smallint,
