@@ -31,6 +31,9 @@ export const createOrderSchema = z.object({
   promoCode: z.string().trim().min(1).max(40).optional(),
   // Предзаказ ко времени: ISO-дата в будущем (окно — scheduling.ts); null/отсутствие = «сейчас».
   scheduledAt: z.string().datetime().nullable().optional(),
+  // QR-заказ за столом (DINE_IN): стол из QR-токена.
+  tableId: z.string().uuid().optional(),
+  tableLabel: z.string().max(40).optional(),
   deliveryAddress: deliveryAddressSchema.optional(),
   // Гостевой заказ: имя/телефон для доставки и связи.
   customerName: z.string().min(1).max(200).optional(),

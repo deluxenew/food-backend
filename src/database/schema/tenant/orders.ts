@@ -37,6 +37,8 @@ export const orders = pgTable(
     totalKopecks: bigint('total_kopecks', { mode: 'number' }).notNull(),
     comment: text('comment'),
     scheduledAt: timestamp('scheduled_at', { withTimezone: true }),
+  tableId: uuid('table_id'),
+  tableLabel: varchar('table_label', { length: 40 }),
   deliveryAddress: jsonb('delivery_address'),
     // Гостевой трекинг заказа: sha256-хеш токена из ответа создания (plaintext не храним).
     customerAccessTokenHash: varchar('customer_access_token_hash', { length: 64 }),

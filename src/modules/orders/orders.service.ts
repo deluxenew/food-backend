@@ -298,6 +298,8 @@ export class OrdersService {
           totalKopecks: Math.max(0, pricing.totalKopecks - promoDiscountKopecks),
           comment: dto.comment ?? null,
           scheduledAt,
+          tableId: dto.tableId ?? null,
+          tableLabel: dto.tableLabel ?? null,
           deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress : null,
           customerAccessTokenHash: sha256Hex(customerAccessToken),
         })
