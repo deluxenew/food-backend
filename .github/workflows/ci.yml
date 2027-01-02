@@ -76,3 +76,23 @@ jobs:
       - run: npm ci
 
       - run: npm run test:e2e
+
+  model-freshness:
+    name: Model freshness (food-architecture)
+    runs-on: ubuntu-latest
+    # T12: нарушение «схема ⇄ модель — одна задача» ловится в источнике:
+    # клонируем food-architecture, его генератор прогоняем против текущего
+    # checkout backend и сравниваем с закоммиченной моделью (generatedAt
+    # нормализуется). Дрейф => job падает => задача не закрыта.
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Clone food-architecture
+        run: git clone --depth 1 https://github.com/deluxenew/food-architecture.git /tmp/food-architecture
+
+      - name: Check committed model vs current backend schema
+        run: node /tmp/food-architecture/scripts/check-model-fresh.mjs . /tmp/food-architecture/public/data-model.json
