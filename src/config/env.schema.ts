@@ -184,3 +184,22 @@ export function parseTrustProxy(raw: string): number | boolean | null {
   }
   return n;
 }
+
+/**
+ * T14.8: JWT_ACCESS_TTL ('15m' по умолчанию) → секунды для поля `expiresIn`
+ * в ответах auth (login/refresh/register). Формат: число секунд ('900') или
+ * 'N' + суффикс s/m/h/d ('30s', '15m', '2h', '1d'). Непонятное значение →
+ * фолбэк 900 (дефолт backend 15 минут): ответ не должен падать из-за
+ * косметики env — сам токен подписывается тем же JWT_ACCESS_TTL как есть.
+ */
+export function parseAccessTtlSeconds(raw: string): number {
+  const v = raw.trim();
+  const m = /^(\d+)(s|m|h|d)?$/.exec(v);
+  if (m) {
+    const n = Number(m[1]);
+    const unit = m[2] ?? 's';
+    const mult = unit === 's' ? 1 : unit === 'm' ? 60 : unit === 'h' ? 3600 : 86_400;
+    if (n > 0) return n * mult;
+  }
+  return 900;
+}

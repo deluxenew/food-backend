@@ -41,9 +41,15 @@
 
 ### Авторизация
 
-- `Authorization: Bearer <accessToken>` — JWT, TTL 15 мин (`JWT_ACCESS_TTL`). **S9**:
-  верификация жёсткая — только HS256 + `issuer`/`audience` сверяются; токены без
-  iss/aud (старый формат) → `401 UNAUTHORIZED` после деплоя (нужен перелогин).
+- `Authorization: Bearer <accessToken>` — JWT, TTL 15 мин (`JWT_ACCESS_TTL`, строка-duration
+  `'15m'`; формат `'N'` или `'N'+s/m/h/d`). **S9**: верификация жёсткая — только HS256 +
+  `issuer`/`audience` сверяются; токены без iss/aud (старый формат) → `401 UNAUTHORIZED`
+  после деплоя (нужен перелогин).
+- **T14.8 — TTL-контракт**: ответы выдачи токенов (`POST /auth/login`,
+  `/auth/register`, `/auth/customer-register`, `/auth/otp-verify`, `/auth/refresh`)
+  аддитивно содержат `data.expiresIn` — срок жизни access-токена **в секундах**
+  (дефолт `900`). Клиенты строят `expiresAt` по нему; если поля нет (старый бэк) —
+  фолбэк на собственную константу, равную дефолту backend (15 мин / 900 с).
 - Refresh — opaque-токен (sha256-хэш в БД), ротация семьи. Ротация **атомарная**
   (claim-ом `UPDATE ... WHERE revokedAt IS NULL RETURNING`), исходы повторного запроса:
   - токен уже заменён конкурентом (race-проигравший) → `401 TOKEN_INVALID`, семья НЕ гасится
@@ -150,9 +156,9 @@ silent refresh получает сохранённый ответ, а не ду�
 
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
-| POST | `/auth/login` | public | email/phone+пароль (+ опциональное `expectedRole` из enum `public.users.role`) → `{accessToken, user}`; refresh — httpOnly-cookie `refresh_token` (**S3**). При `expectedRole` != `user.role` после проверки пароля → `403 FORBIDDEN` без выдачи токенов; без поля — легаси-вход. **S5 (brute-force)**: 5 неудач на identifier → lock 15 мин → `429 RATE_LIMITED` (даже с верным паролем); IP-лимит 10/мин на роуте; неизвестный аккаунт — dummy-scrypt (время ответа уравнено), ответ везде `401` |
+| POST | `/auth/login` | public | email/phone+пароль (+ опциональное `expectedRole` из enum `public.users.role`) → `{accessToken, expiresIn, user}` (**T14.8**: `expiresIn` — секунды жизни access-токена, дефолт 900); refresh — httpOnly-cookie `refresh_token` (**S3**). При `expectedRole` != `user.role` после проверки пароля → `403 FORBIDDEN` без выдачи токенов; без поля — легаси-вход. **S5 (brute-force)**: 5 неудач на identifier → lock 15 мин → `429 RATE_LIMITED` (даже с верным паролем); IP-лимит 10/мин на роуте; неизвестный аккаунт — dummy-scrypt (время ответа уравнено), ответ везде `401` |
 | POST | `/auth/register` | public | регистрация staff-пользователя тенанта (refresh — cookie, **S3**). **S6 (DoS)**: IP-лимит 3/час на роуте (4-я → `429 RATE_LIMITED`); сбой провижининга компенсируется удалением сироты tenant+user+schema |
-| POST | `/auth/refresh` | public | refresh по cookie (тело `{refreshToken}` — легаси-фолбэк) → `{accessToken}` + новая cookie (ротация семьи; исходы — см. «Авторизация»). **S3-CSRF:** обязателен заголовок `X-Requested-With`; присланный `Origin` должен быть в CORS-whitelist, иначе 403 |
+| POST | `/auth/refresh` | public | refresh по cookie (тело `{refreshToken}` — легаси-фолбэк) → `{accessToken, expiresIn}` (**T14.8**) + новая cookie (ротация семьи; исходы — см. «Авторизация»). **S3-CSRF:** обязателен заголовок `X-Requested-With`; присланный `Origin` должен быть в CORS-whitelist, иначе 403 |
 | POST | `/auth/logout` | public | отзыв refresh-семьи по cookie (тело — легаси); cookie гасится, ответ — **201 с пустым телом**. **S3-CSRF:** те же требования (заголовок + Origin), иначе 403 |
 | GET | `/auth/me` | auth | текущий пользователь |
 | PATCH | `/auth/me` | auth (любая роль, включая CUSTOMER) | обновить свой профиль (B1); для CUSTOMER карточка `customers` синхронизируется в той же транзакции (B2) → **200** `{data:{user}}`; правила — см. «Профиль» ниже |

@@ -5,7 +5,7 @@
  * в development/test дефолты остаются рабочими.
  */
 import { describe, expect, it } from 'vitest';
-import { parseTrustProxy, resolveSwaggerEnabled, validateEnv } from './env.schema';
+import { parseAccessTtlSeconds, parseTrustProxy, resolveSwaggerEnabled, validateEnv } from './env.schema';
 
 const BASE = {
   DATABASE_URL: 'postgres://x@localhost:5432/x',
@@ -103,6 +103,27 @@ describe('parseTrustProxy (S11)', () => {
 
   it('validateEnv: кривой TRUST_PROXY → fail-fast при старте (любое окружение)', () => {
     expect(() => validateEnv({ ...BASE, TRUST_PROXY: 'yes' })).toThrowError(/TRUST_PROXY/);
+  });
+});
+
+describe('parseAccessTtlSeconds (T14.8: expiresIn в ответах auth)', () => {
+  it('дефолт backend: 15m → 900 секунд', () => {
+    expect(parseAccessTtlSeconds('15m')).toBe(900);
+  });
+
+  it('суффиксы s/m/h/d и голые секунды', () => {
+    expect(parseAccessTtlSeconds('30s')).toBe(30);
+    expect(parseAccessTtlSeconds('900')).toBe(900);
+    expect(parseAccessTtlSeconds('2h')).toBe(7200);
+    expect(parseAccessTtlSeconds('1d')).toBe(86400);
+    expect(parseAccessTtlSeconds(' 15m ')).toBe(900);
+  });
+
+  it('мусор/ноль → фолбэк 900 (дефолт backend; ответ auth не падает)', () => {
+    expect(parseAccessTtlSeconds('')).toBe(900);
+    expect(parseAccessTtlSeconds('abc')).toBe(900);
+    expect(parseAccessTtlSeconds('0m')).toBe(900);
+    expect(parseAccessTtlSeconds('-5')).toBe(900);
   });
 });
 

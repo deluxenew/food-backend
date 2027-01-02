@@ -148,7 +148,8 @@ export class AuthController {
     }
     const pair = await this.auth.refresh(token, tokenMeta(req));
     setRefreshCookie(res, pair.refreshToken);
-    return { accessToken: pair.accessToken };
+    // T14.8: expiresIn — срок жизни нового access-токена (секунды).
+    return { accessToken: pair.accessToken, expiresIn: pair.expiresIn };
   }
 
   /**

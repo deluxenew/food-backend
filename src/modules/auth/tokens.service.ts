@@ -6,6 +6,7 @@ import { db } from '../../database/connection';
 import { refreshTokens } from '../../database/schema/public/refresh-tokens';
 import { users } from '../../database/schema/public/users';
 import { configuration } from '../../config/configuration';
+import { parseAccessTtlSeconds } from '../../config/env.schema';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
 
 export interface AuthUser {
@@ -30,6 +31,17 @@ export interface TokenMeta {
 export interface IssuedPair {
   accessToken: string;
   refreshToken: string;
+  /**
+   * T14.8: срок жизни access-токена в СЕКУНДАХ (из env JWT_ACCESS_TTL).
+   * Клиенты используют его для expiresAt; фолбэк — их текущая константа
+   * (дефолт backend 15 мин = 900 с).
+   */
+  expiresIn: number;
+}
+
+/** T14.8: срок жизни access-токена в секундах (env JWT_ACCESS_TTL, дефолт '15m'). */
+function accessTtlSeconds(): number {
+  return parseAccessTtlSeconds(configuration().JWT_ACCESS_TTL);
 }
 
 /**
@@ -67,7 +79,7 @@ export class TokensService {
       userAgent: meta.userAgent ?? null,
       ip: meta.ip ?? null,
     });
-    return { accessToken: this.signAccess(user, familyId), refreshToken };
+    return { accessToken: this.signAccess(user, familyId), refreshToken, expiresIn: accessTtlSeconds() };
   }
 
   /**
@@ -136,7 +148,7 @@ export class TokensService {
         .returning({ id: refreshTokens.id });
       await tx.update(refreshTokens).set({ replacedBy: newRow?.id ?? null }).where(eq(refreshTokens.id, row.id));
 
-      return { status: 'ok' as const, pair: { accessToken: this.signAccess(user, row.familyId), refreshToken: newToken } };
+      return { status: 'ok' as const, pair: { accessToken: this.signAccess(user, row.familyId), refreshToken: newToken, expiresIn: accessTtlSeconds() } };
     });
 
     switch (outcome.status) {

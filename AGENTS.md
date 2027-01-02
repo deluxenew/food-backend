@@ -1,7 +1,11 @@
 # Инструкции агента (opencode)
 
-Ты — исполнитель в мульти-тенантной SaaS для точек общепита. Этот репозиторий — часть пары
-food (Nuxt 4 frontend) / food-backend (NestJS 11). Работай ТОЛЬКО в текущем репозитории.
+Ты — исполнитель в мульти-тенантной SaaS для точек общепита. Проект состоит из
+ПЯТИ репозиториев: `food-backend` (этот — NestJS 11 API), `food` (Nuxt 4
+веб-фронтенд), `food-app` (Flutter-клиент: windows/android/ios/web),
+`food-architecture` (Nuxt 4 карта сущностей БД, `public/data-model.json`),
+`food-root` (сквозные правила и скрипты запуска). Работай ТОЛЬКО в текущем
+репозитории; сквозное правило «фича во все части» — корневой `../AGENTS.md`.
 
 ## Стек и контракты
 
@@ -24,6 +28,23 @@ food (Nuxt 4 frontend) / food-backend (NestJS 11). Работай ТОЛЬКО �
 4) Биллинг — mock-провайдер с полным жизненным циклом; реальный — только интерфейс.
 
 Бесплатный стек: Leaflet+OSM, Photon/Nominatim, grammY, sharp, resvg, k6, Prometheus/Grafana.
+
+## Кросс-репо волна и контракты
+
+- Любое изменение backend-контракта (эндпоинт, DTO, поле, ошибка) в той же
+  волне зеркалится во `food` (endpoint + типы + mock-слой + e2e в mock) и
+  `food-app` (repository + DI-провайдер + модель `fromJson` + тесты).
+  Аддитивно; конверт `{data}` и формат ошибок не менять.
+- Изменение схемы backend (сущность, поле, FK) ⇒ в той же волне регенерировать
+  `architecture/public/data-model.json` (`cd architecture && npm run model`) и
+  закоммитить в `food-architecture`; JSON руками не редактировать.
+- Контракт ролевых домов: backend — `src/modules/auth/role-home-contract.spec.ts`
+  (enum `user_role` ↔ канонические зоны); зеркала — frontend
+  `app/utils/role-home-contract.ts` и app `lib/src/router/smart_home.dart`
+  (`roleHomeRoute`). Изменение таблицы домов — одновременно во все три клиента
+  и в корневой `../AGENTS.md`. Backend post-login redirect НЕ выдаёт.
+- Flutter-клиент — `food-app` (Flutter 3.41.x, Riverpod, go_router, dio);
+  UI-тексты на русском через `AppLocalizations` (ARB + `flutter gen-l10n`).
 
 ## Жёсткие правила
 

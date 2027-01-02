@@ -43,7 +43,10 @@ export const refreshSchema = z
 
 /**
  * Гостевой/OTP-lite вход клиента: телефон + имя, без пароля.
- * TODO: реальный OTP через SMS-адаптер (когда появится провайдер).
+ * SMS не используется по решению проекта (платно); канал-стаб отключён
+ * (SMS_ENABLED=false) — уведомления/OTP идут через email-код и Telegram.
+ * Реальная верификация телефона (OTP) — отдельная задача при появлении
+ * бесплатного канала; стаб `SmsChannel` не удалять.
  */
 export const customerSchema = z.object({
   name: z.string().min(1).max(200),
@@ -166,6 +169,12 @@ export interface UserResponse {
 export interface TokenPairResponse {
   accessToken: string;
   refreshToken: string;
+  /**
+   * T14.8: срок жизни access-токена в секундах (env JWT_ACCESS_TTL,
+   * дефолт 15m = 900). Клиенты строят expiresAt по нему; фолбэк —
+   * собственная константа (дефолт backend).
+   */
+  expiresIn: number;
   user: UserResponse;
   /** Только для register: id созданной точки. */
   tenantId?: string;

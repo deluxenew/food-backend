@@ -87,7 +87,7 @@ export class AuthService {
     return { ...pair, user: await this.toUserResponse(user), tenantId: tenant.id };
   }
 
-  async refresh(refreshToken: string, meta: TokenMeta): Promise<{ accessToken: string; refreshToken: string }> {
+  async refresh(refreshToken: string, meta: TokenMeta): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
     return this.tokens.rotate(refreshToken, meta);
   }
 
