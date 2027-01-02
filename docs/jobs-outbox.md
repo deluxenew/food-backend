@@ -3,14 +3,15 @@
 ## Outbox (transactional outbox)
 
 Таблица `public.outbox_events` (`sequence bigserial`, `tenant_id`, `event_type`, `aggregate_type`,
-`aggregate_id`, `payload jsonb`, `dispatched_at`).
+`aggregate_id`, `payload jsonb`, `dispatched_at`, `attempts`, `last_error`, `status`;
+T08: `status` — `'pending'|'dead'`, дефолт `'pending'`; миграция public `009_outbox_dead_letter.sql`).
 
 **Гарантия:** строка вставляется в той же транзакции, что и изменение состояния
 (`withTenantTx`). Никаких «событие отправился, а транзакция откатилась».
 
 **Диспетчер** (`src/modules/outbox/outbox-dispatcher.ts`): `setInterval` каждые 1 с, батч 100,
-`SELECT ... WHERE dispatched_at IS NULL ORDER BY sequence LIMIT 100`. Весь драйн — в **одной
-транзакции** с `pg_try_advisory_xact_lock(420001::bigint)`: из нескольких инстансов приложения
+`SELECT ... WHERE dispatched_at IS NULL AND status = 'pending' ORDER BY sequence LIMIT 100`.
+Весь драйн — в **одной транзакции** с `pg_try_advisory_xact_lock(420001::bigint)`: из нескольких инстансов приложения
 драйнит только один, инстанс-конкурент пропускает проход без блокировки. На каждое событие:
 
 1. socket-маршрутизация (таблица получателей — `docs/realtime.md`):
@@ -42,9 +43,31 @@
    что и soft-delete строки реестра `files`); payload без key — задача не ставится
    (защитная ветка, событие всё равно маркируется dispatched).
 
-**Break-on-error**: ошибка события прерывает пачку (head-of-line blocking — осознанный
-трейд-офф): остаток ждёт следующего дренажа, гарантия порядка sequence сохраняется
-(N+1 не обрабатывается раньше успешного N).
+**Break-on-error + dead-letter (T08)**: ошибка события — `attempts += 1`, `last_error = сообщение`.
+
+- **Транзиентная ошибка** (`attempts < OUTBOX_MAX_ATTEMPTS`, env zod, дефолт 10): пачка
+  прерывается (head-of-line blocking — осознанный трейд-офф): остаток ждёт следующего дренажа,
+  гарантия порядка sequence сохраняется (N+1 не обрабатывается раньше успешного N); событие
+  повторяется на редрайне опроса.
+- **Попытки исчерпаны** (`attempts >= OUTBOX_MAX_ATTEMPTS`): `status = 'dead'`, pino error,
+  цикл **продолжается** — «ядовитое» событие больше не останавливает outbox всей платформы
+  (все тенанты). Dead-событие пропускается выборкой (`status = 'pending'`).
+  **Trade-off порядка:** dead пропускается; порядок sequence сохраняется для живых событий
+  (транзиентные ошибки по-прежнему блокируют head-of-line, пока не «отравятся»).
+
+**Разбор/реплей dead-событий** (вручную, после исправления причины):
+
+```sql
+-- Мониторинг: сколько событий застряло в dead.
+SELECT count(*) FROM public.outbox_events WHERE status = 'dead';
+-- Детали: eventType/aggregate/последняя ошибка.
+SELECT id, event_type, aggregate_id, attempts, last_error
+FROM public.outbox_events WHERE status = 'dead' ORDER BY sequence;
+-- Реплей: вернуть в очередь (ат-least-once; обработчики идемпотентны).
+UPDATE public.outbox_events
+SET status = 'pending', attempts = 0, last_error = NULL, dispatched_at = NULL
+WHERE id = <id>;
+```
 
 После обработки `dispatched_at = now()` — минимум одна доставка (at-least-once);
 клиенты с разрывом связи догоняют события через `sync:resume` (см. realtime.md).

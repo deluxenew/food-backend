@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
-import { asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../database/connection';
+import { configuration } from '../../config/configuration';
 import { outboxEvents } from '../../database/schema/public/outbox-events';
 import { ClientGateway } from '../realtime/client.gateway';
 import { StaffGateway } from '../realtime/staff.gateway';
@@ -57,8 +58,11 @@ interface QueuePosition {
  * Маркировка dispatchedAt — после успешной обработки (at-least-once).
  *
  * Гонки инстансов: весь драйн — в одной транзакции с pg_try_advisory_xact_lock(420001);
- * инстанс-конкурент пропускает проход. Ошибка события — break-on-error:
- * остаток пачки ждёт следующего дренажа (гарантия порядка sequence).
+ * инстанс-конкурент пропускает проход. Ошибка события (T08, dead-letter):
+ * attempts+1 + last_error; транзиентная ошибка (< OUTBOX_MAX_ATTEMPTS) — break-on-error
+ * (остаток пачки ждёт следующего дренажа, порядок sequence сохраняется); попытка
+ * исчерпана — status='dead', pino error, цикл продолжается: «ядовитое» событие
+ * больше не останавливает outbox всей платформы (dead пропускается при выборке).
  */
 @Injectable()
 export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
@@ -100,20 +104,42 @@ export class OutboxDispatcher implements OnModuleInit, OnModuleDestroy {
         const rows = await tx
           .select()
           .from(outboxEvents)
-          .where(isNull(outboxEvents.dispatchedAt))
+          .where(and(isNull(outboxEvents.dispatchedAt), eq(outboxEvents.status, 'pending')))
           .orderBy(asc(outboxEvents.sequence))
           .limit(BATCH_SIZE);
 
+        const maxAttempts = configuration().OUTBOX_MAX_ATTEMPTS;
         for (const row of rows) {
           try {
             await this.handle(row);
             await tx.update(outboxEvents).set({ dispatchedAt: new Date() }).where(eq(outboxEvents.id, row.id));
           } catch (err) {
-            // break-on-error: остаток пачки остаётся на следующий дренаж —
-            // гарантия порядка (N+1 не обрабатывается раньше успешного N).
-            // Если handle() упал после enqueue в BullMQ — jobId evt-{id}
-            // даст дедупликацию при повторной обработке (at-least-once).
-            this.logger.error(`Outbox dispatch failed (event ${row.id}): ${err instanceof Error ? err.message : String(err)}`);
+            // T08: учёт попыток; last_error — для разбора. Если handle() упал после
+            // enqueue в BullMQ — jobId evt-{id} даст дедупликацию при повторной
+            // обработке (at-least-once).
+            const message = err instanceof Error ? err.message : String(err);
+            const attempts = row.attempts + 1;
+            if (attempts >= maxAttempts) {
+              // Попытки исчерпаны → dead: событие пропускается, пачка продолжается
+              // (trade-off порядка: dead пропускается, порядок для живых сохраняется).
+              await tx
+                .update(outboxEvents)
+                .set({ attempts, lastError: message, status: 'dead' })
+                .where(eq(outboxEvents.id, row.id));
+              this.logger.error(
+                `Outbox event dead after ${attempts} attempts (event ${row.id}, ${row.eventType}): ${message}`,
+              );
+              continue;
+            }
+            // Транзиентная ошибка: head-of-line блокировка сохранена — остаток пачки
+            // ждёт следующего дренажа (гарантия порядка N перед N+1), повтор — на редрайне.
+            await tx
+              .update(outboxEvents)
+              .set({ attempts, lastError: message })
+              .where(eq(outboxEvents.id, row.id));
+            this.logger.error(
+              `Outbox dispatch failed (event ${row.id}, attempt ${attempts}/${maxAttempts}): ${message}`,
+            );
             break;
           }
         }

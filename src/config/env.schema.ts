@@ -83,6 +83,8 @@ const envSchemaBase = z.object({
     .string()
     .default('true')
     .transform((v) => v === 'true'),
+  /** T08: максимум попыток обработки outbox-события до пометки dead (status='dead'). */
+  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().positive().default(10),
 
   /** S11: Swagger /api/docs. '' (default) — auto: в production выключен, иначе включён; 'true'/'false' — явно. */
   SWAGGER_ENABLED: z.string().default(''),

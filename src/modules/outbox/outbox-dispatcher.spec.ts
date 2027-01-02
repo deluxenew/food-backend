@@ -1,6 +1,7 @@
 /**
- * Юнит-тесты outbox-диспетчера (P1): маршрутизация, break-on-error,
- * advisory-lock, маркировка dispatched, fan-out очереди, глобальные события.
+ * Юнит-тесты outbox-диспетчера (P1, T08): маршрутизация, break-on-error,
+ * dead-letter (attempts/last_error/status), advisory-lock, маркировка
+ * dispatched, fan-out очереди, глобальные события.
  * Все внешние зависимости замоканы (db/redis/queue) — инфраструктура не нужна.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +27,10 @@ vi.mock('../../database/connection', () => ({ db: mocks.db, pool: {}, closeDatab
 vi.mock('../../database/redis', () => ({ redis: {}, redisSubscriber: {}, closeRedis: vi.fn() }));
 vi.mock('../../jobs/notification-job', () => ({ enqueueNotification: mocks.enqueueNotification }));
 vi.mock('../../jobs/file-cleanup-job', () => ({ enqueueFileCleanup: mocks.enqueueFileCleanup }));
+// T08: порог попыток из env (OUTBOX_MAX_ATTEMPTS, дефолт 10) — герметичный мок.
+vi.mock('../../config/configuration', () => ({
+  configuration: () => ({ OUTBOX_MAX_ATTEMPTS: 10 }),
+}));
 
 /** Стенд-строка outbox (полный набор полей схемы). */
 function makeRow(id: number, overrides: Partial<OutboxRow> = {}): OutboxRow {
@@ -38,6 +43,10 @@ function makeRow(id: number, overrides: Partial<OutboxRow> = {}): OutboxRow {
     payload: { orderId: `o${id}` },
     sequence: id,
     dispatchedAt: null,
+    // T08: dead-letter поля (дефолты схемы).
+    attempts: 0,
+    lastError: null,
+    status: 'pending',
     createdAt: new Date(),
     ...overrides,
   };
@@ -143,7 +152,7 @@ describe('outbox-dispatcher (юнит)', () => {
     );
   });
 
-  it('break-on-error: событие упало — остаток пачки не обработан и не помечен', async () => {
+  it('break-on-error: событие упало — остаток пачки не обработан и не помечен dispatched', async () => {
     selectRows([makeRow(1, { payload: { orderId: 'o1' } }), makeRow(2, { payload: { orderId: 'o2' } })]);
     const gateways = makeGateways();
     gateways.client.emitToOrder.mockImplementationOnce(() => {
@@ -154,9 +163,53 @@ describe('outbox-dispatcher (юнит)', () => {
 
     // Первый заказ обработан (эмитт попытка была), второй — нет (break).
     expect(gateways.client.emitToOrder).toHaveBeenCalledTimes(1);
-    // Ни dispatched-маркировки, ни уведомления (handle упал до enqueue).
-    expect(dispatchedUpdates).toHaveLength(0);
+    // Маркировки dispatched нет; handle упал до enqueue — уведомления нет.
     expect(mocks.enqueueNotification).not.toHaveBeenCalled();
+    // T08: вместо dispatched — учёт попытки (attempts=1, last_error), НЕ dead.
+    expect(dispatchedUpdates).toHaveLength(1);
+    expect(dispatchedUpdates[0]?.attempts).toBe(1);
+    expect(dispatchedUpdates[0]?.lastError).toBe('boom');
+    expect(dispatchedUpdates[0]?.dispatchedAt).toBeUndefined();
+    expect(dispatchedUpdates[0]?.status).toBeUndefined();
+  });
+
+  it('T08: попытки исчерпаны (attempts = MAX−1) → status=dead, пачка продолжается', async () => {
+    selectRows([
+      makeRow(1, { attempts: 9, payload: { orderId: 'o1' } }),
+      makeRow(2, { payload: { orderId: 'o2' } }),
+    ]);
+    const gateways = makeGateways();
+    gateways.client.emitToOrder.mockImplementationOnce(() => {
+      throw new Error('poison');
+    });
+
+    await drain(buildDispatcher(gateways));
+
+    // Ядовитое событие помечено dead (attempts=10 = OUTBOX_MAX_ATTEMPTS).
+    expect(dispatchedUpdates[0]?.attempts).toBe(10);
+    expect(dispatchedUpdates[0]?.status).toBe('dead');
+    expect(dispatchedUpdates[0]?.lastError).toBe('poison');
+    // Цикл продолжился: следующее событие обработано и помечено dispatched.
+    expect(gateways.client.emitToOrder).toHaveBeenCalledTimes(2);
+    expect(dispatchedUpdates).toHaveLength(2);
+    expect(dispatchedUpdates[1]?.dispatchedAt).toBeInstanceOf(Date);
+  });
+
+  it('T08: транзиентная ошибка при attempts < MAX → ретрай (attempts+1), не dead, break', async () => {
+    selectRows([makeRow(1, { attempts: 2, payload: { orderId: 'o1' } })]);
+    const gateways = makeGateways();
+    gateways.client.emitToOrder.mockImplementationOnce(() => {
+      throw new Error('transient');
+    });
+
+    await drain(buildDispatcher(gateways));
+
+    // attempts 2 → 3 (< 10): status не dead, событие повторится на следующем драйне.
+    expect(dispatchedUpdates).toHaveLength(1);
+    expect(dispatchedUpdates[0]?.attempts).toBe(3);
+    expect(dispatchedUpdates[0]?.lastError).toBe('transient');
+    expect(dispatchedUpdates[0]?.status).toBeUndefined();
+    expect(dispatchedUpdates[0]?.dispatchedAt).toBeUndefined();
   });
 
   it('advisory-lock занят конкурентом — драйн пропускается, события не тронуты', async () => {
@@ -300,6 +353,9 @@ describe('outbox-dispatcher (юнит)', () => {
     await drain(buildDispatcher(gateways, telegram));
 
     expect(telegram.notifyStorageQuotaWarning).toHaveBeenCalledOnce();
-    expect(dispatchedUpdates).toHaveLength(0);
+    // T08: dispatched-маркировки нет; вместо неё учёт попытки (attempts=1).
+    expect(dispatchedUpdates).toHaveLength(1);
+    expect(dispatchedUpdates[0]?.attempts).toBe(1);
+    expect(dispatchedUpdates[0]?.dispatchedAt).toBeUndefined();
   });
 });
