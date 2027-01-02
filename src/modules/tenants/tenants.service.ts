@@ -186,6 +186,22 @@ export class TenantsService {
     return tenant;
   }
 
+  /**
+   * K1: резолв тенанта для ПУБЛИЧНОЙ саморегистрации курьера по slug
+   * (аналог проверки в AuthService.customerRegister). Не найден → 404
+   * TENANT_NOT_FOUND; приостановлен/отменён → 403.
+   */
+  async getActiveBySlug(slug: string): Promise<TenantRow> {
+    const tenant = await this.repository.findBySlug(slug);
+    if (!tenant) {
+      throw new AppError(ErrorCode.TENANT_NOT_FOUND, `Тенант "${slug}" не найден`);
+    }
+    if (tenant.status !== 'ACTIVE') {
+      throw new AppError(ErrorCode.FORBIDDEN, 'Тенант приостановлен или недоступен');
+    }
+    return tenant;
+  }
+
   async suspend(id: string): Promise<TenantRow> {
     const tenant = await this.getById(id);
     const updated = await this.repository.setStatus(id, 'SUSPENDED');

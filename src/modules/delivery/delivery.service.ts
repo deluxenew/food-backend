@@ -4,6 +4,7 @@ import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
 import { saveCourierLocation, readCourierLocation } from '../../common/redis/courier-location-cache';
 import { couriers } from '../../database/schema/tenant/couriers';
+import { courierSanctions } from '../../database/schema/tenant/courier-sanctions';
 import { courierRatings } from '../../database/schema/tenant/courier-ratings';
 import { customers } from '../../database/schema/tenant/customers';
 import { orders } from '../../database/schema/tenant/orders';
@@ -12,11 +13,21 @@ import { AppError, ErrorCode } from '../../common/errors/app-error';
 import { ceilDiv, kopecksToRubbles } from '../../common/money/money';
 import { distanceMeters, roundMeters, type GeoPoint } from '../../common/geo/haversine';
 import { isInsideDeliveryZone } from '../../common/geo/zone';
+import { validateWorkZone, type WorkZoneJson } from '../../common/geo/work-zone';
+import { configuration } from '../../config/configuration';
 import { writeOutboxEvent } from '../outbox/outbox.service';
 import { ORDER_TRANSITIONS, timestampFieldFor } from '../orders/order-state-machine';
 import { assertCanTrack, isValidCoordinate } from './courier-location';
 import { ClientGateway } from '../realtime/client.gateway';
 import { OrderAccessService } from '../realtime/order-access.service';
+import { PasswordService } from '../auth/password.service';
+import { TokensService, type AuthUser, type TokenMeta } from '../auth/tokens.service';
+import { UsersRepository, type UserRow } from '../auth/users.repository';
+import { TenantsService } from '../tenants/tenants.service';
+import type {
+  CourierRegisterDto,
+  CourierReadyDto,
+} from './dto/courier-onboarding.dto';
 
 export interface DeliveryResponse {
   /** R1.1a: алиас id — курьерскому PWA удобнее явное имя. */
@@ -89,6 +100,8 @@ export interface CourierRatingSummary {
 
 export interface CourierListItem {
   id: string;
+  /** K1: public.users.id (саморегистрация курьера). */
+  userId: string | null;
   name: string;
   phone: string;
   status: string;
@@ -96,7 +109,63 @@ export interface CourierListItem {
   ratingHundredths: number | null;
   ratingCount: number;
   ratingOverrideHundredths: number | null;
+  // --- K1: допуск/зона/готовность ---
+  approval: string;
+  transportType: string;
+  workReady: boolean;
+  workZone: unknown;
+  zoneUpdatedAt: string | null;
+  agreementVersion: string | null;
+  agreedAt: string | null;
+  approvedAt: string | null;
+  blockedReason: string | null;
 }
+
+/** K1: профиль курьера (GET /courier/profile) + сводная статистика. */
+export interface CourierProfileResponse {
+  id: string;
+  userId: string | null;
+  name: string;
+  phone: string;
+  status: string;
+  approval: string;
+  transportType: string;
+  workReady: boolean;
+  workZone: unknown;
+  zoneUpdatedAt: string | null;
+  agreementVersion: string | null;
+  agreedAt: string | null;
+  approvedAt: string | null;
+  blockedReason: string | null;
+  stats: {
+    assignedTotal: number;
+    deliveredTotal: number;
+    ratingHundredths: number | null;
+    activeDeliveryId: string | null;
+  };
+}
+
+/** K1: ответ публичной регистрации курьера (пара токенов + user + профиль). */
+export interface CourierRegisterResponse {
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  user: {
+    id: string;
+    email: string | null;
+    phone: string | null;
+    name: string;
+    role: string;
+    tenantId: string | null;
+    tenantSlug: string | null;
+    hasPassword: boolean;
+    avatarUrl: string | null;
+  };
+  courier: CourierProfileResponse;
+}
+
+/** Допустимые решения владельца по курьеру. */
+export type CourierDecisionAction = 'approve' | 'reject' | 'block' | 'unblock';
 
 /** AVG оценок клиентов по курьеру (оценки привязаны к доставкам с курьером). */
 async function fetchRatingAggregates(tx: TenantTx, tenantId: string): Promise<Map<string, { avgStars: number; count: number }>> {
@@ -118,6 +187,7 @@ function toCourierListItem(row: typeof couriers.$inferSelect, aggregates: Map<st
   const autoHundredths = agg && agg.count > 0 ? Math.round(agg.avgStars * 100) : null;
   return {
     id: row.id,
+    userId: row.userId,
     name: row.name,
     phone: row.phone,
     status: row.status,
@@ -125,6 +195,15 @@ function toCourierListItem(row: typeof couriers.$inferSelect, aggregates: Map<st
     ratingHundredths: row.ratingOverrideHundredths ?? autoHundredths,
     ratingCount: agg?.count ?? 0,
     ratingOverrideHundredths: row.ratingOverrideHundredths,
+    approval: row.approval,
+    transportType: row.transportType,
+    workReady: row.workReady,
+    workZone: row.workZone,
+    zoneUpdatedAt: row.zoneUpdatedAt ? row.zoneUpdatedAt.toISOString() : null,
+    agreementVersion: row.agreementVersion,
+    agreedAt: row.agreedAt ? row.agreedAt.toISOString() : null,
+    approvedAt: row.approvedAt ? row.approvedAt.toISOString() : null,
+    blockedReason: row.blockedReason,
   };
 }
 
@@ -135,6 +214,10 @@ export class DeliveryService {
   constructor(
     @Inject(ClientGateway) private readonly clientGateway: ClientGateway,
     @Inject(OrderAccessService) private readonly orderAccess: OrderAccessService,
+    private readonly password: PasswordService,
+    private readonly tokens: TokensService,
+    private readonly users: UsersRepository,
+    private readonly tenants: TenantsService,
   ) {}
 
   /** Задания доставки (WAITING/ASSIGNED/DELIVERING) — для курьеров и планшета. */
@@ -211,13 +294,20 @@ export class DeliveryService {
     });
   }
 
-  /** Справочник курьеров точки (для админ-панели), с рейтингом. */
-  async listCouriers(tenantId: string): Promise<CourierListItem[]> {
+  /** Справочник курьеров точки (для админ-панели), с рейтингом и K1-фильтром допуска. */
+  async listCouriers(
+    tenantId: string,
+    filter?: { approval?: 'PENDING' | 'APPROVED' | 'REJECTED' | 'BLOCKED' },
+  ): Promise<CourierListItem[]> {
     return withTenantTx(tenantId, async (tx) => {
+      const conditions = [eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)];
+      if (filter?.approval) {
+        conditions.push(eq(couriers.approval, filter.approval));
+      }
       const rows = await tx
         .select()
         .from(couriers)
-        .where(and(eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+        .where(and(...conditions))
         .orderBy(desc(couriers.createdAt));
       const aggregates = await fetchRatingAggregates(tx, tenantId);
       return rows.map((c) => toCourierListItem(c, aggregates));
@@ -557,6 +647,361 @@ export class DeliveryService {
     );
     return row ? readCourierLocation(tenantId, row.id) : null;
   }
+
+  // ===================== K1: регистрация, допуск, зона, готовность =====================
+
+  /** Нормализация телефона курьера (та же регулярка, что в AuthService). */
+  private normalizePhone(phone: string): string {
+    return phone.replace(/[\s()-]/g, '');
+  }
+
+  /**
+   * Публичная саморегистрация курьера (POST /courier/register): создаёт
+   * public.users (COURIER) + tenant-профиль couriers(PENDING) и выдаёт пару
+   * токенов. Tenant: явный slug (?tenant=) приоритетен, иначе — tenant из
+   * middleware (X-Tenant-Slug/поддомен).
+   */
+  async registerCourier(
+    dto: CourierRegisterDto,
+    meta: TokenMeta,
+    resolution: { slug?: string; contextTenantId?: string; contextTenantStatus?: string },
+  ): Promise<CourierRegisterResponse> {
+    let tenant: { id: string; slug: string; status: string };
+    if (resolution.slug) {
+      tenant = await this.tenants.getActiveBySlug(resolution.slug);
+    } else {
+      if (!resolution.contextTenantId) {
+        throw new AppError(ErrorCode.TENANT_NOT_FOUND, 'Не указана точка: нужен заголовок X-Tenant-Slug или ?tenant=slug');
+      }
+      if (resolution.contextTenantStatus && resolution.contextTenantStatus !== 'ACTIVE') {
+        throw new AppError(ErrorCode.TENANT_SUSPENDED, 'Тенант приостановлен или недоступен');
+      }
+      tenant = await this.tenants.getById(resolution.contextTenantId);
+    }
+
+    const email = dto.email.trim().toLowerCase();
+    const phone = this.normalizePhone(dto.phone);
+
+    // Email/телефон глобально уникальны (public.users) — проверяем до создания.
+    if (await this.users.findByEmail(email)) {
+      throw new AppError(ErrorCode.CONFLICT, 'Email уже зарегистрирован');
+    }
+    if (await this.users.findByPhone(phone)) {
+      throw new AppError(ErrorCode.CONFLICT, 'Телефон уже зарегистрирован');
+    }
+
+    const user: UserRow = await this.users.create({
+      email,
+      phone,
+      passwordHash: await this.password.hash(dto.password),
+      name: dto.name,
+      role: 'COURIER',
+      tenantId: tenant.id,
+    });
+
+    await withTenantTx(tenant.id, async (tx) => {
+      await tx.insert(couriers).values({
+        tenantId: tenant.id,
+        userId: user.id,
+        name: dto.name,
+        phone,
+        status: 'OFFLINE',
+        approval: 'PENDING',
+        workReady: false,
+        transportType: dto.transportType,
+        agreementVersion: dto.agreementVersion,
+        agreedAt: new Date(),
+      });
+    });
+
+    const authUser: AuthUser = {
+      id: user.id,
+      role: user.role,
+      tenantId: user.tenantId,
+      email: user.email,
+      name: user.name,
+      passwordHash: user.passwordHash,
+    };
+    const pair = await this.tokens.issuePair(authUser, meta);
+    const courier = await this.getCourierProfile(tenant.id, user.id);
+
+    return {
+      ...pair,
+      user: {
+        id: user.id,
+        email: user.email,
+        phone: user.phone,
+        name: user.name,
+        role: user.role,
+        tenantId: user.tenantId,
+        tenantSlug: tenant.slug,
+        hasPassword: true,
+        avatarUrl: user.avatarUrl,
+      },
+      courier,
+    };
+  }
+
+  /**
+   * Профиль курьера (GET /courier/profile): допуск, зона, готовность, оферта
+   * и сводная статистика (назначения/доставки/рейтинг/активная доставка).
+   */
+  async getCourierProfile(tenantId: string, userId: string): Promise<CourierProfileResponse> {
+    return withTenantTx(tenantId, async (tx) => {
+      const row = await findCourierByUser(tx, tenantId, userId);
+
+      const assignedRows = await tx
+        .select({ c: count(deliveryOrders.id) })
+        .from(deliveryOrders)
+        .where(eq(deliveryOrders.courierId, row.id));
+      const deliveredRows = await tx
+        .select({ c: count(deliveryOrders.id) })
+        .from(deliveryOrders)
+        .where(and(eq(deliveryOrders.courierId, row.id), eq(deliveryOrders.status, 'DELIVERED')));
+      const activeRows = await tx
+        .select({ id: deliveryOrders.id })
+        .from(deliveryOrders)
+        .where(
+          and(
+            eq(deliveryOrders.courierId, row.id),
+            inArray(deliveryOrders.status, ACTIVE_COURIER_DELIVERY_STATUSES),
+          ),
+        )
+        .orderBy(desc(deliveryOrders.createdAt))
+        .limit(1);
+
+      const ratingRows = await tx
+        .select({ avgStars: avg(courierRatings.stars) })
+        .from(courierRatings)
+        .innerJoin(deliveryOrders, eq(courierRatings.deliveryId, deliveryOrders.id))
+        .where(and(eq(courierRatings.tenantId, tenantId), eq(deliveryOrders.courierId, row.id)));
+      const avgStarsRaw = ratingRows[0]?.avgStars ?? null;
+      const autoHundredths = avgStarsRaw != null ? Math.round(Number(avgStarsRaw) * 100) : null;
+
+      return {
+        id: row.id,
+        userId: row.userId,
+        name: row.name,
+        phone: row.phone,
+        status: row.status,
+        approval: row.approval,
+        transportType: row.transportType,
+        workReady: row.workReady,
+        workZone: row.workZone,
+        zoneUpdatedAt: row.zoneUpdatedAt ? row.zoneUpdatedAt.toISOString() : null,
+        agreementVersion: row.agreementVersion,
+        agreedAt: row.agreedAt ? row.agreedAt.toISOString() : null,
+        approvedAt: row.approvedAt ? row.approvedAt.toISOString() : null,
+        blockedReason: row.blockedReason,
+        stats: {
+          assignedTotal: Number(assignedRows[0]?.c ?? 0),
+          deliveredTotal: Number(deliveredRows[0]?.c ?? 0),
+          ratingHundredths: row.ratingOverrideHundredths ?? autoHundredths,
+          activeDeliveryId: activeRows[0]?.id ?? null,
+        },
+      };
+    });
+  }
+
+  /**
+   * Сохранение рабочей зоны (PUT /courier/zone): полная гео-валидация
+   * (см. work-zone.ts) против зоны доставки и города тенанта. Смена зоны
+   * запрещена при активной доставке курьера (409).
+   */
+  async updateCourierZone(
+    tenantId: string,
+    userId: string,
+    zone: WorkZoneJson,
+  ): Promise<{ workZone: unknown; zoneUpdatedAt: string }> {
+    return withTenantTx(tenantId, async (tx) => {
+      const courier = await findCourierByUser(tx, tenantId, userId);
+
+      const [settings] = await tx
+        .select()
+        .from(tenantSettings)
+        .where(eq(tenantSettings.tenantId, tenantId))
+        .limit(1);
+
+      const env = configuration();
+      const validation = validateWorkZone(zone, {
+        maxVertices: env.ZONE_MAX_VERTICES,
+        maxAreaKm2: env.ZONE_MAX_AREA_KM2,
+        deliveryZone: settings?.deliveryZone,
+        cityArea: settings?.cityArea,
+        requireDeliveryZone: true,
+      });
+      if (!validation.ok) {
+        throw new AppError(
+          ErrorCode.WORK_ZONE_INVALID,
+          'Рабочая зона не прошла географическую проверку',
+          { code: validation.code, issues: validation.issues },
+        );
+      }
+
+      const [active] = await tx
+        .select({ id: deliveryOrders.id })
+        .from(deliveryOrders)
+        .where(
+          and(
+            eq(deliveryOrders.courierId, courier.id),
+            inArray(deliveryOrders.status, ACTIVE_COURIER_DELIVERY_STATUSES),
+          ),
+        )
+        .limit(1);
+      if (active) {
+        throw new AppError(
+          ErrorCode.COURIER_ACTIVE_DELIVERY,
+          'Нельзя менять рабочую зону во время активной доставки',
+          { activeDeliveryId: active.id },
+        );
+      }
+
+      const now = new Date();
+      const [updated] = await tx
+        .update(couriers)
+        .set({ workZone: zone, zoneUpdatedAt: now })
+        .where(eq(couriers.id, courier.id))
+        .returning({ workZone: couriers.workZone, zoneUpdatedAt: couriers.zoneUpdatedAt });
+
+      return {
+        workZone: updated!.workZone,
+        zoneUpdatedAt: updated!.zoneUpdatedAt ? updated!.zoneUpdatedAt.toISOString() : now.toISOString(),
+      };
+    });
+  }
+
+  /**
+   * Переключатель готовности (POST /courier/ready). K1 — только персистентный
+   * флаг work_ready (presence/watchdog появятся в K2). Включение требует
+   * APPROVED и сохранённой зоны; выключение разрешено всегда.
+   */
+  async setCourierReady(
+    tenantId: string,
+    userId: string,
+    dto: CourierReadyDto,
+  ): Promise<{ workReady: boolean }> {
+    return withTenantTx(tenantId, async (tx) => {
+      const courier = await findCourierByUser(tx, tenantId, userId);
+
+      if (dto.ready) {
+        if (courier.approval !== 'APPROVED') {
+          throw new AppError(
+            ErrorCode.COURIER_NOT_APPROVED,
+            'Курьер ещё не допущен владельцем: готовность недоступна',
+            { approval: courier.approval },
+          );
+        }
+        if (!courier.workZone) {
+          throw new AppError(
+            ErrorCode.WORK_ZONE_REQUIRED,
+            'Сначала сохраните рабочую зону (PUT /courier/zone)',
+          );
+        }
+      }
+
+      const [updated] = await tx
+        .update(couriers)
+        .set({ workReady: dto.ready })
+        .where(eq(couriers.id, courier.id))
+        .returning({ workReady: couriers.workReady });
+      return { workReady: updated!.workReady };
+    });
+  }
+
+  /**
+   * Решение владельца/менеджера по курьеру (approve/reject/block/unblock).
+   * Все изменения couriers + courier_sanctions атомарны (одна tenant-транзакция).
+   * Возвращает обновлённый элемент справочника (тот же формат, что в list).
+   */
+  async decideCourier(
+    tenantId: string,
+    courierId: string,
+    action: CourierDecisionAction,
+    actorUserId: string,
+    reason?: string,
+  ): Promise<CourierListItem> {
+    return withTenantTx(tenantId, async (tx) => {
+      const [courier] = await tx
+        .select()
+        .from(couriers)
+        .where(and(eq(couriers.id, courierId), eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+        .limit(1);
+      if (!courier) throw new AppError(ErrorCode.NOT_FOUND, 'Курьер не найден');
+
+      const now = new Date();
+      const patch: Record<string, unknown> = {};
+
+      if (action === 'approve') {
+        if (courier.approval === 'BLOCKED') {
+          throw new AppError(ErrorCode.CONFLICT, 'Курьер заблокирован: сначала выполните разблокировку');
+        }
+        if (courier.approval === 'APPROVED') {
+          throw new AppError(ErrorCode.CONFLICT, 'Курьер уже допущен');
+        }
+        patch.approval = 'APPROVED';
+        patch.approvedBy = actorUserId;
+        patch.approvedAt = now;
+        patch.blockedReason = null;
+      } else if (action === 'reject') {
+        if (courier.approval !== 'PENDING') {
+          throw new AppError(ErrorCode.CONFLICT, 'Отклонить можно только заявку в статусе PENDING');
+        }
+        patch.approval = 'REJECTED';
+        // Поле blocked_reason переиспользуется как последняя причина решения
+        // (отказ или блокировка); approve/unblock сбрасывают его в null.
+        patch.blockedReason = reason ?? null;
+      } else if (action === 'block') {
+        if (courier.approval === 'BLOCKED') {
+          throw new AppError(ErrorCode.CONFLICT, 'Курьер уже заблокирован');
+        }
+        patch.approval = 'BLOCKED';
+        patch.blockedReason = reason ?? null;
+      } else {
+        if (courier.approval !== 'BLOCKED') {
+          throw new AppError(ErrorCode.CONFLICT, 'Разблокировать можно только заблокированного курьера');
+        }
+        patch.approval = 'APPROVED';
+        patch.blockedReason = null;
+      }
+
+      const [updated] = await tx.update(couriers).set(patch).where(eq(couriers.id, courierId)).returning();
+
+      if (action === 'block') {
+        await tx.insert(courierSanctions).values({
+          tenantId,
+          courierId,
+          code: 'MANUAL_BLOCK',
+          reason: reason ?? '',
+        });
+      }
+      if (action === 'unblock') {
+        // Закрываем все открытые санкции курьера (журнал сохраняется).
+        await tx
+          .update(courierSanctions)
+          .set({ resolvedAt: now, resolvedBy: actorUserId })
+          .where(and(eq(courierSanctions.courierId, courierId), isNull(courierSanctions.resolvedAt)));
+      }
+
+      const aggregates = await fetchRatingAggregates(tx, tenantId);
+      return toCourierListItem(updated!, aggregates);
+    });
+  }
+}
+
+/** Статусы активной доставки курьера (зона/готовность их учитывают). */
+const ACTIVE_COURIER_DELIVERY_STATUSES = ['ASSIGNED', 'PICKED_UP', 'DELIVERING'] as const;
+
+/** Полная строка курьера по tenant + public.users.id внутри транзакции. */
+async function findCourierByUser(tx: TenantTx, tenantId: string, userId: string) {
+  const [row] = await tx
+    .select()
+    .from(couriers)
+    .where(and(eq(couriers.tenantId, tenantId), eq(couriers.userId, userId), isNull(couriers.deletedAt)))
+    .limit(1);
+  if (!row) {
+    throw new AppError(ErrorCode.NOT_FOUND, 'Профиль курьера не зарегистрирован в точке');
+  }
+  return row;
 }
 
 function centroidOf(zone: unknown): GeoPoint | null {

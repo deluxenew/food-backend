@@ -86,6 +86,12 @@ const envSchemaBase = z.object({
   /** T08: максимум попыток обработки outbox-события до пометки dead (status='dead'). */
   OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().positive().default(10),
 
+  // --- K1 «Ответственная доставка»: гео-валидация рабочей зоны курьера ---
+  /** Максимум уникальных вершин полигона рабочей зоны (включительно). */
+  ZONE_MAX_VERTICES: z.coerce.number().int().min(3).max(256).default(64),
+  /** Максимальная площадь рабочей зоны курьера, км² (сферическая формула). */
+  ZONE_MAX_AREA_KM2: z.coerce.number().positive().max(10000).default(50),
+
   /** S11: Swagger /api/docs. '' (default) — auto: в production выключен, иначе включён; 'true'/'false' — явно. */
   SWAGGER_ENABLED: z.string().default(''),
   /** S11: Express trust proxy — ТОЛЬКО за доверенным реверс-прокси: число hops / true / false / '' (не задавать). */

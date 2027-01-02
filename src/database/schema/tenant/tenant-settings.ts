@@ -12,6 +12,8 @@ export const tenantSettings = pgTable('tenant_settings', {
   workingHours: jsonb('working_hours').notNull().default({}),
   // GeoJSON Polygon зоны доставки.
   deliveryZone: jsonb('delivery_zone'),
+  // K1: GeoJSON Polygon города/зоны работы точки (ограничение рабочей зоны курьера).
+  cityArea: jsonb('city_area'),
   deliveryBaseFeeKopecks: bigint('delivery_base_fee_kopecks', { mode: 'number' }).notNull().default(0),
   deliveryPerKmKopecks: bigint('delivery_per_km_kopecks', { mode: 'number' }).notNull().default(0),
   minOrderKopecks: bigint('min_order_kopecks', { mode: 'number' }).notNull().default(0),

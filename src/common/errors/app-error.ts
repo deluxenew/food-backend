@@ -14,6 +14,14 @@ export enum ErrorCode {
   ORDER_VERSION_CONFLICT = 'ORDER_VERSION_CONFLICT',
   ORDER_NOT_AVAILABLE = 'ORDER_NOT_AVAILABLE',
   DELIVERY_OUT_OF_ZONE = 'DELIVERY_OUT_OF_ZONE',
+  /** K1: полигон рабочей зоны курьера не прошёл гео-валидацию (details.code — причина). */
+  WORK_ZONE_INVALID = 'WORK_ZONE_INVALID',
+  /** K1: у курьера нет сохранённой рабочей зоны (включение готовности запрещено). */
+  WORK_ZONE_REQUIRED = 'WORK_ZONE_REQUIRED',
+  /** K1: курьер не допущен владельцем (approval !== APPROVED). */
+  COURIER_NOT_APPROVED = 'COURIER_NOT_APPROVED',
+  /** K1: операция с зоной/готовностью запрещена при активной доставке курьера. */
+  COURIER_ACTIVE_DELIVERY = 'COURIER_ACTIVE_DELIVERY',
   PLAN_FEATURE_REQUIRED = 'PLAN_FEATURE_REQUIRED',
   TOKEN_REUSED = 'TOKEN_REUSED',
   TOKEN_INVALID = 'TOKEN_INVALID',
@@ -41,6 +49,10 @@ const STATUS_BY_CODE: Partial<Record<ErrorCode, number>> = {
   ORDER_VERSION_CONFLICT: 409,
   ORDER_NOT_AVAILABLE: 422,
   DELIVERY_OUT_OF_ZONE: 422,
+  WORK_ZONE_INVALID: 422,
+  WORK_ZONE_REQUIRED: 422,
+  COURIER_NOT_APPROVED: 403,
+  COURIER_ACTIVE_DELIVERY: 409,
   PLAN_FEATURE_REQUIRED: 402,
   TOKEN_REUSED: 401,
   TOKEN_INVALID: 401,

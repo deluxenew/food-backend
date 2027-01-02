@@ -10,6 +10,7 @@ export * from './payments';
 export * from './stations';
 export * from './queue-items';
 export * from './couriers';
+export * from './courier-sanctions';
 export * from './delivery-orders';
 export * from './courier-ratings';
 export * from './order-stats-daily';

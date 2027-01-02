@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
@@ -12,6 +12,18 @@ import { couriers } from '../../database/schema/tenant/couriers';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { DeliveryService } from './delivery.service';
 import { courierAssignSchema, courierEarningsQuerySchema, courierLocationSchema, courierRatingOverrideSchema, deliveryStatusUpdateSchema, feeCalcSchema, orderRatingSchema, type CourierAssignDto, type CourierEarningsQueryDto, type CourierLocationDto, type CourierRatingOverrideDto, type DeliveryStatusUpdateDto, type FeeCalcDto, type OrderRatingDto } from './dto/delivery.dto';
+import {
+  courierDecisionSchema,
+  courierListQuerySchema,
+  courierReasonDecisionSchema,
+  courierReadySchema,
+  courierZoneSchema,
+  type CourierDecisionDto,
+  type CourierListQueryDto,
+  type CourierReadyDto,
+  type CourierReasonDecisionDto,
+  type CourierZoneDto,
+} from './dto/courier-onboarding.dto';
 
 /** Публичный расчёт доставки для витрины ( зона + тариф ). */
 @Controller('tenant/delivery')
@@ -65,9 +77,64 @@ export class DeliveryController {
 export class CourierDirectoryController {
   constructor(private readonly delivery: DeliveryService) {}
 
+  /** Список курьеров и заявок; ?approval=PENDING|APPROVED|REJECTED|BLOCKED. */
   @Get()
-  async list(@CurrentTenant() tenant: { id: string } | undefined) {
-    return this.delivery.listCouriers(requireTenantId(tenant));
+  async list(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @Query(zodPipe({ query: courierListQuerySchema })) query: CourierListQueryDto,
+  ) {
+    return this.delivery.listCouriers(
+      requireTenantId(tenant),
+      query.approval ? { approval: query.approval } : undefined,
+    );
+  }
+
+  /** K1: одобрение заявки/разблокированного повторно (PENDING/REJECTED → APPROVED). */
+  @Post(':id/approve')
+  @Roles('TENANT_OWNER', 'MANAGER')
+  async approve(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: courierDecisionSchema })) dto: CourierDecisionDto,
+  ) {
+    return this.delivery.decideCourier(requireTenantId(tenant), id, 'approve', requireActorId(user), dto.reason);
+  }
+
+  /** K1: отклонение заявки (только PENDING, причина обязательна). */
+  @Post(':id/reject')
+  @Roles('TENANT_OWNER', 'MANAGER')
+  async reject(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: courierReasonDecisionSchema })) dto: CourierReasonDecisionDto,
+  ) {
+    return this.delivery.decideCourier(requireTenantId(tenant), id, 'reject', requireActorId(user), dto.reason);
+  }
+
+  /** K1: блокировка курьера — только владелец (причина обязательна). */
+  @Post(':id/block')
+  @Roles('TENANT_OWNER')
+  async block(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: courierReasonDecisionSchema })) dto: CourierReasonDecisionDto,
+  ) {
+    return this.delivery.decideCourier(requireTenantId(tenant), id, 'block', requireActorId(user), dto.reason);
+  }
+
+  /** K1: разблокировка — только владелец; причина опциональна. */
+  @Post(':id/unblock')
+  @Roles('TENANT_OWNER')
+  async unblock(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+    @Param('id') id: string,
+    @Body(zodPipe({ body: courierDecisionSchema })) dto: CourierDecisionDto,
+  ) {
+    return this.delivery.decideCourier(requireTenantId(tenant), id, 'unblock', requireActorId(user), dto.reason);
   }
 
   /** Ручная коррекция рейтинга — только владелец точки. */
@@ -126,6 +193,35 @@ export class OrderRatingController {
 export class CourierController {
   constructor(private readonly delivery: DeliveryService) {}
 
+  /** K1: мой профиль (статус допуска, зона, готовность, статистика). */
+  @Get('profile')
+  async profile(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+  ) {
+    return this.delivery.getCourierProfile(requireTenantId(tenant), requireActorId(user));
+  }
+
+  /** K1: сохранить рабочую зону (Polygon); запрещено при активной доставке. */
+  @Put('zone')
+  async updateZone(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+    @Body(zodPipe({ body: courierZoneSchema })) dto: CourierZoneDto,
+  ) {
+    return this.delivery.updateCourierZone(requireTenantId(tenant), requireActorId(user), dto.zone);
+  }
+
+  /** K1: включить/выключить готовность (включение — APPROVED + зона). */
+  @Post('ready')
+  async setReady(
+    @CurrentTenant() tenant: { id: string } | undefined,
+    @CurrentUser() user: { id: string } | undefined,
+    @Body(zodPipe({ body: courierReadySchema })) dto: CourierReadyDto,
+  ) {
+    return this.delivery.setCourierReady(requireTenantId(tenant), requireActorId(user), dto);
+  }
+
   /** Свободные и свои активные задания. */
   @Get('delivery')
   async list(@CurrentTenant() tenant: { id: string } | undefined, @CurrentUser() user: { id: string } | undefined) {
@@ -180,6 +276,12 @@ export class CourierController {
       lon: dto.lon,
     });
   }
+}
+
+/** Идентификатор авторизованного пользователя (для эндпоинтов без courierId). */
+function requireActorId(user: { id: string } | undefined): string {
+  if (!user?.id) throw new AppError(ErrorCode.UNAUTHORIZED, 'Требуется авторизация');
+  return user.id;
 }
 
 /** Профиль курьера в тенантовой схеме по public.users.id. */

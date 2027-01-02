@@ -85,8 +85,9 @@ const ALLOWED_CROSS_MODULE_IMPORTS = new Set([
   '../notifications/telegram.service', // диспетчер outbox → telegram-процессор (R1.2a)
   '../notifications/notifications.module', // OutboxModule → NotificationsModule (TelegramService)
   '../auth/auth.module', // StaffModule → AuthModule (PasswordService/TokensService)
-  '../auth/password.service', // staff → пароль (accept-инвайт)
-  '../auth/tokens.service', // staff → отзыв refresh-семей при деактивации
+  '../auth/password.service', // staff/delivery → пароль (accept-инвайт, регистрация курьера K1)
+  '../auth/tokens.service', // staff → отзыв refresh-семей; delivery K1 → выдача пары курьеру
+  '../auth/users.repository', // delivery K1 → создание public.users курьера (COURIER)
   '../auth/staff-invite-code', // staff → чистый хелпер кода инвайта
   '../loyalty/loyalty-processor', // диспетчер outbox → начисление баллов за COMPLETED (R2.1a)
   '../client-data/own-customer', // loyalty → резолв своей карточки клиента (дедупликация R1.4b)

@@ -752,7 +752,8 @@ async function seedTenantDemoData(tenantId: string): Promise<void> {
       if (!profileId) {
         const [inserted] = await tx
           .insert(couriers)
-          .values({ tenantId, userId: demoCourierUser.id, name: 'Courier Demo', phone: '+79000000012', status: 'AVAILABLE' })
+          // K1: сид-курьер считается давно допущенным (новые саморегистрации — PENDING).
+          .values({ tenantId, userId: demoCourierUser.id, name: 'Courier Demo', phone: '+79000000012', status: 'AVAILABLE', approval: 'APPROVED' })
           .returning({ id: couriers.id });
         profileId = inserted?.id;
       }
@@ -908,6 +909,26 @@ async function seedPublicData(): Promise<void> {
       slug: 'queue_position_changed',
       titleTemplate: 'Ваш заказ в очереди',
       bodyTemplate: 'Заказ №{{orderNumber}}: позиция в очереди {{position}}, ожидание {{eta}} мин.',
+      channels: ['PUSH'],
+    },
+    // --- K1 «Ответственная доставка»: решения владельца по курьеру ---
+    // Только шаблоны; отправка подключается в волнах K2/K6 (outbox/push).
+    {
+      slug: 'courier_approved',
+      titleTemplate: 'Вы допущены к доставкам',
+      bodyTemplate: 'Здравствуйте, {{courierName}}! Ваша заявка курьера одобрена. Можно настраивать рабочую зону и выходить на смену.',
+      channels: ['PUSH'],
+    },
+    {
+      slug: 'courier_rejected',
+      titleTemplate: 'Заявка курьера отклонена',
+      bodyTemplate: 'Здравствуйте, {{courierName}}! К сожалению, ваша заявка отклонена. Причина: {{reason}}. Вы можете обратиться к владельцу точки.',
+      channels: ['PUSH'],
+    },
+    {
+      slug: 'courier_blocked',
+      titleTemplate: 'Доступ курьера ограничен',
+      bodyTemplate: 'Здравствуйте, {{courierName}}! Вы временно заблокированы на точке. Причина: {{reason}}. Для разъяснений обратитесь к владельцу.',
       channels: ['PUSH'],
     },
   ];

@@ -38,6 +38,6 @@ import { OtpService } from './otp.service';
   ],
   controllers: [AuthController],
   providers: [AuthService, OtpService, PasswordService, PasswordResetService, TokensService, UsersRepository, AvatarUploadService, MailService],
-  exports: [TokensService, PasswordService],
+  exports: [TokensService, PasswordService, UsersRepository],
 })
 export class AuthModule {}
