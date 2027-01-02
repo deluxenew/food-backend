@@ -1,4 +1,6 @@
 import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { ApiBody } from '@nestjs/swagger';
+import { zodJsonSchema } from '../../common/swagger/openapi';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Idempotent } from '../../common/decorators/idempotent.decorator';
@@ -34,6 +36,7 @@ export class OrdersController {
   @Public()
   @Idempotent()
   @Post()
+  @ApiBody({ schema: zodJsonSchema(createOrderSchema) })
   async create(@CurrentTenant() tenant: { id: string } | undefined, @Body(zodPipe({ body: createOrderSchema })) dto: CreateOrderDto) {
     return this.orders.createOrder(requireTenantId(tenant), dto);
   }

@@ -116,6 +116,13 @@ export class StaffGateway extends RealtimeGatewayBase {
         this.logger.debug(`Отказ /staff: role=${payload.role}`);
         return null;
       }
+      // T11: персонал приостановленного/закрытого тенанта не подключается —
+      // проверка ACTIVE-статуса точки, зеркало /client (loadActiveTenantById).
+      const tenant = await this.loadActiveTenant(payload.tenantId);
+      if (!tenant) {
+        this.logger.debug(`Отказ /staff: тенант не ACTIVE (id=${payload.tenantId})`);
+        return null;
+      }
       return {
         tenantId: payload.tenantId,
         role: payload.role,

@@ -17,6 +17,9 @@
  *       закрытия позиции (READY) оба поля null.
  *  T5 — B: РУЧНОЙ PATCH COOKING→READY закрывает активную позицию (борд не
  *       содержит заказ, getOrder → null/null; queue.updated в outbox).
+ *  T6 — T11: после закрытия позиции оставшиеся позиции ПЛОТНО перенумерованы
+ *       (вторая становится «позиция 1», без дыр от закрытых); последний
+ *       queue.updated несёт свежий плотный снапшот.
  */
 import { randomUUID } from 'node:crypto';
 import express from 'express';
@@ -175,6 +178,16 @@ async function getQueueEntry(orderId: string): Promise<QueueResponse['data'][num
     .set('X-Tenant-Slug', SLUG)
     .expect(200);
   return (res.body as QueueResponse).data.find((q) => q.orderId === orderId);
+}
+
+/** Весь активный список очереди (сортировка по позиции). */
+async function getQueueList(): Promise<QueueResponse['data']> {
+  const res = await http()
+    .get(`${API}/tenant/queue`)
+    .set('Authorization', `Bearer ${ownerToken}`)
+    .set('X-Tenant-Slug', SLUG)
+    .expect(200);
+  return (res.body as QueueResponse).data;
 }
 
 /** Счётчики outbox по заказу: status_changed(to READY), queue.order_ready и queue.updated с его позицией. */
@@ -423,5 +436,56 @@ describe('очередь → READY после кухни (e2e)', () => {
 
     // queue.updated написано в той же транзакции, что и статус READY.
     expect(await countQueueUpdated()).toBe(before + 1);
+  });
+
+  it('T6: после закрытия позиции оставшиеся позиции плотно перенумерованы (T11)', async () => {
+    const first = await createOrder();
+    const second = await createOrder();
+    await patchStatus(first.id, 'CONFIRMED', first.version);
+    await patchStatus(second.id, 'CONFIRMED', second.version);
+
+    // Оба в очереди; второй подтверждён после первого — позиция следующая.
+    const q1 = await getQueueEntry(first.id);
+    const q2 = await getQueueEntry(second.id);
+    expect(q1).toBeDefined();
+    expect(q2).toBeDefined();
+    expect(q2!.position).toBe(q1!.position + 1);
+
+    // Закрываем первую позицию: COOKING → РУЧНОЙ READY (путь orders.updateStatus —
+    // до T11 оставшиеся позиции сохраняли старые номера с «дырами»).
+    await patchStatus(first.id, 'COOKING', first.version + 1);
+    await patchStatus(first.id, 'READY', first.version + 2);
+
+    // Список плотный (1..N): перенумерация покрывает все активные позиции тенанта;
+    // второй был последним в очереди → получает позицию N.
+    const list = await getQueueList();
+    expect(list.map((q) => q.position)).toEqual(list.map((_, i) => i + 1));
+    const after = list.find((q) => q.orderId === second.id);
+    expect(after).toBeDefined();
+    expect(after!.position).toBe(list.length);
+
+    // getOrder (L3) — тот же плотный ранг, а не «дыра» закрытой позиции.
+    const guestView = await getOrder(second.id);
+    expect(guestView.queuePosition).toBe(after!.position);
+
+    // Последний queue.updated несёт СВЕЖИЙ плотный снапшот (fan-out не устаревшие номера).
+    const rows = await db
+      .select({ id: outboxEvents.id, payload: outboxEvents.payload })
+      .from(outboxEvents)
+      .where(eq(outboxEvents.eventType, 'queue.updated'));
+    let last: { id: number; payload: unknown } | null = null;
+    for (const row of rows) {
+      if (last === null || row.id > last.id) last = row;
+    }
+    expect(last).not.toBeNull();
+    const payload = last!.payload as { positions?: Array<{ orderId: string; position: number }> };
+    const positions = payload.positions ?? [];
+    expect(positions.map((p) => p.position)).toEqual(positions.map((_, i) => i + 1));
+    expect(positions.find((p) => p.orderId === second.id)?.position).toBe(after!.position);
+
+    // Гигиена: закрываем вторую позицию (тест не оставляет активную очередь).
+    await patchStatus(second.id, 'COOKING', second.version + 1);
+    await patchStatus(second.id, 'READY', second.version + 2);
+    expect(await getQueueEntry(second.id)).toBeUndefined();
   });
 });

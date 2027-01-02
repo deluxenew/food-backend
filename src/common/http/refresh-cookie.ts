@@ -51,6 +51,11 @@ export function clearRefreshCookie(res: Response): void {
 /**
  * Читает refresh_token из заголовка Cookie (без зависимости cookie-parser:
  * один конкретный cookie — ручной парсинг header'а).
+ *
+ * T11: битая percent-кодировка в значении (`decodeURIComponent` бросает
+ * URIError) трактуется как ОТСУТСТВИЕ cookie (null), а не 500: сценарий
+ * refresh/logout с повреждённой cookie даёт 401 «Нужен refresh-токен»,
+ * а не падение обработчика.
  */
 export function readRefreshCookie(req: Request): string | null {
   const header = req.headers.cookie;
@@ -59,7 +64,12 @@ export function readRefreshCookie(req: Request): string | null {
     const eq = part.indexOf('=');
     if (eq < 0) continue;
     if (part.slice(0, eq).trim() === REFRESH_COOKIE) {
-      return decodeURIComponent(part.slice(eq + 1).trim());
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        // URIError: невалидная percent-последовательность — cookie считаем отсутствующей.
+        return null;
+      }
     }
   }
   return null;

@@ -1,6 +1,8 @@
 import { Body, Controller, Get, Patch, Post, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { ApiBody } from '@nestjs/swagger';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
+import { zodJsonSchema } from '../../common/swagger/openapi';
 import multer from 'multer';
 import type { Request, Response } from 'express';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
@@ -99,6 +101,7 @@ export class AuthController {
   @Public()
   @Post('login')
   @Throttle({ default: { limit: 10, ttl: 60 } })
+  @ApiBody({ schema: zodJsonSchema(loginSchema) })
   async login(
     @Body(zodPipe({ body: loginSchema })) dto: LoginDto,
     @Req() req: Request,
@@ -133,6 +136,7 @@ export class AuthController {
   @Public()
   @UseGuards(CookieCsrfGuard)
   @Post('refresh')
+  @ApiBody({ schema: zodJsonSchema(refreshSchema) })
   async refresh(
     @Body(zodPipe({ body: refreshSchema })) dto: RefreshDto,
     @Req() req: Request,
@@ -155,6 +159,7 @@ export class AuthController {
   @Public()
   @UseGuards(CookieCsrfGuard)
   @Post('logout')
+  @ApiBody({ schema: zodJsonSchema(refreshSchema) })
   async logout(
     @Body(zodPipe({ body: refreshSchema })) dto: RefreshDto,
     @Req() req: Request,

@@ -609,7 +609,12 @@ export class OrdersService {
           .set({ completedAt: new Date() })
           .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)))
           .returning({ id: queueItems.id });
-        if (closed.length > 0) await emitQueueUpdated(tx, tenantId);
+        // T11: плотная перенумерация — оставшиеся позиции получают свежие ранги
+        // до fan-out (иначе гость видит «дырявый» номер закрытых позиций).
+        if (closed.length > 0) {
+          await renumberActiveQueue(tx, tenantId);
+          await emitQueueUpdated(tx, tenantId);
+        }
       }
 
       const patch: Partial<typeof orders.$inferInsert> = {
@@ -635,7 +640,11 @@ export class OrdersService {
           .update(payments)
           .set({ status: 'PAID', paidAt: new Date(), updatedAt: new Date() })
           .where(and(eq(payments.orderId, order.id), eq(payments.method, 'CASH'), eq(payments.status, 'PENDING')));
-        if (closed.length > 0) await emitQueueUpdated(tx, tenantId);
+        // T11: плотная перенумерация перед fan-out (как в ветке READY).
+        if (closed.length > 0) {
+          await renumberActiveQueue(tx, tenantId);
+          await emitQueueUpdated(tx, tenantId);
+        }
       }
 
       const [updated] = await tx.update(orders).set(patch).where(eq(orders.id, order.id)).returning();
@@ -728,7 +737,11 @@ export class OrdersService {
       });
 
       // Позиция очереди закрыта — доска кухни и трекинг обновляются живьём.
-      if (closedQueue.length > 0) await emitQueueUpdated(tx, tenantId);
+      // T11: плотная перенумерация оставшихся позиций до fan-out.
+      if (closedQueue.length > 0) {
+        await renumberActiveQueue(tx, tenantId);
+        await emitQueueUpdated(tx, tenantId);
+      }
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const [updated] = await tx.select().from(orders).where(eq(orders.id, order.id)).limit(1);
@@ -824,7 +837,11 @@ export class OrdersService {
         .set({ completedAt: new Date() })
         .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)))
         .returning({ id: queueItems.id });
-      if (closedQueue.length > 0) await emitQueueUpdated(tx, tenantId);
+      // T11: плотная перенумерация оставшихся позиций до fan-out (как в cancelOrder).
+      if (closedQueue.length > 0) {
+        await renumberActiveQueue(tx, tenantId);
+        await emitQueueUpdated(tx, tenantId);
+      }
 
       // T05: зеркало стафф-пути — курьерская доска не должна показывать доставку
       // отменённого заказа (WAITING → CANCELLED; ASSIGNED/DELIVERING не трогаем —
@@ -933,6 +950,27 @@ async function nextOrderNumber(tx: TenantTx, tenantId: string): Promise<number> 
     .where(eq(orderNumberSeq.tenantId, tenantId))
     .limit(1);
   return retry[0]?.lastNumber ?? 1;
+}
+
+/**
+ * T11: плотная перенумерация активных позиций очереди (1..N по текущему
+ * порядку). После закрытия позиции оставшиеся записи не должны нести старые
+ * номера с «дырами» (гость видел «позиция 7» при двух активных) — ранг
+ * пересчитывается при каждом закрытии, в той же транзакции под локом
+ * очереди, ДО emitQueueUpdated (fan-out нести свежий снапшот).
+ * Зеркало recomputeInTx в queue.service (advance/complete).
+ */
+async function renumberActiveQueue(tx: TenantTx, tenantId: string): Promise<void> {
+  const rows = await tx
+    .select({ id: queueItems.id, position: queueItems.position })
+    .from(queueItems)
+    .where(and(eq(queueItems.tenantId, tenantId), isNull(queueItems.completedAt)))
+    .orderBy(asc(queueItems.position));
+  for (const [index, item] of rows.entries()) {
+    if (item.position !== index + 1) {
+      await tx.update(queueItems).set({ position: index + 1 }).where(eq(queueItems.id, item.id));
+    }
+  }
 }
 
 /**

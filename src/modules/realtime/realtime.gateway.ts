@@ -8,6 +8,7 @@ import { createAdapter } from '@socket.io/redis-adapter';
 import { db } from '../../database/connection';
 import { redis, redisSubscriber } from '../../database/redis';
 import { outboxEvents } from '../../database/schema/public/outbox-events';
+import { tenants } from '../../database/schema/public/tenants';
 import { ConnectionRegistry } from './connection-registry';
 import { HeartbeatMonitor } from './heartbeat';
 
@@ -176,6 +177,20 @@ export abstract class RealtimeGatewayBase implements OnGatewayConnection, OnGate
     if (auth.userId) {
       await socket.join(`user:${auth.userId}`);
     }
+  }
+
+  /**
+   * T11: ACTIVE-статус тенанта (public.tenants). Персонал приостановленной/
+   * закрытой точки не подключается к /staff — зеркало проверки тенанта,
+   * которую делает /client (loadActiveTenantById/BySlug).
+   */
+  protected async loadActiveTenant(tenantId: string): Promise<{ id: string } | null> {
+    const [tenant] = await db
+      .select({ id: tenants.id, status: tenants.status })
+      .from(tenants)
+      .where(eq(tenants.id, tenantId))
+      .limit(1);
+    return tenant && tenant.status === 'ACTIVE' ? tenant : null;
   }
 
   /**
