@@ -700,8 +700,10 @@ export class OrdersService {
    * R1.5a: отмена заказа клиентом — только CREATED/CONFIRMED в окне
    * (tenant_settings.cancel_settings.cancelWindowMin, дефолт 5 мин).
    * Владелец: CUSTOMER-JWT (по email/телефону his карточки) либо guest token.
-   * В одной транзакции: статус/version, очередь, outbox status_changed +
-   * queue.updated; оплаченный заказ → refund.requested (stub-процессор).
+   * В одной транзакции: статус/version, очередь, доставка WAITING → CANCELLED
+   * (зеркало стафф-пути, T05), PENDING-платёж → FAILED (T05), outbox
+   * status_changed + queue.updated; оплаченный заказ → refund.requested
+   * (stub-процессор).
    */
   async cancelByCustomer(
     tenantId: string,
@@ -782,6 +784,21 @@ export class OrdersService {
         .where(and(eq(queueItems.orderId, order.id), isNull(queueItems.completedAt)))
         .returning({ id: queueItems.id });
       if (closedQueue.length > 0) await emitQueueUpdated(tx, tenantId);
+
+      // T05: зеркало стафф-пути — курьерская доска не должна показывать доставку
+      // отменённого заказа (WAITING → CANCELLED; ASSIGNED/DELIVERING не трогаем —
+      // как и в cancelOrder).
+      await tx
+        .update(deliveryOrders)
+        .set({ status: 'CANCELLED' })
+        .where(and(eq(deliveryOrders.orderId, order.id), eq(deliveryOrders.status, 'WAITING')));
+
+      // T05: висячий PENDING-платёж гасится (как в cancelOrder); PAID остаётся
+      // PAID до refund-процессора (REFUNDED).
+      await tx
+        .update(payments)
+        .set({ status: 'FAILED', updatedAt: new Date() })
+        .where(and(eq(payments.orderId, order.id), eq(payments.status, 'PENDING')));
 
       await writeOutboxEvent(tx, {
         eventType: 'order.status_changed',

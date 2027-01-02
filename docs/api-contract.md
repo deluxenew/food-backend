@@ -456,7 +456,8 @@ TTL 120 с). История трека не пишется и не попада�
   `409 ORDER_INVALID_TRANSITION`. Несовпадение version → `409 ORDER_VERSION_CONFLICT`,
   неверная причина → `422`.
 - В одной транзакции: `CANCELLED` + version+1 + `cancelledAt`/`cancelReason`,
-  закрытие активной позиции очереди, outbox `order.status_changed` и `queue.updated`
+  закрытие активной позиции очереди, доставка `WAITING` → `CANCELLED` и
+  PENDING-платёж → `FAILED` (зеркало стафф-пути, T05), outbox `order.status_changed` и `queue.updated`
   (борд/трекинг обновляются realtime). Оплаченный заказ → outbox `refund.requested`,
   stub-процессор переводит платёж в `REFUNDED` (реальный шлюз возврата не подключён).
 

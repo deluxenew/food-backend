@@ -1,11 +1,15 @@
 /**
- * E2E: T04 — стафф-отмена ОПЛАЧЕННОГО заказа → refund.requested в outbox.
+ * E2E: T04/T05 — отмена заказа закрывает платёж и доставку.
  * Требует инфраструктуры: docker compose up -d postgres redis. Данные: seed.
  *
+ * T04:
  * T1 — заказ + PAID-платёж (mock-webhook), стафф-отмена → в outbox ровно ОДИН
  *      refund.requested по этому платежу; повторная отмена → 409, без дубля.
  * T2 — PENDING-путь не регрессировал: отмена с PENDING-платежом → платёж FAILED,
  *      refund.requested нет.
+ * T05:
+ * T3 — клиент отменяет заказ с WAITING-доставкой и PENDING-платежом → оба
+ *      закрыты (CANCELLED/FAILED); доска доставок не содержит отменённую.
  */
 import { randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
@@ -20,6 +24,7 @@ import { tenants } from '../../src/database/schema/public/tenants';
 import { outboxEvents } from '../../src/database/schema/public/outbox-events';
 import { withTenantTx } from '../../src/database/with-tenant-tx';
 import { payments } from '../../src/database/schema/tenant/payments';
+import { deliveryOrders } from '../../src/database/schema/tenant/delivery-orders';
 
 const API = '/api/v1';
 const SLUG = 'demo-shaurma';
@@ -96,7 +101,7 @@ async function refundEventsFor(paymentId: string): Promise<Array<{ orderId: stri
     .then((rows) => rows.map((r) => r.payload as { orderId: string }));
 }
 
-describe('T04: стафф-отмена оплаченного заказа (e2e)', () => {
+describe('T04/T05: отмена заказа закрывает платёж и доставку (e2e)', () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
@@ -157,5 +162,60 @@ describe('T04: стафф-отмена оплаченного заказа (e2e)
     );
     expect(rows[0]!.status).toBe('FAILED');
     expect(await refundEventsFor(payment.id)).toHaveLength(0);
+  });
+
+  it('T3 (T05): WAITING-доставка и PENDING-платёж закрыты после отмены клиентом; доска чиста', async () => {
+    const pid = await productId();
+
+    // DELIVERY-заказ (lat/lon не заданы — зона/дистанция пропускаются, тариф базовый).
+    const orderRes = await http()
+      .post(`${API}/orders`)
+      .set(tenantHeader())
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        orderType: 'DELIVERY',
+        deliveryAddress: { text: 'ул. Теста, 1' },
+        customerName: 'Гость',
+        customerPhone: randomPhone(),
+        items: [{ productId: pid, quantity: 3 }],
+      })
+      .expect(201);
+    const order = (orderRes.body as { data: { id: string; customerAccessToken: string } }).data;
+    const token = order.customerAccessToken;
+
+    // До отмены: доставка WAITING на доске, платёж PENDING.
+    const boardBefore = await http().get(`${API}/tenant/delivery`).set(auth(ownerToken)).expect(200);
+    const before = (boardBefore.body as { data: Array<{ orderId: string; status: string }> }).data;
+    expect(before.some((d) => d.orderId === order.id && d.status === 'WAITING')).toBe(true);
+
+    const payment = await createOnlinePayment(order.id, token);
+
+    // Клиент (гостевой токен) отменяет заказ.
+    await http()
+      .post(`${API}/orders/${order.id}/cancel-by-customer?token=${encodeURIComponent(token)}`)
+      .set(tenantHeader())
+      .send({ reason: 'Передумал' })
+      .expect(201);
+
+    // Доставка WAITING → CANCELLED, платёж PENDING → FAILED.
+    const rows = await withTenantTx(demoTenantId, async (tx) => ({
+      delivery: await tx
+        .select({ status: deliveryOrders.status })
+        .from(deliveryOrders)
+        .where(eq(deliveryOrders.orderId, order.id))
+        .limit(1),
+      payment: await tx
+        .select({ status: payments.status })
+        .from(payments)
+        .where(eq(payments.id, payment.id))
+        .limit(1),
+    }));
+    expect(rows.delivery[0]!.status).toBe('CANCELLED');
+    expect(rows.payment[0]!.status).toBe('FAILED');
+
+    // Доска доставок не содержит отменённую доставку.
+    const boardAfter = await http().get(`${API}/tenant/delivery`).set(auth(ownerToken)).expect(200);
+    const after = (boardAfter.body as { data: Array<{ orderId: string }> }).data;
+    expect(after.some((d) => d.orderId === order.id)).toBe(false);
   });
 });
