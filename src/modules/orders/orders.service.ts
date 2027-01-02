@@ -613,7 +613,11 @@ export class OrdersService {
     });
   }
 
-  /** Отмена: из любого активного статуса; очередь и доставка закрываются. */
+  /**
+   * Отмена: из любого активного статуса; очередь и доставка закрываются.
+   * T04: PAID-платёж → refund.requested в той же транзакции (зеркало
+   * cancelByCustomer); PENDING-платёж → FAILED.
+   */
   async cancelOrder(tenantId: string, orderId: string, dto: CancelOrderDto): Promise<OrderResponse> {
     return withTenantTx(tenantId, async (tx) => {
       // Отмена закрывает позицию очереди — лок очереди ПЕРВЫМ (deadlock-free).
@@ -654,6 +658,25 @@ export class OrdersService {
         .update(payments)
         .set({ status: 'FAILED', updatedAt: new Date() })
         .where(and(eq(payments.orderId, order.id), eq(payments.status, 'PENDING')));
+
+      // T04: отмена менеджером ОПЛАЧЕННОГО заказа → refund.requested (в той же
+      // транзакции). Зеркало cancelByCustomer: refund-процессор идемпотентен по
+      // платежу (WHERE status=PAID), повторная отмена не создаёт второе событие
+      // (status-guard заказа — вторая отмена даёт 409).
+      const paid = await tx
+        .select({ id: payments.id })
+        .from(payments)
+        .where(and(eq(payments.orderId, order.id), eq(payments.status, 'PAID')))
+        .limit(1);
+      if (paid.length > 0) {
+        await writeOutboxEvent(tx, {
+          eventType: 'refund.requested',
+          aggregateType: 'payment',
+          aggregateId: paid[0]!.id,
+          tenantId,
+          payload: { v: 1, paymentId: paid[0]!.id, orderId: order.id, totalKopecks: order.totalKopecks },
+        });
+      }
 
       await writeOutboxEvent(tx, {
         eventType: 'order.cancelled',

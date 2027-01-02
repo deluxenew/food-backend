@@ -330,7 +330,7 @@ Multipart-загрузка собственного аватара — **люб�
 | GET | `/orders` | STAFF_ROLES | список заказов тенанта (фильтры: status, type, дата) |
 | GET | `/orders/:id` | OptionalAuth | staff видит всё; гость — только с `?token=` |
 | PATCH | `/orders/:id/status` | STAFF_ROLES | переход состояния (машина состояний) |
-| POST | `/orders/:id/cancel` | STAFF_ROLES | отмена с причиной |
+| POST | `/orders/:id/cancel` | STAFF_ROLES | отмена с причиной; очередь/доставка WAITING закрываются, PENDING-платёж → FAILED, PAID-платёж → outbox `refund.requested` (T04) |
 
 Машина состояний: `CREATED → CONFIRMED → COOKING → READY → DELIVERING → COMPLETED`, `CANCELLED` из любого не-terminus. Недопустимый переход → `409 ORDER_INVALID_TRANSITION`; расхождение `version` → `409 ORDER_VERSION_CONFLICT`.
 
