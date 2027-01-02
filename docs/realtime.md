@@ -165,3 +165,41 @@ const staff = io('http://host:4000/staff', { auth: { token: accessToken } });
 staff.on('hb:ping', ({ seq }) => staff.emit('hb:ack', { seq }));
 staff.on('order:created', render);
 ```
+
+## Курьерская подсистема — реестр событий (волны K1–K7, план)
+
+Аддитивно к существующим событиям; канон — `docs/courier-system.md` §3–§4 и промт K0 §5.4.
+Проектор `/client` — только whitelist-поля (телефон курьера и персданные не проектируются).
+
+**`/staff` → курьеру (персональная комната `user:{userId}`):**
+
+| Событие | Payload | Когда |
+|---|---|---|
+| `delivery:offer` | `{offerId, deliveryId, pickupAddress, deliveryAddress, distanceMeters, feeKopecks, expiresAt}` | диспетчер создал PENDING-оффер ближайшему кандидату |
+| `delivery:offer_closed` | `{offerId, reason: 'DECLINED'\|'EXPIRED'\|'SUPERSEDED'}` | оффер закрыт |
+| `delivery:assigned` | существующее (outbox) | курьер принял / менеджер назначил |
+| `delivery:cancelled` | `{deliveryId, orderId, reason}` | отмена заказа с активной доставкой |
+
+**`/staff` → персоналу точки (комната `tenant:{id}`, существующий паттерн):**
+
+| Событие | Payload | Когда |
+|---|---|---|
+| `delivery:escalated` | `{deliveryId, round, reason}` | диспетчер исчерпал раунды/время — нужно ручное назначение |
+| `delivery:incident` | `{deliveryId, courierId, type, note}` | курьер заявил инцидент после PICKED_UP |
+| `delivery:reported` | `{deliveryId, courierId, note, hasPhoto}` | курьер отчитался о вручении без клиента (немедленно) |
+| `delivery:disputed` | `{deliveryId, orderId, reason}` | клиент заявил «не получил» |
+
+**`/client` → комната заказа `order:{orderId}` (whitelist-проектор):**
+
+| Событие | Payload | Когда |
+|---|---|---|
+| `delivery:status` | `{status, etaMinutes?, courierName?}` | переход статуса доставки (проекция) |
+| `delivery:location` | существующее + аддитивно `etaMinutes` | позиция курьера |
+| `delivery:confirm_request` | `{windowEndsAt}` | доставка DELIVERED — окно подтверждения 15 мин |
+| `delivery:confirmed` | `{deliveryId}` | доставка подтверждена (клиент/авто/арбитраж) |
+
+**Presence (K2):** новое клиентское событие `/staff` `courier:presence {lat, lon}` (без
+deliveryId), роль COURIER, троттл 5 с; Redis `courier:loc:{tenantId}:{courierId}` TTL 120 с.
+При активной доставке обработчик обновляет и presence, и существующий per-delivery кэш
+`courier:location:{tenantId}:{deliveryId}` (одна точка входа). Resume-scope курьера
+(`courierResumeScope`) расширяется на его офферы.

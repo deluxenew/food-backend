@@ -431,8 +431,11 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 | POST | `/tenant/delivery/:id/assign` | TENANT_OWNER, MANAGER | назначить курьера |
 | PATCH | `/tenant/delivery/:id/status` | TENANT_OWNER, MANAGER, COURIER | статус доставки; **S8**: COURIER — только назначение своего курьерского профиля (`couriers.userId`), чужая доставка → `403 FORBIDDEN` (проверка до переходов статуса) |
 
-Вне зоны → `422 DELIVERY_OUT_OF_ZONE`. `deliveryAddress.lat/lon` **опциональны**: если координат нет
-(витрина отдаёт только текст), проверка зоны и дистанция пропускаются, тариф = базовый.
+Вне зоны `calculate-fee` возвращает `{inZone: false, fee: null, distanceMeters: null,
+estimatedMinutes: null}` **без ошибки** (200). `422 DELIVERY_OUT_OF_ZONE` бросает только
+создание заказа (checkout, `orders.service` — адрес доставки вне зоны). `deliveryAddress.lat/lon`
+**опциональны**: если координат нет (витрина отдаёт только текст), проверка зоны и дистанция
+пропускаются, тариф = базовый.
 
 ### Курьер — `/courier` (роль COURIER, фича `delivery`)
 
@@ -452,6 +455,70 @@ Mock-провайдер: подпись `x-mock-signature` = HMAC-SHA256(`PAYMEN
 `assignedAt`/`pickedUpAt`/`deliveredAt`. Деталь добавляет `history: [{status, at}]` —
 милистоны по таймстампам (WAITING→ASSIGNED→PICKED_UP→DELIVERED; отдельной таблицы
 истории нет). Контракт виден только владельцу-назначению: чужая доставка → `404`.
+
+### Курьерская подсистема — реестры волн K1–K7 (план; канон `docs/courier-system.md`)
+
+Аддитивно к существующим контрактам; конверт `{data}` и формат ошибок не меняются.
+Realtime-реестр — `docs/realtime.md` §«Курьерская подсистема»; env-реестр —
+`docs/courier-env.md`; шаблоны уведомлений — ниже. Реализуется волнами K1–K7.
+
+**courier (роль COURIER + membership; мутирующие — @Throttle):**
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| POST | `/courier/register` | заявка: users(COURIER)+couriers(PENDING); тело: email/пароль/имя/телефон/transportType/agreementVersion='v1' (фиксация agreed_at; без версии → 422) |
+| GET | `/courier/profile` | статус допуска, зона, готовность, статистика |
+| PUT | `/courier/zone` | полигон зоны (валидация K1; запрет при активной доставке) |
+| POST | `/courier/ready` | `{ready, lat, lon}`; предусловия готовности; выключение всегда разрешено |
+| GET | `/courier/offers` | активный оффер (polling-фолбэк) |
+| POST | `/courier/offers/:id/accept` | атомарный claim; закрытый оффер → 409 OFFER_CLOSED |
+| POST | `/courier/offers/:id/decline` | `{reason}` из справочника |
+| POST | `/courier/deliveries/:id/pickup` | `{code, lat, lon}` — код выдачи + geo у точки |
+| POST | `/courier/deliveries/:id/depart` / `…/arrive` | PICKED_UP→DELIVERING / →ARRIVED |
+| POST | `/courier/deliveries/:id/confirm` | `{code?}` или `{report:{lat,lon,accuracyM,photoFileId?,note}}` |
+| POST | `/courier/deliveries/:id/cancel` | `{reason}`; только до PICKED_UP |
+| POST | `/courier/deliveries/:id/incident` | `{type, note, lat, lon}`; после PICKED_UP |
+| GET | `/courier/deliveries/active` / `…/history` / `/courier/stats` | активная, история, статистика |
+
+Существующий `POST courier/delivery/:id/accept` сохраняется для ручного назначения, но
+требует PENDING-оффер либо ASSIGNED на этого курьера; все переходы — через transition-service.
+
+**tenant (OWNER/MANAGER):**
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/tenant/couriers?approval=…` | список + заявки на допуск |
+| POST | `/tenant/couriers/:id/approve\|reject\|block\|unblock` | `{reason}`; решения допуска |
+| GET | `/tenant/couriers/:id/journal` / `…/stats` | журнал и статистика курьера |
+| GET | `/tenant/delivery/:id/journal` | полная хронология доставки (delivery_events) |
+| GET | `/tenant/delivery/:id/pickup-code` | plaintext код выдачи персоналу (только активная доставка) |
+| POST | `/tenant/delivery/:id/arbitrate` | `{decision: DELIVERED\|NOT_DELIVERED, responsible: COURIER\|CUSTOMER\|TENANT, note}` |
+| POST | `/tenant/delivery/:id/requeue` | ручной перезапуск диспетчеризации |
+| GET | `/tenant/analytics/couriers` | дашборд норм (K6) |
+
+**client (proof: orderToken или CUSTOMER-JWT — существующий механизм):**
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/client/orders/:id/delivery` | статус, ETA, код получения (plaintext, только владельцу), позиция курьера (проекция) |
+| POST | `/client/orders/:id/confirm-delivery` | код опционален — кнопка |
+| POST | `/client/orders/:id/dispute` | `{reason}` — «не получил» |
+
+Коды: `crypto.randomInt` 4 цифры; в БД только sha256, сравнение constant-time; plaintext не
+логируется. Подбор кодов — Redis-счётчик попыток ≤ CODE_MAX_ATTEMPTS (5), затем лок+событие.
+
+**Шаблоны уведомлений (seed public, snake_case slug'и — стиль существующих):**
+
+- courier: `courier.approved`, `courier.rejected`, `courier.blocked`, `delivery.offer`
+  (push+socket), `delivery.geo_lost`;
+- client: `delivery.assigned`, `delivery.eta_near`, `delivery.arrived`,
+  `delivery.confirm_request`, `delivery.geo_lost`;
+- staff/owner: `delivery.escalated`, `delivery.reported`, `delivery.disputed`,
+  `courier.sanction_warning`.
+
+Каналы — существующие push/Telegram/email. ⚠ Existing gap: `NOTIFICATION_MAP` маппит
+`order.status_changed` → slug `order_status_changed`, которого в seed нет — чинится в волне
+шаблонов (добавлением slug'а, аддитивно).
 
 ### Живая геопозиция курьера (R1.1c, Prompts 18)
 
