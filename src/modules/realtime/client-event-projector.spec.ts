@@ -76,6 +76,30 @@ describe('projectClientEvent', () => {
     expect(projectClientEvent('queue.updated', { v: 1, tenantId: 't', positions: [{ orderId: 'o', position: 1, eta: 5 }] })).toBeNull();
   });
 
+  it('K2: courier.geo_lost → delivery:geo_lost (whitelist: без courierName/ageSeconds)', () => {
+    const result = projectClientEvent('courier.geo_lost', {
+      v: 1,
+      courierId: 'courier-1',
+      courierName: 'Иван',
+      source: 'active_order',
+      ageSeconds: 200,
+      orderId: 'order-1',
+      orderNumber: 42,
+    });
+    expect(result).toEqual({
+      event: 'delivery:geo_lost',
+      payload: { orderId: 'order-1', orderNumber: 42 },
+    });
+    // Персданные курьера и тех-параметры наружу не попадают.
+    expect(result?.payload).not.toHaveProperty('courierName');
+    expect(result?.payload).not.toHaveProperty('courierId');
+    expect(result?.payload).not.toHaveProperty('ageSeconds');
+  });
+
+  it('K2: courier.geo_lost без orderId (source=shift) → null', () => {
+    expect(projectClientEvent('courier.geo_lost', { v: 1, courierId: 'c1', courierName: 'Иван', source: 'shift', ageSeconds: 90 })).toBeNull();
+  });
+
   it('неизвестный тип → null (в /client не отправлять)', () => {
     expect(projectClientEvent('tenant.suspended', { tenantId: 't' })).toBeNull();
     expect(projectClientEvent('subscription.renewed', { subscriptionId: 's' })).toBeNull();

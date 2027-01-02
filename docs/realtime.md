@@ -203,3 +203,14 @@ deliveryId), роль COURIER, троттл 5 с; Redis `courier:loc:{tenantId}:
 При активной доставке обработчик обновляет и presence, и существующий per-delivery кэш
 `courier:location:{tenantId}:{deliveryId}` (одна точка входа). Resume-scope курьера
 (`courierResumeScope`) расширяется на его офферы.
+
+**Реализовано в K2 (outbox → realtime):**
+
+| Outbox eventType | Realtime | Куда | Payload | Когда |
+|---|---|---|---|---|
+| `courier.geo_lost` | `courier:geo_lost` | `/staff` (tenant-комната, полный payload) | `{courierId, courierName, source: 'shift'\|'active_order', ageSeconds, orderId?, orderNumber?}` | watchdog гео-молчания: `source='shift'` — готовность выключена авто (> GEO_FRESHNESS_SECONDS); `source='active_order'` — алерт «связь потеряна» (> GEO_ALERT_SECONDS, NX-дедупликация эпизода) |
+| `courier.geo_lost` | `delivery:geo_lost` | `/client` (проекция, whitelist) | `{orderId, orderNumber}` | только `source='active_order'` (есть orderId); персданные курьера не проектируются |
+| `courier.speed_anomaly` | `courier:speed_anomaly` | `/staff` (tenant-комната) | `{courierId, speedKmh, distanceMeters, thresholdKmh, prevRecordedAt, recordedAt}` | скорость между точками presence > SPEED_ANOMALY_KMH (интервал 5 с–1 ч); флаг антифрода, денежные санкции — K6 |
+
+Push-клиенту: шаблон `delivery_geo_lost` ( customerId резолвится из `vars.orderId`;
+`source='shift'` без заказа — уведомление пропускается, курьер informed через `/staff`).

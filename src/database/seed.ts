@@ -931,6 +931,16 @@ async function seedPublicData(): Promise<void> {
       bodyTemplate: 'Здравствуйте, {{courierName}}! Вы временно заблокированы на точке. Причина: {{reason}}. Для разъяснений обратитесь к владельцу.',
       channels: ['PUSH'],
     },
+    // --- K2 «Ответственная доставка»: watchdog гео-молчания (outbox courier.geo_lost) ---
+    // Slug общий для курьера и клиента (docs/api-contract.md, список шаблонов K2).
+    // customerId резолвится из vars.orderId (source='active_order'); source='shift'
+    // (без заказа) NotificationsService пропускает — курьер informed через /staff.
+    {
+      slug: 'delivery_geo_lost',
+      titleTemplate: 'Связь с курьером потеряна',
+      bodyTemplate: 'Курьер {{courierName}} не передаёт геопозицию. Мы уже решаем проблему — спасибо за ожидание.',
+      channels: ['PUSH'],
+    },
   ];
   for (const template of templates) {
     await db

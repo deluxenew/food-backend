@@ -525,7 +525,7 @@ export class OrdersService {
         .from(deliveryOrders)
         .where(eq(deliveryOrders.orderId, order.id))
         .limit(1);
-      if (delivery && LIVE_DELIVERY_STATUSES.includes(delivery.status)) {
+      if (delivery && (LIVE_DELIVERY_STATUSES as readonly string[]).includes(delivery.status)) {
         lastCourierLocation = await readCourierLocation(tenantId, delivery.id);
       }
 

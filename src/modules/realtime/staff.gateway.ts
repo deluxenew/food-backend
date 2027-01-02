@@ -1,7 +1,7 @@
 import { WebSocketGateway } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import type { Socket } from 'socket.io';
-import { and, eq, isNull, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, type SQL } from 'drizzle-orm';
 import { RealtimeGatewayBase, type AuthenticatedContext } from './realtime.gateway';
 import { JWT_VERIFY_OPTIONS } from '../../common/auth/jwt-options';
 import { ConnectionRegistry } from './connection-registry';
@@ -10,8 +10,17 @@ import { courierResumeScope } from './courier-resume-scope';
 import { withTenantTx } from '../../database/with-tenant-tx';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
-import { assertCanTrack, COURIER_LOCATION_THROTTLE_MS, isValidCoordinate } from '../../common/geo/courier-location';
+import { assertCanTrack, COURIER_LOCATION_THROTTLE_MS, isValidCoordinate, LIVE_DELIVERY_STATUSES } from '../../common/geo/courier-location';
+import { detectSpeedAnomaly } from '../../common/geo/speed-anomaly';
 import { saveCourierLocation } from '../../common/redis/courier-location-cache';
+import {
+  clearGeoAlertMarker,
+  readCourierPresence,
+  saveCourierGeoLast,
+  saveCourierPresence,
+} from '../../common/redis/courier-presence-cache';
+import { configuration } from '../../config/configuration';
+import { writeOutboxEvent } from '../outbox/outbox.service';
 import type { JwtPayloadShape } from '../../common/decorators/public.decorator';
 
 const STAFF_ROLES = new Set(['TENANT_OWNER', 'MANAGER', 'STAFF', 'COURIER']);
@@ -36,7 +45,8 @@ export class StaffGateway extends RealtimeGatewayBase {
    * клиенту уходит проекция delivery:location в комнату заказа.
    */
   protected override registerExtraHandlers(socket: Socket): void {
-    let lastSentAt = 0;
+    let lastLocationSentAt = 0;
+    let lastPresenceSentAt = 0;
     socket.on('courier:location', async (input: { deliveryId?: string; lat?: number; lon?: number }) => {
       try {
         const auth = await this.awaitReady(socket);
@@ -44,12 +54,12 @@ export class StaffGateway extends RealtimeGatewayBase {
         const tenantId = auth.tenantId;
         const userId = auth.userId;
         const now = Date.now();
-        if (now - lastSentAt < COURIER_LOCATION_THROTTLE_MS) return;
+        if (now - lastLocationSentAt < COURIER_LOCATION_THROTTLE_MS) return;
         const deliveryId = typeof input?.deliveryId === 'string' ? input.deliveryId : '';
         const lat = input?.lat;
         const lon = input?.lon;
         if (!deliveryId || typeof lat !== 'number' || typeof lon !== 'number' || !isValidCoordinate(lat, lon)) return;
-        lastSentAt = now;
+        lastLocationSentAt = now;
 
         const published = await withTenantTx(tenantId, async (tx) => {
           const [row] = await tx
@@ -71,6 +81,101 @@ export class StaffGateway extends RealtimeGatewayBase {
         });
         if (published) {
           this.clientGateway.emitToOrder(published.orderId, 'delivery:location', published);
+        }
+      } catch {
+        // Ошибки валидации/доступа не роняют сокет курьера.
+      }
+    });
+
+    /**
+     * K2 (docs/realtime.md §Presence, docs/courier-system.md §5): курьер шлёт
+     * courier:presence {lat, lon} (без deliveryId), роль COURIER, троттл 5 с.
+     * Точка — в Redis courier:loc:{tenantId}:{courierId} (TTL 120 с) + маркер
+     * «последняя известная» (возраст для watchdog переживает TTL presence).
+     *
+     * Дополнительно:
+     *  - антифрод: сравнение с ПРЕДЫДУЩЕЙ точкой до перезаписи → скорость выше
+     *    SPEED_ANOMALY_KMH → outbox courier.speed_anomaly (журнал; админ-фильтр
+     *    «флаги» и дашборд — K6);
+     *  - «одна точка входа»: при активной доставке обновляется и per-delivery
+     *    кэш, и клиентская проекция delivery:location (существующий R1.1c путь);
+     *  - свежий presence снимает NX-маркер алерта «связь потеряна» (конец эпизода).
+     */
+    socket.on('courier:presence', async (input: { lat?: number; lon?: number }) => {
+      try {
+        const auth = await this.awaitReady(socket);
+        if (!auth || auth.role !== 'COURIER' || !auth.tenantId || !auth.userId) return;
+        const tenantId = auth.tenantId;
+        const userId = auth.userId;
+        const now = Date.now();
+        if (now - lastPresenceSentAt < COURIER_LOCATION_THROTTLE_MS) return;
+        const lat = input?.lat;
+        const lon = input?.lon;
+        if (typeof lat !== 'number' || typeof lon !== 'number' || !isValidCoordinate(lat, lon)) return;
+        lastPresenceSentAt = now;
+
+        // Курьер и его активная доставка (владелец точки гарантирован ролью + tenantId).
+        const ctx = await withTenantTx(tenantId, async (tx) => {
+          const [courier] = await tx
+            .select({ id: couriers.id })
+            .from(couriers)
+            .where(and(eq(couriers.userId, userId), eq(couriers.tenantId, tenantId), isNull(couriers.deletedAt)))
+            .limit(1);
+          if (!courier) return null;
+          const [active] = await tx
+            .select({ id: deliveryOrders.id, orderId: deliveryOrders.orderId })
+            .from(deliveryOrders)
+            .where(
+              and(
+                eq(deliveryOrders.tenantId, tenantId),
+                eq(deliveryOrders.courierId, courier.id),
+                inArray(deliveryOrders.status, [...LIVE_DELIVERY_STATUSES]),
+              ),
+            )
+            .orderBy(desc(deliveryOrders.createdAt))
+            .limit(1);
+          return { courierId: courier.id, active };
+        });
+        if (!ctx) return;
+
+        const recordedAt = new Date().toISOString();
+
+        // Антифрод: старая точка читается ДО перезаписи presence.
+        const prev = await readCourierPresence(tenantId, ctx.courierId);
+        if (prev) {
+          const thresholdKmh = configuration().SPEED_ANOMALY_KMH;
+          const anomaly = detectSpeedAnomaly({ prev, next: { lat, lon, recordedAt }, thresholdKmh });
+          if (anomaly.isAnomaly) {
+            await withTenantTx(tenantId, async (tx) => {
+              await writeOutboxEvent(tx, {
+                eventType: 'courier.speed_anomaly',
+                aggregateType: 'courier',
+                aggregateId: ctx.courierId,
+                payload: {
+                  courierId: ctx.courierId,
+                  speedKmh: anomaly.speedKmh,
+                  distanceMeters: anomaly.distanceMeters,
+                  thresholdKmh,
+                  prevRecordedAt: prev.recordedAt,
+                  recordedAt,
+                },
+                tenantId,
+              });
+            });
+            this.logger.warn(`K2 антифрод: курьер ${ctx.courierId} — скорость ${anomaly.speedKmh} км/ч > ${thresholdKmh}`);
+          }
+        }
+
+        await saveCourierPresence(tenantId, ctx.courierId, { lat, lon, recordedAt });
+        await saveCourierGeoLast(tenantId, ctx.courierId, recordedAt);
+        // Конец эпизода молчания: алерт сможет сработать снова при новом молчании.
+        await clearGeoAlertMarker(tenantId, ctx.courierId);
+
+        // «Одна точка входа»: активная доставка → per-delivery кэш + клиенту.
+        if (ctx.active) {
+          const point = { orderId: ctx.active.orderId, lat, lon, recordedAt };
+          await saveCourierLocation(tenantId, ctx.active.id, point);
+          this.clientGateway.emitToOrder(ctx.active.orderId, 'delivery:location', { deliveryId: ctx.active.id, ...point });
         }
       } catch {
         // Ошибки валидации/доступа не роняют сокет курьера.

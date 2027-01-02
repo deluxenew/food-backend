@@ -3,6 +3,13 @@ import { and, avg, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenantTx, type TenantTx } from '../../database/with-tenant-tx';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
 import { saveCourierLocation, readCourierLocation } from '../../common/redis/courier-location-cache';
+import {
+  clearGeoAlertMarker,
+  courierGeoAgeSeconds,
+  isPresenceFresh,
+  saveCourierGeoLast,
+  saveCourierPresence,
+} from '../../common/redis/courier-presence-cache';
 import { couriers } from '../../database/schema/tenant/couriers';
 import { courierSanctions } from '../../database/schema/tenant/courier-sanctions';
 import { courierRatings } from '../../database/schema/tenant/courier-ratings';
@@ -137,6 +144,8 @@ export interface CourierProfileResponse {
   agreedAt: string | null;
   approvedAt: string | null;
   blockedReason: string | null;
+  /** K2: geo-presence свежий (возраст ≤ GEO_FRESHNESS_SECONDS); false — нет записи/протух. */
+  geoFresh: boolean;
   stats: {
     assignedTotal: number;
     deliveredTotal: number;
@@ -743,11 +752,12 @@ export class DeliveryService {
   }
 
   /**
-   * Профиль курьера (GET /courier/profile): допуск, зона, готовность, оферта
-   * и сводная статистика (назначения/доставки/рейтинг/активная доставка).
+   * Профиль курьера (GET /courier/profile): допуск, зона, готовность, оферта,
+   * K2 geoFresh (свежесть presence) и сводная статистика (назначения/доставки/
+   * рейтинг/активная доставка).
    */
   async getCourierProfile(tenantId: string, userId: string): Promise<CourierProfileResponse> {
-    return withTenantTx(tenantId, async (tx) => {
+    const profile = await withTenantTx(tenantId, async (tx) => {
       const row = await findCourierByUser(tx, tenantId, userId);
 
       const assignedRows = await tx
@@ -801,6 +811,11 @@ export class DeliveryService {
         },
       };
     });
+
+    // K2: свежесть geo-presence (Redis — вне транзакции): возраст последней
+    // известной точки ≤ GEO_FRESHNESS_SECONDS (иначе false: протухло/нет записей).
+    const geoAgeSeconds = await courierGeoAgeSeconds(tenantId, profile.id);
+    return { ...profile, geoFresh: isPresenceFresh(geoAgeSeconds, configuration().GEO_FRESHNESS_SECONDS) };
   }
 
   /**
@@ -871,16 +886,27 @@ export class DeliveryService {
   }
 
   /**
-   * Переключатель готовности (POST /courier/ready). K1 — только персистентный
-   * флаг work_ready (presence/watchdog появятся в K2). Включение требует
-   * APPROVED и сохранённой зоны; выключение разрешено всегда.
+   * Переключатель готовности (POST /courier/ready). K1 — персистентный флаг
+   * work_ready; K2 — при ready=true с валидными координатами создаётся
+   * geo-presence-запись (Redis, TTL 120 с) + маркер «последняя известная точка»
+   * и снимается NX-маркер алерта «связь потеряна». Координаты опциональны:
+   * готовность без них разрешена (K1-контракт); невалидная пара → 422.
+   * Выключение (ready=false) разрешено всегда; presence НЕ удаляется — TTL
+   * истечёт сам, назначение (currentOrderId) не снимается (решение K3).
    */
   async setCourierReady(
     tenantId: string,
     userId: string,
     dto: CourierReadyDto,
   ): Promise<{ workReady: boolean }> {
-    return withTenantTx(tenantId, async (tx) => {
+    // K2: presence-точка — только при ready=true и полной валидной паре координат.
+    const hasCoords = dto.lat !== undefined || dto.lon !== undefined;
+    if (dto.ready && hasCoords && (dto.lat === undefined || dto.lon === undefined || !isValidCoordinate(dto.lat, dto.lon))) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, 'Невалидные координаты presence', { lat: dto.lat, lon: dto.lon });
+    }
+    const point = dto.ready && hasCoords ? { lat: dto.lat!, lon: dto.lon! } : null;
+
+    const result = await withTenantTx(tenantId, async (tx) => {
       const courier = await findCourierByUser(tx, tenantId, userId);
 
       if (dto.ready) {
@@ -904,8 +930,18 @@ export class DeliveryService {
         .set({ workReady: dto.ready })
         .where(eq(couriers.id, courier.id))
         .returning({ workReady: couriers.workReady });
-      return { workReady: updated!.workReady };
+      return { workReady: updated!.workReady, courierId: courier.id };
     });
+
+    // K2: presence — Redis вне транзакции (не-персистентно, TTL 120 с).
+    if (point) {
+      const recordedAt = new Date().toISOString();
+      await saveCourierPresence(tenantId, result.courierId, { ...point, recordedAt });
+      await saveCourierGeoLast(tenantId, result.courierId, recordedAt);
+      await clearGeoAlertMarker(tenantId, result.courierId);
+    }
+
+    return { workReady: result.workReady };
   }
 
   /**

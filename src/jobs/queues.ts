@@ -6,6 +6,7 @@ export const AGGREGATION_QUEUE = 'aggregation';
 export const CLEANUP_QUEUE = 'cleanup';
 export const FILE_CLEANUP_QUEUE = 'file-cleanup';
 export const BILLING_MONITOR_QUEUE = 'billing-monitor';
+export const COURIER_WATCHDOG_QUEUE = 'courier-watchdog';
 
 const connection = { url: configuration().REDIS_URL };
 
@@ -94,6 +95,26 @@ export async function scheduleBillingMonitor(): Promise<void> {
   await billingMonitorQueue.add('billing-check', {}, { repeat: { pattern: '0 9 * * *' }, jobId: 'daily-billing-monitor' });
 }
 
+/**
+ * K2 «Ответственная доставка»: очередь watchdog гео-молчания курьеров
+ * (docs/courier-system.md §5): repeat каждые 15 с, обход ACTIVE-тенантов,
+ * авто-выключение готовности + outbox courier.geo_lost / алерт «связь потеряна».
+ */
+export const courierWatchdogQueue = new Queue(COURIER_WATCHDOG_QUEUE, {
+  connection,
+  defaultJobOptions: {
+    attempts: 2,
+    backoff: { type: 'fixed', delay: 5000 },
+    removeOnComplete: 30,
+    removeOnFail: 30,
+  },
+});
+
+/** Repeatable-джоба watchdog: scan каждые 15 с (норма §5, не env). */
+export async function scheduleCourierWatchdog(): Promise<void> {
+  await courierWatchdogQueue.add('scan', {}, { repeat: { every: 15_000 }, jobId: 'courier-watchdog' });
+}
+
 export async function closeQueues(): Promise<void> {
   await Promise.allSettled([
     notificationsQueue.close(),
@@ -101,5 +122,6 @@ export async function closeQueues(): Promise<void> {
     cleanupQueue.close(),
     fileCleanupQueue.close(),
     billingMonitorQueue.close(),
+    courierWatchdogQueue.close(),
   ]);
 }

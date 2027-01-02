@@ -13,13 +13,15 @@ import { createAggregationWorker } from './processors/aggregation.processor';
 import { createCleanupWorker } from './processors/cleanup.processor';
 import { createFileCleanupWorker } from './processors/file-cleanup.processor';
 import { createBillingMonitorWorker } from './processors/billing.processor';
+import { createCourierWatchdogWorker } from './processors/courier-watchdog.processor';
 import { createYandexBillingClient } from './yandex-billing';
-import { scheduleNightlyAggregation, scheduleCleanup, scheduleBillingMonitor, closeQueues } from './queues';
+import { scheduleNightlyAggregation, scheduleCleanup, scheduleBillingMonitor, scheduleCourierWatchdog, closeQueues } from './queues';
 
 /**
  * JobsModule: воркеры BullMQ + repeatable-джобы (агрегация 03:00, очистка 04:30,
  * file-cleanup — физическое удаление объектов хранилища по outbox file.deleted,
- * billing-monitor 09:00 — баланс Яндекс.Облака < 500 ₽ → telegram SUPER_ADMIN).
+ * billing-monitor 09:00 — баланс Яндекс.Облака < 500 ₽ → telegram SUPER_ADMIN,
+ * courier-watchdog каждые 15 с — K2 гео-молчание курьеров).
  * Используется и в API-процессе (worker.ts), и в едином процессе.
  */
 @Module({
@@ -42,8 +44,11 @@ export class JobsModule implements OnApplicationBootstrap {
     this.workers.push(createAggregationWorker(this.analytics));
     this.workers.push(createCleanupWorker());
     this.workers.push(createFileCleanupWorker(this.storage));
+    // K2: watchdog гео-молчания курьеров — repeat каждые 15 с (норма §5).
+    this.workers.push(createCourierWatchdogWorker());
     await scheduleNightlyAggregation();
     await scheduleCleanup();
+    await scheduleCourierWatchdog();
     // Фаза 5: мониторинг баланса Яндекс.Облака — repeat-джоба ставится только
     // при заданном YANDEX_CLOUD_BILLING_TOKEN: без токена проверка всегда
     // вернула бы null (пустая джоба не нужна).

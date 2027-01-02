@@ -32,6 +32,11 @@ const NOTIFICATION_MAP: Record<string, { templateSlug: string; customerFromPaylo
   // queue.order_ready: customerId в payload нет — NotificationsService.send
   // резолвит его из тенантового заказа (vars.orderId → orders.customer_id).
   'queue.order_ready': { templateSlug: 'order_ready' },
+  // K2: watchdog гео-молчания → пуш «связь с курьером потеряна» (slug общий
+  // для курьера и клиента). customerId резолвится из vars.orderId: source=
+  // 'active_order' несёт orderId; source='shift' (без заказа) — send пропускает
+  // (курьер получает событие через /staff realtime).
+  'courier.geo_lost': { templateSlug: 'delivery_geo_lost' },
 };
 
 type OutboxRow = typeof outboxEvents.$inferSelect;

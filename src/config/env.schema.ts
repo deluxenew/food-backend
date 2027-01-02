@@ -92,6 +92,14 @@ const envSchemaBase = z.object({
   /** Максимальная площадь рабочей зоны курьера, км² (сферическая формула). */
   ZONE_MAX_AREA_KM2: z.coerce.number().positive().max(10000).default(50),
 
+  // --- K2 «Ответственная доставка»: гео-presence, watchdog, антифрод (docs/courier-env.md) ---
+  /** Свежесть geo-presence курьера (секунды): готовность/кандидаты диспетчеризации. */
+  GEO_FRESHNESS_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
+  /** Гео-молчание с активным заказом (секунды) → алерт владельцу и клиенту. */
+  GEO_ALERT_SECONDS: z.coerce.number().int().min(30).max(3600).default(180),
+  /** Порог антифрода: скорость между двумя точками presence, км/ч. */
+  SPEED_ANOMALY_KMH: z.coerce.number().int().min(30).max(500).default(150),
+
   /** S11: Swagger /api/docs. '' (default) — auto: в production выключен, иначе включён; 'true'/'false' — явно. */
   SWAGGER_ENABLED: z.string().default(''),
   /** S11: Express trust proxy — ТОЛЬКО за доверенным реверс-прокси: число hops / true / false / '' (не задавать). */

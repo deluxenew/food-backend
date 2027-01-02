@@ -3,7 +3,8 @@ import { AppError, ErrorCode } from '../errors/app-error';
 
 export const COURIER_LOCATION_TTL_SECONDS = 120;
 export const COURIER_LOCATION_THROTTLE_MS = 5_000;
-export const LIVE_DELIVERY_STATUSES: readonly string[] = ['ASSIGNED', 'PICKED_UP', 'DELIVERING'];
+/** Литеральный tuple: типизация inArray по pgEnum-колонке статуса доставки (K2). */
+export const LIVE_DELIVERY_STATUSES = ['ASSIGNED', 'PICKED_UP', 'DELIVERING'] as const;
 
 export interface CourierPoint {
   orderId: string;
@@ -28,7 +29,7 @@ export function assertCanTrack(input: { status: string; courierId: string | null
   if (input.courierId !== input.callerCourierId) {
     throw new AppError(ErrorCode.NOT_FOUND, 'Назначение не найдено');
   }
-  if (!LIVE_DELIVERY_STATUSES.includes(input.status)) {
+  if (!(LIVE_DELIVERY_STATUSES as readonly string[]).includes(input.status)) {
     throw new AppError(ErrorCode.ORDER_INVALID_TRANSITION, 'Геопозиция доступна только для активной доставки', {
       status: input.status,
       allowed: LIVE_DELIVERY_STATUSES,

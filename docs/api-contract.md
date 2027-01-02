@@ -467,7 +467,7 @@ Realtime-реестр — `docs/realtime.md` §«Курьерская подси
 | Метод | Путь | Назначение |
 |---|---|---|
 | POST | `/courier/register` | заявка: users(COURIER)+couriers(PENDING); тело: email/пароль/имя/телефон/transportType/agreementVersion='v1' (фиксация agreed_at; без версии → 422) |
-| GET | `/courier/profile` | статус допуска, зона, готовность, статистика |
+| GET | `/courier/profile` | статус допуска, зона, готовность, K2 `geoFresh` (свежесть geo-presence ≤ GEO_FRESHNESS_SECONDS), статистика |
 | PUT | `/courier/zone` | полигон зоны (валидация K1; запрет при активной доставке) |
 | POST | `/courier/ready` | `{ready, lat, lon}`; предусловия готовности; выключение всегда разрешено |
 | GET | `/courier/offers` | активный оффер (polling-фолбэк) |
@@ -519,6 +519,12 @@ Realtime-реестр — `docs/realtime.md` §«Курьерская подси
 Каналы — существующие push/Telegram/email. ⚠ Existing gap: `NOTIFICATION_MAP` маппит
 `order.status_changed` → slug `order_status_changed`, которого в seed нет — чинится в волне
 шаблонов (добавлением slug'а, аддитивно).
+
+Реализовано в K2: seed-слаг `delivery_geo_lost` (snake_case — стиль K1 `courier_approved`;
+в списке выше каноническое доменное имя `delivery.geo_lost`). Один шаблон общий для
+курьера и клиента: `NOTIFICATION_MAP` `courier.geo_lost` → `delivery_geo_lost`; customerId
+резолвится из `vars.orderId` (`source='active_order'`); `source='shift'` без заказа —
+уведомление пропускается (курьер informed через `/staff` realtime).
 
 ### Живая геопозиция курьера (R1.1c, Prompts 18)
 

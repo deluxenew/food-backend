@@ -70,6 +70,15 @@ export function projectClientEvent(eventType: string, payload: Payload): ClientP
         event: 'payment:paid',
         payload: { orderId, status: 'PAID' },
       };
+    case 'courier.geo_lost': {
+      // K2: алерт «связь с курьером потеряна» (watchdog, source='active_order' —
+      // единственный случай с orderId; source='shift' отсекается выше: нет orderId).
+      // Whitelist: только факты заказа, без courierName/персданных курьера.
+      return {
+        event: 'delivery:geo_lost',
+        payload: { orderId, orderNumber },
+      };
+    }
     case 'queue.updated':
       // Fan-out по positions[] делает диспетчер — здесь намеренно null.
       return null;
