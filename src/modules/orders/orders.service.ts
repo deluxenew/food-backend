@@ -49,6 +49,14 @@ export interface OrderResponse {
   total: string;
   comment: string | null;
   deliveryAddress: unknown;
+  /** T07: предзаказ ко времени (ISO-8601|null); null — «сейчас». */
+  scheduledAt: string | null;
+  /** T07: QR-стол (DINE_IN); null — не заказ за столом. */
+  tableId: string | null;
+  /** T07: label стола из БД (tables.label — авторитетный, T06). */
+  tableLabel: string | null;
+  /** T07: промокод заказа (из promo_redemptions); null — без промокода. */
+  promoCode: string | null;
   version: number;
   customerAccessToken?: string;
   /** Гостевые данные (join customers); null — если телефон не передавался. */
@@ -236,6 +244,7 @@ export class OrdersService {
       // Промокод: валидируем и считаем скидку в той же транзакции заказа.
       let promoDiscountKopecks = 0;
       let appliedPromoCodeId: string | null = null;
+      let appliedPromoCode: string | null = null;
       if (dto.promoCode) {
         const code = dto.promoCode.trim().toUpperCase();
         const promoRows = await tx
@@ -302,6 +311,7 @@ export class OrdersService {
           deliveryFeeKopecks: pricing.deliveryFeeKopecks,
         });
         appliedPromoCodeId = promo.codeId;
+        appliedPromoCode = code;
       }
 
       // Клиент: запись по телефону с ЗАЩИТОЙ ИМЕНИ (4.2).
@@ -419,6 +429,7 @@ export class OrdersService {
       return {
         ...toOrderResponse(created, insertedItems, {
           customer: dto.customerPhone ? { name: dto.customerName ?? 'Гость', phone: dto.customerPhone } : null,
+          promoCode: appliedPromoCode,
         }),
         // Единственный раз, когда plaintext-токен покидает сервер.
         customerAccessToken,
@@ -455,10 +466,14 @@ export class OrdersService {
         : [];
       const customerMap = new Map(customerRows.map((c) => [c.id, { name: c.name, phone: c.phone }]));
 
+      // Промокоды пачкой (T07) — из promo_redemptions (фактическое хранилище).
+      const promoMap = await fetchPromoCodes(tx, ids);
+
       return {
         items: rows.map((row) =>
           toOrderResponse(row, items.filter((i) => i.orderId === row.id), {
             customer: row.customerId ? (customerMap.get(row.customerId) ?? null) : null,
+            promoCode: promoMap.get(row.id) ?? null,
           }),
         ),
         total: countRows[0]?.count ?? 0,
@@ -518,6 +533,7 @@ export class OrdersService {
         customer,
         queue: row.queuePosition !== null ? { position: row.queuePosition, estimatedMinutes: row.estimatedMinutes ?? 0 } : null,
         lastCourierLocation,
+        promoCode: await fetchPromoCode(tx, order.id),
       });
     });
   }
@@ -634,7 +650,7 @@ export class OrdersService {
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const customer = await fetchCustomer(tx, updated!.customerId);
-      return toOrderResponse(updated!, items, { customer });
+      return toOrderResponse(updated!, items, { customer, promoCode: await fetchPromoCode(tx, updated!.id) });
     });
   }
 
@@ -717,7 +733,7 @@ export class OrdersService {
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const [updated] = await tx.select().from(orders).where(eq(orders.id, order.id)).limit(1);
       const customer = await fetchCustomer(tx, updated!.customerId);
-      return toOrderResponse(updated!, items, { customer });
+      return toOrderResponse(updated!, items, { customer, promoCode: await fetchPromoCode(tx, updated!.id) });
     });
   }
 
@@ -850,7 +866,7 @@ export class OrdersService {
 
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(asc(orderItems.createdAt));
       const customer = await fetchCustomer(tx, updated!.customerId);
-      return toOrderResponse(updated!, items, { customer });
+      return toOrderResponse(updated!, items, { customer, promoCode: await fetchPromoCode(tx, updated!.id) });
     });
   }
 }
@@ -864,6 +880,33 @@ async function fetchCustomer(tx: TenantTx, customerId: string | null): Promise<{
     .where(eq(customers.id, customerId))
     .limit(1);
   return rows[0] ? { name: rows[0].name, phone: rows[0].phone } : null;
+}
+
+/**
+ * T07: промокод заказа — из фактического хранилища погашений
+ * (promo_redemptions ⋈ promo_codes); новой колонки orders не заводим.
+ */
+async function fetchPromoCode(tx: TenantTx, orderId: string): Promise<string | null> {
+  const [row] = await tx
+    .select({ code: promoCodes.code })
+    .from(promoRedemptions)
+    .innerJoin(promoCodes, eq(promoRedemptions.promoCodeId, promoCodes.id))
+    .where(eq(promoRedemptions.orderId, orderId))
+    .limit(1);
+  return row?.code ?? null;
+}
+
+/** T07: промокоды пачкой для списка заказов (один запрос вместо N). */
+async function fetchPromoCodes(tx: TenantTx, orderIds: string[]): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (orderIds.length === 0) return map;
+  const rows = await tx
+    .select({ orderId: promoRedemptions.orderId, code: promoCodes.code })
+    .from(promoRedemptions)
+    .innerJoin(promoCodes, eq(promoRedemptions.promoCodeId, promoCodes.id))
+    .where(inArray(promoRedemptions.orderId, orderIds));
+  for (const row of rows) if (row.orderId) map.set(row.orderId, row.code);
+  return map;
 }
 
 /**
@@ -958,6 +1001,8 @@ function toOrderResponse(
     queue?: { position: number; estimatedMinutes: number } | null;
     /** R1.1c: последняя точка курьера (только getOrder). */
     lastCourierLocation?: OrderResponse['lastCourierLocation'];
+    /** T07: промокод заказа (fetchPromoCode/fetchPromoCodes); null — без промокода. */
+    promoCode?: string | null;
   },
 ): OrderResponse {
   return {
@@ -971,6 +1016,10 @@ function toOrderResponse(
     total: kopecksToRubbles(order.totalKopecks),
     comment: order.comment,
     deliveryAddress: order.deliveryAddress,
+    scheduledAt: order.scheduledAt?.toISOString() ?? null,
+    tableId: order.tableId,
+    tableLabel: order.tableLabel,
+    promoCode: opts.promoCode ?? null,
     version: order.version,
     customerName: opts.customer?.name ?? null,
     customerPhone: opts.customer?.phone ?? null,
