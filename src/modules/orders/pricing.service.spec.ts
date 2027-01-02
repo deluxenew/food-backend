@@ -65,4 +65,42 @@ describe('pricing', () => {
     expect(result.subtotalKopecks).toBe(0);
     expect(result.totalKopecks).toBe(0);
   });
+
+  it('T09: тариф — целочисленная формула ceilDiv(base×1000 + perKm×meters, 100000)×100', () => {
+    // Точная стоимость 245.50 ₽ (base 20000 + 1.5 км × 3000 = 24500… округлим
+    // на нецелом: base 20000 + 1500 м × 3333 = 24995 коп → 250.00 ₽).
+    const result = calculatePricing(
+      [{ quantity: 1, unitPriceKopecks: 0, modifiersDeltaKopecks: 0 }],
+      'DELIVERY',
+      { baseFeeKopecks: 20000, perKmKopecks: 3333, distanceMeters: 1500 },
+    );
+    expect(result.deliveryFeeKopecks).toBe(25000);
+    expect(result.deliveryFeeKopecks % 100).toBe(0);
+  });
+
+  it('T09: property — 200k случайных тарифов: fee целые рубли, ≥ точной стоимости, < +1 ₽', () => {
+    // Детерминированный LCG (без зависимости от Math.random).
+    let seed = 123456789;
+    const rnd = (max: number): number => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % max;
+    };
+    for (let i = 0; i < 200000; i++) {
+      const base = rnd(50000); // 0…500 ₽
+      const perKm = rnd(20000); // 0…200 ₽/км
+      const meters = rnd(20000); // 0…20 км
+      const result = calculatePricing(
+        [{ quantity: 1, unitPriceKopecks: 0, modifiersDeltaKopecks: 0 }],
+        'DELIVERY',
+        { baseFeeKopecks: base, perKmKopecks: perKm, distanceMeters: meters },
+      );
+      const fee = result.deliveryFeeKopecks;
+      const exactKopecks = base + (perKm * meters) / 1000; // точная стоимость (float — только как oracle)
+      expect(Number.isInteger(fee)).toBe(true);
+      expect(fee % 100).toBe(0); // всегда целые рубли
+      expect(fee).toBeGreaterThanOrEqual(exactKopecks); // не недобираем
+      expect(fee - exactKopecks).toBeLessThan(100); // округление вверх — не больше рубля
+      expect(fee).toBe(Math.ceil(exactKopecks / 100) * 100); // совпадает с oracle
+    }
+  }, 30_000);
 });

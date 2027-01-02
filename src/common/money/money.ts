@@ -39,6 +39,18 @@ export function roundUpToRubbles(kopecks: number): number {
   return Math.ceil(kopecks / 100) * 100;
 }
 
+/**
+ * Т09: целочисленное деление с округлением вверх — БЕЗ float
+ * (a % b и floor от целых точны до 2^53; Math.ceil(a/b) — нет).
+ */
+export function ceilDiv(a: number, b: number): number {
+  if (!Number.isInteger(a) || !Number.isInteger(b) || b <= 0) {
+    throw new Error(`ceilDiv: ожидаются целые, a=${a}, b=${b}`);
+  }
+  const rem = a % b;
+  return Math.floor(a / b) + (rem > 0 ? 1 : 0);
+}
+
 /** Проверка: значение — валидная строка денег. */
 export function isValidMoneyString(value: string): boolean {
   return RUBLES_PATTERN.test(value);

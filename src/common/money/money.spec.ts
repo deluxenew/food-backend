@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isValidMoneyString, kopecksToRubbles, parseRubbles, roundUpToRubbles, sumKopecks } from './money';
+import { ceilDiv, isValidMoneyString, kopecksToRubbles, parseRubbles, roundUpToRubbles, sumKopecks } from './money';
 
 describe('money', () => {
   describe('kopecksToRubbles', () => {
@@ -55,6 +55,23 @@ describe('money', () => {
       expect(roundUpToRubbles(1201)).toBe(1300);
       expect(roundUpToRubbles(1200)).toBe(1200);
       expect(roundUpToRubbles(1)).toBe(100);
+    });
+  });
+
+  describe('ceilDiv (T09)', () => {
+    it('целочисленное деление вверх без float', () => {
+      expect(ceilDiv(10, 3)).toBe(4);
+      expect(ceilDiv(9, 3)).toBe(3);
+      expect(ceilDiv(1, 100000)).toBe(1);
+      expect(ceilDiv(0, 100000)).toBe(0);
+      // Тариф: (base×1000 + perKm×meters) / 100000 — рубли вверх.
+      expect(ceilDiv(20000 * 1000 + 3333 * 1500, 100000)).toBe(250);
+    });
+
+    it('нечеловые аргументы / b ≤ 0 → throw', () => {
+      expect(() => ceilDiv(10.5, 3)).toThrow();
+      expect(() => ceilDiv(10, 0)).toThrow();
+      expect(() => ceilDiv(10, -2)).toThrow();
     });
   });
 

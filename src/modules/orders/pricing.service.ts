@@ -1,4 +1,4 @@
-import { roundUpToRubbles, sumKopecks } from '../../common/money/money';
+import { ceilDiv, sumKopecks } from '../../common/money/money';
 import type { OrderStatus } from './order-state-machine';
 
 export interface PricingItem {
@@ -22,7 +22,10 @@ export interface PricingResult {
 /**
  * Чистый расчёт суммы заказа (вся арифметика в целых копейках):
  * subtotal = Σ qty × (цена + дельты модификаторов);
- * доставка = base + perKm × км, округление вверх до целого рубля.
+ * доставка (T09, целочисленно без float): feeKopecks =
+ * ceilDiv(base×1000 + perKm×meters, 100000) × 100 — точная стоимость
+ * в «тысячных копейках» (км-делитель × копеек-на-рубль), округление
+ * вверх до целого рубля.
  */
 export function calculatePricing(
   items: readonly PricingItem[],
@@ -35,8 +38,8 @@ export function calculatePricing(
 
   let deliveryFeeKopecks = 0;
   if (orderType === 'DELIVERY' && delivery) {
-    const km = delivery.distanceMeters / 1000;
-    deliveryFeeKopecks = roundUpToRubbles(delivery.baseFeeKopecks + delivery.perKmKopecks * km);
+    deliveryFeeKopecks =
+      ceilDiv(delivery.baseFeeKopecks * 1000 + delivery.perKmKopecks * delivery.distanceMeters, 100000) * 100;
   }
 
   return { subtotalKopecks, deliveryFeeKopecks, totalKopecks: subtotalKopecks + deliveryFeeKopecks };

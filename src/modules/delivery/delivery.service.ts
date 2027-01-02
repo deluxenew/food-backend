@@ -9,7 +9,7 @@ import { customers } from '../../database/schema/tenant/customers';
 import { orders } from '../../database/schema/tenant/orders';
 import { tenantSettings } from '../../database/schema/tenant/tenant-settings';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
-import { kopecksToRubbles, roundUpToRubbles } from '../../common/money/money';
+import { ceilDiv, kopecksToRubbles } from '../../common/money/money';
 import { distanceMeters, roundMeters, type GeoPoint } from '../../common/geo/haversine';
 import { isInsideDeliveryZone } from '../../common/geo/zone';
 import { writeOutboxEvent } from '../outbox/outbox.service';
@@ -487,7 +487,10 @@ export class DeliveryService {
       // Расстояние — от centroid зоны (упрощение старта курьера).
       const centroid = centroidOf(settings.deliveryZone);
       const distance = centroid ? roundMeters(distanceMeters(point, centroid)) : null;
-      const fee = roundUpToRubbles(settings.deliveryBaseFeeKopecks + settings.deliveryPerKmKopecks * ((distance ?? 0) / 1000));
+      // T09: та же целочисленная формула, что в pricing.service — витринный
+      // quote и фактический charge не должны расходиться на floats.
+      const fee =
+        ceilDiv(settings.deliveryBaseFeeKopecks * 1000 + settings.deliveryPerKmKopecks * (distance ?? 0), 100000) * 100;
       return {
         inZone: true,
         distanceMeters: distance,
