@@ -10,6 +10,7 @@ import { pgTable,
   index,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { restaurantTables } from './tables';
 
 export const orderStatusEnum = pgEnum('order_status', [
   'CREATED',
@@ -37,7 +38,8 @@ export const orders = pgTable(
     totalKopecks: bigint('total_kopecks', { mode: 'number' }).notNull(),
     comment: text('comment'),
     scheduledAt: timestamp('scheduled_at', { withTimezone: true }),
-  tableId: uuid('table_id'),
+  // T06: FK на стол (миграция 018); удаление стола → table_id NULL.
+  tableId: uuid('table_id').references(() => restaurantTables.id, { onDelete: 'set null' }),
   tableLabel: varchar('table_label', { length: 40 }),
   deliveryAddress: jsonb('delivery_address'),
     // Гостевой трекинг заказа: sha256-хеш токена из ответа создания (plaintext не храним).

@@ -13,6 +13,7 @@ import { orderItems } from '../../database/schema/tenant/order-items';
 import { orderNumberSeq } from '../../database/schema/tenant/order-number-seq';
 import { queueItems } from '../../database/schema/tenant/queue-items';
 import { deliveryOrders } from '../../database/schema/tenant/delivery-orders';
+import { restaurantTables } from '../../database/schema/tenant/tables';
 import { payments } from '../../database/schema/tenant/payments';
 import { customers } from '../../database/schema/tenant/customers';
 import { AppError, ErrorCode } from '../../common/errors/app-error';
@@ -208,6 +209,30 @@ export class OrdersService {
         }
       }
 
+      // T06: стол QR-заказа валидируется в той же транзакции — существует,
+      // active=true, принадлежит тенанту (FK 018 страхует от прямых записей).
+      // tableLabel берём ИЗ БД (авторитетный label стола), клиентскому значению
+      // не доверяем.
+      let resolvedTableLabel: string | null = dto.tableLabel ?? null;
+      if (dto.tableId) {
+        const [table] = await tx
+          .select({
+            id: restaurantTables.id,
+            label: restaurantTables.label,
+            active: restaurantTables.active,
+          })
+          .from(restaurantTables)
+          .where(and(eq(restaurantTables.id, dto.tableId), eq(restaurantTables.tenantId, tenantId)))
+          .limit(1);
+        if (!table) {
+          throw new AppError(ErrorCode.VALIDATION_ERROR, 'Стол не найден');
+        }
+        if (!table.active) {
+          throw new AppError(ErrorCode.VALIDATION_ERROR, 'Стол неактивен');
+        }
+        resolvedTableLabel = table.label;
+      }
+
       // Промокод: валидируем и считаем скидку в той же транзакции заказа.
       let promoDiscountKopecks = 0;
       let appliedPromoCodeId: string | null = null;
@@ -318,7 +343,7 @@ export class OrdersService {
           comment: dto.comment ?? null,
           scheduledAt,
           tableId: dto.tableId ?? null,
-          tableLabel: dto.tableLabel ?? null,
+          tableLabel: resolvedTableLabel,
           deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress : null,
           customerAccessTokenHash: sha256Hex(customerAccessToken),
         })
